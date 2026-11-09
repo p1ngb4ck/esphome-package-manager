@@ -10,6 +10,8 @@
 
 namespace esphome::package_manager {
 
+void PackageManager::start_mqtt() { this->setup_mqtt_(); }
+
 void PackageManager::setup_mqtt_() {
   mqtt::MQTTClientComponent *mqtt = mqtt::global_mqtt_client;
   mqtt->subscribe_json(mqtt->get_topic_prefix() + "/package/cmd",
@@ -55,8 +57,23 @@ void PackageManager::mqtt_command_(JsonObject root) {
     ok = this->set_recovery(name, root["recovery"] | true);
   } else if (op == "hold" || op == "unhold") {
     ok = this->set_hold(name, op == "hold");
-  } else if (op == "info" || op == "files" || op == "find" || op == "depends" || op == "whatdepends" ||
-             op == "whatdependsrec" || op == "architecture") {
+  } else if (op == "download_folder") {
+    ok = this->set_download_folder(root["folder"] | "");
+  } else if (op == "option_set") {
+    ok = this->set_option(name, root["path"] | "", root["value"] | "");
+  } else if (op == "disk_create") {
+    ok = this->disk_create(root["path"] | "", root["size_mb"] | 0u);
+  } else if (op == "disk_add") {
+    ok = this->disk_add(root["path"] | "");
+  } else if (op == "disk_forget") {
+    ok = this->disk_forget(root["path"] | "");
+  } else if (op == "default_store") {
+    ok = this->set_default_store(root["store"] | 0u);
+  } else if (op == "install_store") {
+    this->set_install_store(root["store"] | 0u);
+    ok = true;
+  } else if (op == "info" || op == "files" || op == "options" || op == "find" || op == "depends" ||
+             op == "whatdepends" || op == "whatdependsrec" || op == "architecture") {
     ok = data = true;
 #ifdef USE_PACKAGE_MANAGER_HTTP
   } else if (op == "available") {
@@ -89,6 +106,10 @@ void PackageManager::mqtt_command_(JsonObject root) {
     }
     if (op == "files") {
       this->dump_files(name, out);
+      return;
+    }
+    if (op == "options") {
+      this->dump_options(name, out);
       return;
     }
     if (op == "find") {
