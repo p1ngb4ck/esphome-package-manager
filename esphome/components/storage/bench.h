@@ -311,22 +311,22 @@ inline void step_list_() {
   }
 }
 
-// 5: everything deleted (a blocking call on the main loop, guarded; deferred one loop pass)
 inline void step_delete_() {
   set_(4, STEP_RUNNING);
   Run &r = run();
-  if (st::global_storage_worker->has_active_task_io(r.ps)) {
-    set_(4, STEP_FAILED, "the storage is busy");
+  r.t0 = millis();
+  const st::StorageError err =
+      st::global_storage_worker->async_remove(r.ps, r.dir.c_str(), [](st::StorageError e) {
+        const bool ok = e == st::StorageError::STORAGE_ERROR_OK;
+        char text[48];
+        snprintf(text, sizeof(text), "%u ms", static_cast<unsigned>(millis() - run().t0));
+        set_(4, ok ? STEP_OK : STEP_FAILED, ok ? std::string(text) : std::string(st::error_to_string(e)));
+        finish_(!ok);
+      });
+  if (err != st::StorageError::STORAGE_ERROR_OK) {
+    set_(4, STEP_FAILED, st::error_to_string(err));
     finish_(true);
-    return;
   }
-  const uint32_t t0 = millis();
-  const st::StorageError err = st::remove_recursive(r.ps, r.dir.c_str());
-  char text[48];
-  snprintf(text, sizeof(text), "%u ms", static_cast<unsigned>(millis() - t0));
-  set_(4, err == st::StorageError::STORAGE_ERROR_OK ? STEP_OK : STEP_FAILED,
-       err == st::StorageError::STORAGE_ERROR_OK ? std::string(text) : std::string(st::error_to_string(err)));
-  finish_(err != st::StorageError::STORAGE_ERROR_OK);
 }
 #endif
 

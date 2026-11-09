@@ -136,6 +136,7 @@ class Scheduler {
   void set_interval(const void *self, uint32_t interval, std::function<void()> &&func);
   bool cancel_timeout(const void *self);
   bool cancel_interval(const void *self);
+  void cancel_component(Component *component);
 
  protected:
   struct SchedulerItem {
@@ -471,6 +472,17 @@ class Scheduler {
 #else
     return item->remove;
 #endif
+  }
+
+  size_t mark_component_items_removed_locked_(std::vector<SchedulerItem *> &container, Component *component) {
+    size_t count = 0;
+    for (auto *item : container) {
+      if (item != nullptr && item->get_component() == component && !this->is_item_removed_locked_(item)) {
+        this->set_item_removed_(item, true);
+        count++;
+      }
+    }
+    return count;
   }
 
   // Helper to set item removal flag (platform-specific)
