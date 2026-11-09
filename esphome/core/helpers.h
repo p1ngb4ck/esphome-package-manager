@@ -2622,6 +2622,10 @@ template<class T> class RAMAllocator {
 #endif
   }
 
+  template<class U> constexpr bool operator==(const RAMAllocator<U> &other) const { return this->flags_ == other.flags_; }
+  template<class U> constexpr bool operator!=(const RAMAllocator<U> &other) const { return this->flags_ != other.flags_; }
+  template<class U> friend class RAMAllocator;
+
  private:
 #ifdef USE_ESP32
   struct Caps {
