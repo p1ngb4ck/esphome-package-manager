@@ -1,16 +1,28 @@
-# ESPHome [![Discord Chat](https://img.shields.io/discord/429907082951524364.svg)](https://discord.gg/KhAMKrd) [![GitHub release](https://img.shields.io/github/release/esphome/esphome.svg)](https://GitHub.com/esphome/esphome/releases/) [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/esphome/esphome)
+# Runtime entity lists and entity strings
 
-<a href="https://esphome.io/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://media.esphome.io/logo/logo-text-on-dark.svg">
-    <img src="https://media.esphome.io/logo/logo-text-on-light.svg" alt="ESPHome Logo">
-  </picture>
-</a>
+ESPHome knows its entities at compile time: fixed arrays per entity type, device class, unit and icon as indexes into
+tables generated for this one firmware. A package arrives after the firmware was built, so its entities are in none of
+those tables. This branch is what makes a package's sensor, switch or light a normal entity.
+
+## What it brings
+
+- **Entities can come and go at runtime.** Every entity type keeps the compile-time entities in a fixed array as before;
+  entities registered later go into a PSRAM list. `unregister_<entity>` removes one again.
+- **Clients follow.** After setup, a changed entity list makes the Home Assistant API clients list the entities again
+  and the web server's event streams send the list again. Installing or removing a package needs no reboot and no
+  re-adding of the device.
+- **A package's strings work.** Device classes, units and icons the core's tables do not contain are added at runtime
+  from PSRAM and released when the package goes; the lookups answer from both.
+- **Log tags stay readable.** Components of a package log under their integration name instead of `<unknown>`.
+
+## Options
+
+None. A configuration without packages keeps its fixed arrays.
+
+## What it costs
+
+The list of added entities and strings lives in PSRAM and is given back when it is empty.
 
 ---
 
-[Documentation](https://esphome.io) -- [Issues](https://github.com/esphome/esphome/issues) -- [Feature requests](https://github.com/orgs/esphome/discussions)
-
----
-
-[![ESPHome - A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/esphome.png)](https://www.openhomefoundation.org/)
+Part of [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager): the whole topic and every branch are in its README, every option in [ALL-OPTIONS.md](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md).
