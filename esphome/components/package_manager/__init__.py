@@ -7,7 +7,7 @@ import re
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components.esp32 import add_idf_component
-from esphome.components.storage import request_storage_worker
+from esphome.components.storage import request_storage_device, request_storage_worker
 import esphome.config_validation as cv
 import esphome.final_validate as fv
 from esphome.const import (
@@ -16,9 +16,11 @@ from esphome.const import (
     CONF_ID,
     CONF_MQTT,
     CONF_NAME,
+    CONF_NUMBER,
     CONF_PACKAGES,
     CONF_SOURCE,
     CONF_TARGET,
+    CONF_TEXT,
     CONF_URL,
     CONF_VERSION,
 )
@@ -32,9 +34,8 @@ _LOGGER = logging.getLogger(__name__)
 CODEOWNERS = ["@p1ngb4ck"]
 DEPENDENCIES = ["storage"]
 
-LIB_BUILDER_NAME = "p1ngb4ck/esphome_component_as_lib"
-LIB_BUILDER_REPO = "https://github.com/p1ngb4ck/esphome_component_as_lib.git"
-LIB_BUILDER_REF = "f8f641a3f9877da673ad0718ae96d41c0251955f"
+LIB_BUILDER_NAME = "package_manager_lib_builder"
+LIB_BUILDER_PATH = Path(__file__).parent / LIB_BUILDER_NAME
 
 
 def AUTO_LOAD(config):
@@ -57,6 +58,7 @@ InstallAction = package_manager_ns.class_("InstallAction", automation.Action, cg
 EnableAction = package_manager_ns.class_("EnableAction", automation.Action, cg.Parented.template(PackageManager))
 RecoveryAction = package_manager_ns.class_("RecoveryAction", automation.Action, cg.Parented.template(PackageManager))
 RemoveAction = package_manager_ns.class_("RemoveAction", automation.Action, cg.Parented.template(PackageManager))
+CallAction = package_manager_ns.class_("CallAction", automation.Action)
 
 http_request_ns = cg.esphome_ns.namespace("http_request")
 HttpRequestComponent = http_request_ns.class_("HttpRequestComponent", cg.Component)
@@ -64,16 +66,10 @@ HttpRequestComponent = http_request_ns.class_("HttpRequestComponent", cg.Compone
 CONF_ABI = "abi"
 CONF_DIRECTORY = "directory"
 CONF_HTTP_REQUEST_ID = "http_request_id"
-CONF_MAX_PACKAGES = "max_packages"
 CONF_PUBLIC_KEY = "public_key"
 CONF_REPOSITORIES = "repositories"
-CONF_SETTINGS = "settings"
+CONF_REQUIRED = "required"
 REPO_MAX = 8
-
-SETTINGS_TARGETS = {
-    "preferences": SettingsTarget.PREFERENCES,
-    "storage": SettingsTarget.STORAGE,
-}
 
 
 def _directory(value):
@@ -100,9 +96,12 @@ def _package_entry(value):
             {
                 cv.Required(CONF_FILE): cv.file_,
                 cv.Optional(build.CONF_DEPENDS, default=[]): cv.ensure_list(_build_name),
+                cv.Optional(build.CONF_TITLE): cv.All(cv.string_strict, cv.Length(min=1, max=63)),
+                cv.Optional(build.CONF_SECTION): cv.one_of(*build.SECTIONS),
+                cv.Optional(CONF_REQUIRED, default=False): cv.boolean,
             }
         )(value)
-    return {CONF_FILE: cv.file_(value), build.CONF_DEPENDS: []}
+    return {CONF_FILE: cv.file_(value), build.CONF_DEPENDS: [], CONF_REQUIRED: False}
 
 
 def _validate_packages(config):
@@ -159,7 +158,6 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(PackageManager),
             cv.Optional(CONF_DIRECTORY): _directory,
-            cv.Optional(CONF_MAX_PACKAGES, default=8): cv.int_range(min=1, max=15),
             cv.Optional(CONF_HTTP_REQUEST_ID): cv.use_id(HttpRequestComponent),
             cv.Optional(CONF_PACKAGES, default={}): cv.Schema({_build_name: _package_entry}),
             cv.Optional(CONF_REPOSITORIES): cv.All(cv.ensure_list(REPOSITORY_SCHEMA), cv.Length(max=REPO_MAX)),
@@ -201,14 +199,17 @@ async def to_code(config):
     cg.add_define("USE_PACKAGE_MANAGER")
     if CONF_DIRECTORY in config:
         cg.add(var.set_directory(config[CONF_DIRECTORY]))
-    cg.add(var.set_max_packages(config[CONF_MAX_PACKAGES]))
     if CONF_HTTP_REQUEST_ID in config:
         cg.add_define("USE_PACKAGE_MANAGER_HTTP")
         cg.add(var.set_http_request_parent(await cg.get_variable(config[CONF_HTTP_REQUEST_ID])))
         for repo in config.get(CONF_REPOSITORIES, []):
             cg.add(var.add_repository(repo[CONF_NAME], repo[CONF_URL], repo.get(CONF_PUBLIC_KEY, "")))
-    request_storage_worker()
-    add_idf_component(name=LIB_BUILDER_NAME, repo=LIB_BUILDER_REPO, ref=LIB_BUILDER_REF)
+    required = [name for name, entry in config[CONF_PACKAGES].items() if entry[CONF_REQUIRED]]
+    if required and not build.package_pass():
+        cg.add(var.set_required(",".join(required)))
+    request_storage_worker(task_safe=True)
+    request_storage_device()
+    add_idf_component(name=LIB_BUILDER_NAME, path=str(LIB_BUILDER_PATH.resolve()))
     if _api_enabled(config) and not build.package_pass():
         CORE.add_job(_add_api_actions, var)
     if _mqtt_enabled(config) and not build.package_pass():
@@ -232,13 +233,17 @@ async def _finish(config):
     manifest = Path(CORE.relative_build_path(build.GLUE_DIR, "manifest.json"))
     if config[CONF_PACKAGES]:
         for item in build.build_packages(config[CONF_PACKAGES]):
-            _LOGGER.info("package_manager: package '%s' %s built", item["package"], item["version"])
+            if "version" in item:
+                _LOGGER.info("package_manager: package '%s' %s built", item["package"], item["version"])
         return
-    if manifest.is_file():
-        manifest.unlink()
     from . import exports
 
-    exports.emit(exports.core_ids())
+    files = build.file_package_items(exports.emit({}))
+    if files:
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        build.write_manifest(manifest.parent, files)
+    elif manifest.is_file():
+        manifest.unlink()
 
 
 PM_ACTION_SCHEMA = cv.Schema({cv.GenerateID(): cv.use_id(PackageManager)})
@@ -261,7 +266,6 @@ async def load_to_code(config, action_id, template_arg, args):
             cv.Required(CONF_VERSION): cv.templatable(cv.All(cv.string_strict, cv.Length(max=15))),
             cv.Optional(CONF_ABI): cv.templatable(cv.int_range(min=1, max=0xFFFFFFFF)),
             cv.Optional(CONF_TARGET): cv.templatable(_directory),
-            cv.Optional(CONF_SETTINGS, default="preferences"): cv.enum(SETTINGS_TARGETS, lower=True),
         }
     ),
     synchronous=True,
@@ -276,7 +280,6 @@ async def install_to_code(config, action_id, template_arg, args):
         cg.add(var.set_abi(await cg.templatable(config[CONF_ABI], args, cg.uint32)))
     if CONF_TARGET in config:
         cg.add(var.set_target(await cg.templatable(config[CONF_TARGET], args, cg.std_string)))
-    cg.add(var.set_settings(config[CONF_SETTINGS]))
     return var
 
 
@@ -321,4 +324,25 @@ async def remove_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
     cg.add(var.set_name(await cg.templatable(config[CONF_NAME], args, cg.std_string)))
+    return var
+
+
+@automation.register_action(
+    "package_manager.call",
+    CallAction,
+    cv.Schema(
+        {
+            cv.Required(CONF_NAME): cv.All(cv.string_strict, cv.Length(min=1, max=63)),
+            cv.Optional(CONF_TEXT): cv.templatable(cv.string),
+            cv.Optional(CONF_NUMBER): cv.templatable(cv.int_range(min=-(2**31), max=2**31 - 1)),
+        }
+    ),
+    synchronous=True,
+)
+async def call_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg, config[CONF_NAME])
+    if CONF_TEXT in config:
+        cg.add(var.set_text(await cg.templatable(config[CONF_TEXT], args, cg.std_string)))
+    if CONF_NUMBER in config:
+        cg.add(var.set_number(await cg.templatable(config[CONF_NUMBER], args, cg.int_)))
     return var

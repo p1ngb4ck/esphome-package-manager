@@ -96,6 +96,54 @@ void *query(const char *name, uint32_t type) {
   return found != nullptr && found->type == type ? found->addr : nullptr;
 }
 
+static Handler **handlers = nullptr;
+static uint16_t handler_count = 0;
+static uint16_t handler_capacity = 0;
+
+void register_handler(Handler *handler) {
+  if (handler_count == handler_capacity) {
+    const uint16_t capacity = handler_capacity == 0 ? 8 : handler_capacity * 2;
+    RAMAllocator<Handler *> allocator(RAMAllocator<Handler *>::ALLOC_EXTERNAL);
+    Handler **grown = allocator.allocate(capacity);
+    if (grown == nullptr) {
+      ESP_LOGE(TAG, "no PSRAM for handler '%s'", handler->get_name());
+      return;
+    }
+    if (handlers != nullptr) {
+      std::memcpy(grown, handlers, handler_count * sizeof(Handler *));
+      allocator.deallocate(handlers, handler_capacity);
+    }
+    handlers = grown;
+    handler_capacity = capacity;
+  }
+  handlers[handler_count++] = handler;
+  note_registration([](void *target, void *, void *) { unregister_handler(static_cast<Handler *>(target)); }, handler,
+                    nullptr, nullptr);
+}
+
+void unregister_handler(Handler *handler) {
+  for (uint16_t i = 0; i < handler_count; i++) {
+    if (handlers[i] != handler)
+      continue;
+    std::memmove(&handlers[i], &handlers[i + 1], (handler_count - i - 1) * sizeof(Handler *));
+    handler_count--;
+    break;
+  }
+  if (handler_count == 0 && handlers != nullptr) {
+    RAMAllocator<Handler *>(RAMAllocator<Handler *>::ALLOC_EXTERNAL).deallocate(handlers, handler_capacity);
+    handlers = nullptr;
+    handler_capacity = 0;
+  }
+}
+
+bool call(const char *name, const std::string &text, int number) {
+  for (uint16_t i = 0; i < handler_count; i++) {
+    if (std::strcmp(handlers[i]->get_name(), name) == 0 && handlers[i]->run(text, number))
+      return true;
+  }
+  return false;
+}
+
 bool entity_key_free(const EntityBase *entity) {
   const uint32_t key = entity->get_object_id_hash();
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
