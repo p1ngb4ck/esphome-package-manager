@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "package_window.h"
+
 namespace esphome::package_manager {
 
 using SymbolLookup = uintptr_t (*)(const char *name, void *ctx);
@@ -18,7 +20,7 @@ struct PackageExit {
 
 class LoadedPackage {
  public:
-  bool ok() const { return this->base_ != 0; }
+  bool ok() const { return this->ready_; }
   void *symbol(const char *name) const;
   uint32_t data_bytes() const { return this->data_end_ - this->data_start_; }
   bool owns(const void *address) const;
@@ -27,6 +29,7 @@ class LoadedPackage {
   friend class PackageLoader;
 
   uintptr_t base_{0};
+  uint32_t span_{0};
   const uint8_t *image_{nullptr};
   uint32_t data_start_{0};
   uint32_t data_end_{0};
@@ -41,11 +44,20 @@ class LoadedPackage {
   uint16_t exit_count_{0};
   uint16_t exit_capacity_{0};
   LoadedPackage *next_{nullptr};
+  const package_window_t *window_{nullptr};
+  void *code_mapped_{nullptr};
+  void *code_block_{nullptr};
+  uintptr_t init_{0};
+  uintptr_t init_array_{0};
+  uint32_t init_bytes_{0};
+  bool ready_{false};
 };
 
 class PackageLoader {
  public:
-  bool load(const uint8_t *image, size_t size, LoadedPackage &pkg, SymbolLookup lookup, void *ctx);
+  bool prepare(const uint8_t *image, size_t size, LoadedPackage &pkg, SymbolLookup lookup, void *ctx);
+  void finish(LoadedPackage &pkg);
+  bool load_block(uint8_t *block, size_t size, size_t capacity, LoadedPackage &pkg);
   void unload(LoadedPackage &pkg);
   const char *last_error() const { return this->error_; }
   static int at_exit(void (*fn)(void *), void *arg, void *dso);
@@ -59,10 +71,13 @@ class PackageLoader {
   };
 
   bool fail_(const char *error);
+  bool load_window_(const uint8_t *image, size_t size, LoadedPackage &pkg, uint8_t *own = nullptr,
+                    size_t capacity = 0);
   bool map_pages_(uintptr_t start, uintptr_t end);
   void unmap_pages_(uintptr_t start, uintptr_t end);
   DataPage *page_(uintptr_t vaddr);
   bool relocate_(LoadedPackage &pkg, const uint8_t *table, uint32_t bytes, SymbolLookup lookup, void *ctx);
+  bool relocate_relr_(LoadedPackage &pkg, const uint8_t *image, size_t size, uint32_t table);
   uintptr_t resolve_(const LoadedPackage &pkg, uint32_t index, SymbolLookup lookup, void *ctx);
 
   DataPage *pages_{nullptr};
