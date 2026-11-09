@@ -142,6 +142,7 @@ def _generate_category_code(
     strings: dict[str, int],
     *,
     progmem_strings: bool = False,
+    category: int = 0,
 ) -> str:
     """Generate C++ code for one string category (PROGMEM pointer table + lookup).
 
@@ -176,7 +177,8 @@ def _generate_category_code(
         lines.append(f'static const char {empty_var}[] PROGMEM = "";')
         lines.append(f"static const char *const {table_var}[] PROGMEM = {{{entries}}};")
         lines.append(f"const char *{lookup_fn}(uint8_t index) {{")
-        lines.append(f"  if (index == 0 || index > {count}) return {empty_var};")
+        lines.append(f"  if (index == 0) return {empty_var};")
+        lines.append(f"  if (index > {count}) return entity_string_extra({category}, index);")
         lines.append(f"  return progmem_read_ptr(&{table_var}[index - 1]);")
         lines.append("}")
         return "\n".join(lines) + "\n"
@@ -186,16 +188,17 @@ def _generate_category_code(
     return (
         f"static const char *const {table_var}[] PROGMEM = {{{entries}}};\n"
         f"const char *{lookup_fn}(uint8_t index) {{\n"
-        f'  if (index == 0 || index > {count}) return "";\n'
+        f'  if (index == 0) return "";\n'
+        f"  if (index > {count}) return entity_string_extra({category}, index);\n"
         f"  return progmem_read_ptr(&{table_var}[index - 1]);\n"
         f"}}\n"
     )
 
 
 _CATEGORY_CONFIGS = (
-    ("ENTITY_DC_TABLE", "entity_device_class_lookup", "device_classes", True),
-    ("ENTITY_UOM_TABLE", "entity_uom_lookup", "units", False),
-    ("ENTITY_ICON_TABLE", "entity_icon_lookup", "icons", True),
+    ("ENTITY_DC_TABLE", "entity_device_class_lookup", "device_classes", True, 0),
+    ("ENTITY_UOM_TABLE", "entity_uom_lookup", "units", False, 1),
+    ("ENTITY_ICON_TABLE", "entity_icon_lookup", "icons", True, 2),
 )
 
 
@@ -207,9 +210,13 @@ async def _generate_tables_job() -> None:
     """
     pool = _get_pool()
     parts = ["namespace esphome {"]
-    for table_var, lookup_fn, attr, progmem_strs in _CATEGORY_CONFIGS:
+    for table_var, lookup_fn, attr, progmem_strs, category in _CATEGORY_CONFIGS:
         code = _generate_category_code(
-            table_var, lookup_fn, getattr(pool, attr), progmem_strings=progmem_strs
+            table_var,
+            lookup_fn,
+            getattr(pool, attr),
+            progmem_strings=progmem_strs,
+            category=category,
         )
         if code:
             parts.append(code)
