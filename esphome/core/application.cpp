@@ -8,6 +8,7 @@
 #include <pgmspace.h>
 #endif
 #ifdef USE_ESP32
+#include <esp_attr.h>
 #include <esp_chip_info.h>
 #include <esp_ota_ops.h>
 #include <esp_bootloader_desc.h>
@@ -83,6 +84,7 @@ void Application::setup() {
   for (uint32_t i = 0; i < this->components_.size(); i++) {
     Component *component = this->components_[i];
 
+    this->setup_done_ = i;
     // Update loop_component_start_time_ before calling each component during setup
     this->loop_component_start_time_ = MillisInternal::get();
     component->call();
@@ -154,6 +156,66 @@ void Application::setup() {
     this->looping_components_[i]->set_component_state_(COMPONENT_STATE_LOOP);
   }
 
+  this->schedule_dump_config();
+}
+
+#ifdef USE_ESP32
+static __NOINIT_ATTR uint32_t s_setup_marker[2];
+static constexpr uint32_t SETUP_MARKER_MAGIC = 0x53455450;
+#endif
+
+uint8_t Application::setup_percent() const {
+  const size_t count = this->components_.size();
+  if (count <= this->setup_first_)
+    return this->setup_from_;
+  const size_t span = count - this->setup_first_;
+  const size_t done = this->setup_done_ > this->setup_first_ ? this->setup_done_ - this->setup_first_ : 0;
+  return static_cast<uint8_t>(this->setup_from_ + (this->setup_to_ - this->setup_from_) * std::min<size_t>(done, span) / span);
+}
+
+int32_t Application::last_setup_index() {
+#ifdef USE_ESP32
+  if (s_setup_marker[0] == SETUP_MARKER_MAGIC)
+    return static_cast<int32_t>(s_setup_marker[1]);
+#endif
+  return -1;
+}
+
+void Application::setup_added_components(size_t first) {
+  if (this->components_.size() > first + 1)
+    insertion_sort_by_priority<decltype(this->components_.begin()), &Component::get_actual_setup_priority>(
+        this->components_.begin() + first, this->components_.end());
+  for (size_t i = first; i < this->components_.size(); i++) {
+    if (this->stop_setup_) {
+      for (size_t rest = i; rest < this->components_.size(); rest++)
+        this->components_[rest]->set_component_state_(COMPONENT_STATE_FAILED);
+      break;
+    }
+    if (static_cast<int32_t>(i) == this->setup_skip_) {
+      ESP_LOGE(TAG, "Component %u crashed during its setup: left out", static_cast<unsigned>(i));
+      this->components_[i]->set_component_state_(COMPONENT_STATE_FAILED);
+      this->setup_skip_ = -1;
+      continue;
+    }
+#ifdef USE_ESP32
+    s_setup_marker[0] = SETUP_MARKER_MAGIC;
+    s_setup_marker[1] = static_cast<uint32_t>(i);
+#endif
+    this->setup_done_ = static_cast<uint32_t>(i);
+    this->loop_component_start_time_ = MillisInternal::get();
+    this->components_[i]->call();
+    this->scheduler.process_to_add();
+    this->feed_wdt();
+  }
+#ifdef USE_ESP32
+  s_setup_marker[0] = 0;
+#endif
+  this->stop_setup_ = false;
+  this->looping_components_.clear();
+  this->calculate_looping_components_();
+  for (uint16_t i = 0; i < this->looping_components_active_end_; i++) {
+    this->looping_components_[i]->set_component_state_(COMPONENT_STATE_LOOP);
+  }
   this->schedule_dump_config();
 }
 
