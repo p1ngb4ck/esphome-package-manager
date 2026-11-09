@@ -37,6 +37,7 @@
 #endif
 #include "esphome/core/wake.h"
 #include "esphome/core/entity_includes.h"
+#include "esphome/core/entity_list.h"
 
 #ifdef USE_RUNTIME_STATS
 namespace esphome::runtime_stats {
@@ -119,10 +120,17 @@ class Application {
 // into a single call site, saving flash and a `main.cpp` line per entity.
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
-  void register_##singular(type *obj) { this->plural##_.push_back(obj); } \
+  void register_##singular(type *obj) { \
+    if (this->plural##_.push_back(obj) && this->is_setup_complete()) \
+      this->entities_changed_callbacks_.call(); \
+  } \
   void register_##singular(type *obj, const char *name, uint32_t object_id_hash, uint32_t entity_fields) { \
     obj->configure_entity_(name, object_id_hash, entity_fields); \
-    this->plural##_.push_back(obj); \
+    this->register_##singular(obj); \
+  } \
+  void unregister_##singular(type *obj) { \
+    if (this->plural##_.remove(obj)) \
+      this->entities_changed_callbacks_.call(); \
   }
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
@@ -327,6 +335,14 @@ class Application {
   /// forced bit doesn't get wiped. Stored as a free bit on app_state_
   /// (bit 6) to avoid costing additional RAM.
   bool is_setup_complete() const { return (this->app_state_ & APP_STATE_SETUP_COMPLETE) != 0; }
+
+  void notify_entities_changed() {
+    if (this->is_setup_complete())
+      this->entities_changed_callbacks_.call();
+  }
+  template<typename F> void add_on_entities_changed_callback(F &&callback) {
+    this->entities_changed_callbacks_.add(std::forward<F>(callback));
+  }
 
 // Helper macro for entity getter method declarations
 #ifdef USE_DEVICES
@@ -536,6 +552,8 @@ class Application {
   bool in_loop_{false};
   volatile bool has_pending_enable_loop_requests_{false};
 
+  LazyCallbackManager<void()> entities_changed_callbacks_;
+
   // StaticVectors (largest members - contain actual array data inline)
   StaticVector<Component *, ESPHOME_COMPONENT_COUNT> components_{};
 
@@ -547,7 +565,7 @@ class Application {
 #endif
 // Entity StaticVector fields (generated from entity_types.h)
 // NOLINTBEGIN(bugprone-macro-parentheses)
-#define ENTITY_TYPE_(type, singular, plural, count, upper) StaticVector<type *, count> plural##_{};
+#define ENTITY_TYPE_(type, singular, plural, count, upper) EntityList<type *, count> plural##_{};
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
 #include "esphome/core/entity_types.h"
