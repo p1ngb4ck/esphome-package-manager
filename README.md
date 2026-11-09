@@ -1,16 +1,25 @@
-# ESPHome [![Discord Chat](https://img.shields.io/discord/429907082951524364.svg)](https://discord.gg/KhAMKrd) [![GitHub release](https://img.shields.io/github/release/esphome/esphome.svg)](https://GitHub.com/esphome/esphome/releases/) [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/esphome/esphome)
+# Registrations a package makes can be undone
 
-<a href="https://esphome.io/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://media.esphome.io/logo/logo-text-on-dark.svg">
-    <img src="https://media.esphome.io/logo/logo-text-on-light.svg" alt="ESPHome Logo">
-  </picture>
-</a>
+A component registers callbacks with others: a listener on the network state, a timer, a state callback on a sensor.
+Removing a package means every one of those registrations has to disappear with it, or the core calls into code that
+no longer exists.
+
+## What it brings
+
+- **Packages can be stopped and removed safely.** While package code runs, every callback it adds is noted together with
+  the exact way to take it out again; a stop removes exactly those and nothing else.
+- **Timers go with their component.** `Scheduler::cancel_component` cancels every timeout, interval and deferred call of
+  one component.
+- **Packages may register more than the core counted.** A static callback list sized at compile time overflows into a
+  normal list instead of dropping the registration of a package built later.
+- **Stopping is refused while it is unsafe.** While LVGL is paused nothing of LVGL may be touched, so stop, disable,
+  remove and the restart after an update are refused with an INFO line, and the package index changes only after a
+  stop has succeeded.
+
+## Options
+
+None. Outside package code the hook is a null pointer and nothing is noted.
 
 ---
 
-[Documentation](https://esphome.io) -- [Issues](https://github.com/esphome/esphome/issues) -- [Feature requests](https://github.com/orgs/esphome/discussions)
-
----
-
-[![ESPHome - A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/esphome.png)](https://www.openhomefoundation.org/)
+Part of [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager): the whole topic and every branch are in its README, every option in [ALL-OPTIONS.md](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md).
