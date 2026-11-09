@@ -1,16 +1,36 @@
-# ESPHome [![Discord Chat](https://img.shields.io/discord/429907082951524364.svg)](https://discord.gg/KhAMKrd) [![GitHub release](https://img.shields.io/github/release/esphome/esphome.svg)](https://GitHub.com/esphome/esphome/releases/) [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/esphome/esphome)
+# LVGL with packages
 
-<a href="https://esphome.io/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://media.esphome.io/logo/logo-text-on-dark.svg">
-    <img src="https://media.esphome.io/logo/logo-text-on-light.svg" alt="ESPHome Logo">
-  </picture>
-</a>
+Packages add whole apps to the display: their own pages, widgets and actions.
+
+## What it brings
+
+- Pages, widgets and event callbacks of a package are removed when it stops; another page is shown if its page was
+  open, and the page indices follow.
+- With packages configured, every widget type is available to packages, also the ones the firmware itself does not use.
+- `add_on_resume_callback`: code that refreshes its UI after LVGL was paused.
+- While LVGL is paused nothing of LVGL may be touched, so package stops are refused meanwhile.
+- `config_cache`: the computed widget state is generated once, kept in the default package store and loaded at boot.
+
+## Most important options
+
+```yaml
+lvgl:
+  config_cache: true
+```
+
+```yaml
+package_manager:
+  packages:
+    my_app:
+      file: apps/my_app.yaml
+      title: My app
+      section: Apps
+```
+
+`config_cache` defaults to `false`.
 
 ---
 
-[Documentation](https://esphome.io) -- [Issues](https://github.com/esphome/esphome/issues) -- [Feature requests](https://github.com/orgs/esphome/discussions)
+Needs: `pr/package-manager`.
 
----
-
-[![ESPHome - A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/esphome.png)](https://www.openhomefoundation.org/)
+Part of [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager): the whole topic and every branch are in its README, every option in [ALL-OPTIONS.md](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md).
