@@ -877,6 +877,8 @@ async def to_code(config):
     # set_sta() stores one network at run time even when none is configured
     cg.add_define("WIFI_NETWORK_COUNT", max(1, len(networks)))
     if networks:
+        if config.get(CONF_SAVED_NETWORKS) is not None:
+            cg.add(var.init_sta(len(networks)))
         if len(networks) > 1:
             # The ESP32 scan can filter one SSID in the driver; with several the whole list is kept
             cg.add_define("USE_WIFI_MULTI_SSID")
@@ -958,16 +960,15 @@ async def to_code(config):
         cg.add_define("WIFI_SAVED_NETWORKS_MAX", saved_networks)
         # Several networks and a manual address each, at runtime; the networks around stay for the list
         cg.add_define("USE_WIFI_MULTI_SSID")
-        has_manual_ip = True
         request_wifi_scan_results()
 
     # Only define USE_WIFI_MANUAL_IP if any AP uses manual IP
-    if manual_ip_entries:
+    if manual_ip_entries or saved_networks is not None:
         cg.add_define("USE_WIFI_MANUAL_IP")
         cg.extern_progmem_array(
             "esphome::wifi::MANUAL_IP_TABLE",
             cg.uint8,
-            list(b"".join(manual_ip_entries)),
+            list(b"".join(manual_ip_entries)) or [0] * 20,
         )
 
     # The C++ initializers are DEFAULT_REBOOT_TIMEOUT, power save NONE and minimum
