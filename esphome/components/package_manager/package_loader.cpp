@@ -2,6 +2,8 @@
 
 #if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
 
+#include "module_abi.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -19,11 +21,14 @@ extern "C" int __cxa_atexit(void (*fn)(void *), void *arg, void *dso);
 namespace esphome::package_manager {
 
 static const char *const TAG = "package_manager.loader";
-static constexpr uintptr_t DATA_WINDOW = 0x08000000;
+static constexpr uintptr_t DATA_WINDOW = 0x00800000;
+static constexpr uintptr_t CODE_WINDOWS = 0x4B000000;
 static constexpr uintptr_t PAGE = 0x10000;
 static constexpr uint16_t EM_RISCV = 243;
+static constexpr uint16_t ET_EXEC = 2;
 static constexpr uint16_t ET_DYN = 3;
 static constexpr uint32_t PT_LOAD = 1;
+static constexpr uint32_t PF_X = 1;
 static constexpr uint32_t PT_DYNAMIC = 2;
 static constexpr int32_t DT_NULL = 0;
 static constexpr int32_t DT_PLTRELSZ = 2;
@@ -40,11 +45,13 @@ static constexpr int32_t DT_INIT_ARRAY = 25;
 static constexpr int32_t DT_FINI_ARRAY = 26;
 static constexpr int32_t DT_INIT_ARRAYSZ = 27;
 static constexpr int32_t DT_FINI_ARRAYSZ = 28;
+static constexpr int32_t DT_RELR = 36;
 static constexpr uint32_t R_RISCV_NONE = 0;
 static constexpr uint32_t R_RISCV_32 = 1;
 static constexpr uint32_t R_RISCV_RELATIVE = 3;
 static constexpr uint32_t R_RISCV_JUMP_SLOT = 5;
 static constexpr uint8_t STB_WEAK = 2;
+static constexpr uint16_t SHN_ABS = 0xFFF1;
 
 struct ElfSym {
   uint32_t name;
@@ -87,6 +94,19 @@ bool LoadedPackage::owns(const void *address) const {
 }
 
 void *LoadedPackage::symbol(const char *name) const {
+  if (this->ok() && this->window_ != nullptr) {
+    if (std::strcmp(name, "module_init") == 0)
+      return reinterpret_cast<void *>(this->window_->init);
+    if (std::strcmp(name, "module_stop") == 0)
+      return reinterpret_cast<void *>(this->window_->stop);
+    if (std::strcmp(name, "module_deinit") == 0)
+      return reinterpret_cast<void *>(this->window_->deinit);
+    for (uint32_t i = 0; i < this->window_->export_count; i++) {
+      if (std::strcmp(this->window_->exports[i].name, name) == 0)
+        return this->window_->exports[i].address;
+    }
+    return nullptr;
+  }
   if (!this->ok() || this->symtab_ == nullptr)
     return nullptr;
   auto match = [this, name](uint32_t index) -> void * {
@@ -198,6 +218,8 @@ void PackageLoader::unmap_pages_(uintptr_t start, uintptr_t end) {
 uintptr_t PackageLoader::resolve_(const LoadedPackage &pkg, uint32_t index, SymbolLookup lookup, void *ctx) {
   ElfSym sym;
   std::memcpy(&sym, pkg.symtab_ + index * sizeof(ElfSym), sizeof(sym));
+  if (sym.shndx == SHN_ABS)
+    return sym.value;
   if (sym.shndx != 0)
     return pkg.base_ + sym.value;
   const char *name = pkg.strtab_ + sym.name;
@@ -211,6 +233,39 @@ uintptr_t PackageLoader::resolve_(const LoadedPackage &pkg, uint32_t index, Symb
     this->error_ = this->detail_;
   }
   return address;
+}
+
+bool PackageLoader::relocate_relr_(LoadedPackage &pkg, const uint8_t *image, size_t size, uint32_t table) {
+  if (table + sizeof(uint32_t) > size)
+    return this->fail_("packed relocations outside the image");
+  const uint32_t count = read_at<uint32_t>(image, table);
+  if (table + sizeof(uint32_t) * (count + 1) > size)
+    return this->fail_("packed relocations outside the image");
+  auto apply = [&pkg](uint32_t offset) {
+    if (offset < pkg.data_start_ || offset + sizeof(uint32_t) > pkg.data_end_)
+      return false;
+    uint32_t value;
+    std::memcpy(&value, reinterpret_cast<const void *>(pkg.base_ + offset), sizeof(value));
+    value += pkg.base_;
+    std::memcpy(reinterpret_cast<void *>(pkg.base_ + offset), &value, sizeof(value));
+    return true;
+  };
+  uint32_t where = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t entry = read_at<uint32_t>(image, table + sizeof(uint32_t) * (i + 1));
+    if ((entry & 1) == 0) {
+      if (!apply(entry))
+        return this->fail_("relocation outside the package data");
+      where = entry + sizeof(uint32_t);
+      continue;
+    }
+    for (uint32_t bit = 1; bit < 32; bit++) {
+      if (((entry >> bit) & 1) != 0 && !apply(where + (bit - 1) * sizeof(uint32_t)))
+        return this->fail_("relocation outside the package data");
+    }
+    where += 31 * sizeof(uint32_t);
+  }
+  return true;
 }
 
 bool PackageLoader::relocate_(LoadedPackage &pkg, const uint8_t *table, uint32_t bytes, SymbolLookup lookup,
@@ -241,19 +296,23 @@ bool PackageLoader::relocate_(LoadedPackage &pkg, const uint8_t *table, uint32_t
   return true;
 }
 
-bool PackageLoader::load(const uint8_t *image, size_t size, LoadedPackage &pkg, SymbolLookup lookup, void *ctx) {
+bool PackageLoader::prepare(const uint8_t *image, size_t size, LoadedPackage &pkg, SymbolLookup lookup, void *ctx) {
   this->error_ = nullptr;
   if (pkg.ok())
     return true;
   if (size < 52 || std::memcmp(image, "\x7f" "ELF", 4) != 0 || image[4] != 1 || image[5] != 1 ||
-      read_at<uint16_t>(image, 16) != ET_DYN || read_at<uint16_t>(image, 18) != EM_RISCV)
+      read_at<uint16_t>(image, 18) != EM_RISCV)
+    return this->fail_("not a RISC-V package");
+  if (read_at<uint16_t>(image, 16) == ET_EXEC)
+    return this->load_window_(image, size, pkg);
+  if (read_at<uint16_t>(image, 16) != ET_DYN)
     return this->fail_("not a RISC-V shared object");
   const uint32_t phoff = read_at<uint32_t>(image, 28);
   const uint16_t phentsize = read_at<uint16_t>(image, 42);
   const uint16_t phnum = read_at<uint16_t>(image, 44);
   if (phentsize < 32 || phoff + static_cast<size_t>(phnum) * phentsize > size)
     return this->fail_("program headers outside the image");
-  const uintptr_t base = reinterpret_cast<uintptr_t>(image);
+  uint32_t code_bytes = 0;
   uint32_t data_start = UINT32_MAX;
   uint32_t data_end = 0;
   uint32_t dyn_offset = 0;
@@ -275,18 +334,64 @@ bool PackageLoader::load(const uint8_t *image, size_t size, LoadedPackage &pkg, 
       data_end = std::max(data_end, vaddr + memsz);
     } else if (type == PT_LOAD && (offset != vaddr || memsz != filesz)) {
       return this->fail_("code segment is not its file image");
+    } else if (type == PT_LOAD) {
+      code_bytes = std::max(code_bytes, offset + filesz);
     }
   }
   if (dyn_bytes == 0)
     return this->fail_("no dynamic section");
   if (data_start == UINT32_MAX)
     data_start = data_end = DATA_WINDOW;
-  if (data_end > data_start && !this->map_pages_(base + data_start, base + data_end))
+  if (code_bytes == 0 || code_bytes > DATA_WINDOW || data_end - DATA_WINDOW > DATA_WINDOW)
+    return this->fail_("package does not fit a code window");
+  const uint32_t code_mapped = (code_bytes + PAGE - 1) & ~(PAGE - 1);
+  const uint32_t span = std::max<uint32_t>(code_mapped, (data_end - DATA_WINDOW + PAGE - 1) & ~(PAGE - 1));
+  uintptr_t base = CODE_WINDOWS;
+  for (bool moved = true; moved;) {
+    moved = false;
+    for (const LoadedPackage *other = loaded_head; other != nullptr; other = other->next_) {
+      if (other->span_ != 0 && base < other->base_ + other->span_ && other->base_ < base + span) {
+        base = other->base_ + other->span_;
+        moved = true;
+      }
+    }
+  }
+  if (base + span > CODE_WINDOWS + DATA_WINDOW)
+    return this->fail_("no free code window");
+  void *block = heap_caps_aligned_alloc(PAGE, code_mapped, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (block == nullptr)
+    return this->fail_("no PSRAM for the package code");
+  std::memcpy(block, image, code_bytes);
+  esp_cache_msync(block, code_mapped, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+  esp_paddr_t paddr = 0;
+  mmu_target_t target{};
+  void *mapped = nullptr;
+  esp_err_t err = esp_mmu_vaddr_to_paddr(block, &paddr, &target);
+  if (err == ESP_OK) {
+    err = esp_mmu_map_virt(base, paddr, code_mapped, MMU_TARGET_PSRAM0,
+                           static_cast<mmu_mem_caps_t>(MMU_MEM_CAP_EXEC | MMU_MEM_CAP_READ | MMU_MEM_CAP_32BIT),
+                           ESP_MMU_MMAP_FLAG_PADDR_SHARED, &mapped);
+  }
+  if (err != ESP_OK) {
+    heap_caps_free(block);
+    snprintf(this->detail_, sizeof(this->detail_), "mapping code 0x%08x failed: %s", static_cast<unsigned>(base),
+             esp_err_to_name(err));
+    return this->fail_(this->detail_);
+  }
+  esp_cache_msync(reinterpret_cast<void *>(base), code_mapped,
+                  ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+  if (data_end > data_start && !this->map_pages_(base + data_start, base + data_end)) {
+    esp_mmu_unmap(mapped);
+    heap_caps_free(block);
     return false;
+  }
   pkg.base_ = base;
+  pkg.span_ = span;
   pkg.image_ = image;
   pkg.data_start_ = data_start;
   pkg.data_end_ = data_end;
+  pkg.code_mapped_ = mapped;
+  pkg.code_block_ = block;
   for (uint16_t i = 0; i < phnum; i++) {
     const uint8_t *ph = image + phoff + i * phentsize;
     const uint32_t vaddr = read_at<uint32_t>(ph, 8);
@@ -298,6 +403,7 @@ bool PackageLoader::load(const uint8_t *image, size_t size, LoadedPackage &pkg, 
     std::memset(reinterpret_cast<void *>(base + vaddr + filesz), 0, memsz - filesz);
   }
   uint32_t rela = 0, rela_bytes = 0, jmprel = 0, jmprel_bytes = 0, init = 0, init_array = 0, init_bytes = 0;
+  uint32_t relr = 0;
   for (uint32_t offset = 0; offset + 8 <= dyn_bytes; offset += 8) {
     const int32_t tag = read_at<int32_t>(image, dyn_offset + offset);
     const uint32_t value = read_at<uint32_t>(image, dyn_offset + offset + 4);
@@ -343,6 +449,9 @@ bool PackageLoader::load(const uint8_t *image, size_t size, LoadedPackage &pkg, 
       case DT_FINI_ARRAYSZ:
         pkg.fini_count_ = value / sizeof(uintptr_t);
         break;
+      case DT_RELR:
+        relr = value;
+        break;
       case DT_TEXTREL:
         this->unload(pkg);
         return this->fail_("package needs relocations in its code");
@@ -357,24 +466,146 @@ bool PackageLoader::load(const uint8_t *image, size_t size, LoadedPackage &pkg, 
   pkg.symbols_ = pkg.hash_ != nullptr ? pkg.hash_[1]
                                       : static_cast<uint32_t>(reinterpret_cast<const uint8_t *>(pkg.strtab_) -
                                                               pkg.symtab_) / sizeof(ElfSym);
-  if ((rela_bytes != 0 && !this->relocate_(pkg, image + rela, rela_bytes, lookup, ctx)) ||
+  if ((relr != 0 && !this->relocate_relr_(pkg, image, size, relr)) ||
+      (rela_bytes != 0 && !this->relocate_(pkg, image + rela, rela_bytes, lookup, ctx)) ||
       (jmprel_bytes != 0 && !this->relocate_(pkg, image + jmprel, jmprel_bytes, lookup, ctx))) {
     const char *error = this->error_;
     this->unload(pkg);
     return this->fail_(error);
   }
-  pkg.next_ = loaded_head;
-  loaded_head = &pkg;
-  if (init != 0)
-    reinterpret_cast<void (*)()>(base + init)();
-  for (uint32_t i = 0; i < init_bytes / sizeof(uintptr_t); i++) {
-    uintptr_t fn;
-    std::memcpy(&fn, reinterpret_cast<const void *>(base + init_array + i * sizeof(uintptr_t)), sizeof(fn));
-    if (fn != 0 && fn != UINTPTR_MAX)
-      reinterpret_cast<void (*)()>(fn)();
-  }
+  pkg.init_ = init != 0 ? base + init : 0;
+  pkg.init_array_ = base + init_array;
+  pkg.init_bytes_ = init_bytes;
   ESP_LOGD(TAG, "loaded at 0x%08x, data 0x%08x-0x%08x", static_cast<unsigned>(base),
            static_cast<unsigned>(base + data_start), static_cast<unsigned>(base + data_end));
+  return true;
+}
+
+void PackageLoader::finish(LoadedPackage &pkg) {
+  if (pkg.window_ == nullptr) {
+    pkg.next_ = loaded_head;
+    loaded_head = &pkg;
+    if (pkg.init_ != 0)
+      reinterpret_cast<void (*)()>(pkg.init_)();
+    for (uint32_t i = 0; i < pkg.init_bytes_ / sizeof(uintptr_t); i++) {
+      uintptr_t fn;
+      std::memcpy(&fn, reinterpret_cast<const void *>(pkg.init_array_ + i * sizeof(uintptr_t)), sizeof(fn));
+      if (fn != 0 && fn != UINTPTR_MAX)
+        reinterpret_cast<void (*)()>(fn)();
+    }
+  }
+  pkg.ready_ = true;
+}
+
+bool PackageLoader::load_block(uint8_t *block, size_t size, size_t capacity, LoadedPackage &pkg) {
+  this->error_ = nullptr;
+  if (pkg.ok())
+    return true;
+  if (size < 52 || std::memcmp(block, "\x7f" "ELF", 4) != 0 || block[4] != 1 || block[5] != 1 ||
+      read_at<uint16_t>(block, 18) != EM_RISCV || read_at<uint16_t>(block, 16) != ET_EXEC)
+    return this->fail_("not a RISC-V window image");
+  pkg.ready_ = this->load_window_(block, size, pkg, block, capacity);
+  return pkg.ready_;
+}
+
+bool PackageLoader::load_window_(const uint8_t *image, size_t size, LoadedPackage &pkg, uint8_t *own,
+                                 size_t capacity) {
+  const uint32_t entry = read_at<uint32_t>(image, 24);
+  const uint32_t phoff = read_at<uint32_t>(image, 28);
+  const uint16_t phentsize = read_at<uint16_t>(image, 42);
+  const uint16_t phnum = read_at<uint16_t>(image, 44);
+  if (phentsize < 32 || phoff + static_cast<size_t>(phnum) * phentsize > size)
+    return this->fail_("program headers outside the image");
+  uintptr_t window = UINTPTR_MAX;
+  uint32_t code_bytes = 0;
+  uintptr_t data_start = UINTPTR_MAX;
+  uintptr_t data_end = 0;
+  for (uint16_t i = 0; i < phnum; i++) {
+    const uint8_t *ph = image + phoff + i * phentsize;
+    if (read_at<uint32_t>(ph, 0) != PT_LOAD)
+      continue;
+    const uint32_t offset = read_at<uint32_t>(ph, 4);
+    const uint32_t vaddr = read_at<uint32_t>(ph, 8);
+    const uint32_t filesz = read_at<uint32_t>(ph, 16);
+    const uint32_t memsz = read_at<uint32_t>(ph, 20);
+    if (offset + static_cast<size_t>(filesz) > size)
+      return this->fail_("segment outside the image");
+    if (read_at<uint32_t>(ph, 24) & PF_X) {
+      if (filesz != memsz || vaddr < offset || (window != UINTPTR_MAX && vaddr - offset != window))
+        return this->fail_("window code segment is not its file image");
+      window = vaddr - offset;
+      code_bytes = std::max(code_bytes, offset + filesz);
+    } else {
+      data_start = std::min<uintptr_t>(data_start, vaddr);
+      data_end = std::max<uintptr_t>(data_end, vaddr + memsz);
+    }
+  }
+  if (window == UINTPTR_MAX || window % PAGE != 0 || entry < window || entry >= window + code_bytes)
+    return this->fail_("no code window");
+  const uint32_t mapped_bytes = (code_bytes + PAGE - 1) & ~(PAGE - 1);
+  const bool in_place = own != nullptr && reinterpret_cast<uintptr_t>(own) % PAGE == 0 && capacity >= mapped_bytes;
+  void *block = in_place ? own : heap_caps_aligned_alloc(PAGE, mapped_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (block == nullptr)
+    return this->fail_("no PSRAM for the window code");
+  if (!in_place)
+    std::memcpy(block, image, code_bytes);
+  esp_cache_msync(block, mapped_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+  esp_paddr_t paddr = 0;
+  mmu_target_t target{};
+  void *mapped = nullptr;
+  esp_err_t err = esp_mmu_vaddr_to_paddr(block, &paddr, &target);
+  if (err == ESP_OK) {
+    err = esp_mmu_map_virt(window, paddr, mapped_bytes, MMU_TARGET_PSRAM0,
+                           static_cast<mmu_mem_caps_t>(MMU_MEM_CAP_EXEC | MMU_MEM_CAP_READ | MMU_MEM_CAP_32BIT),
+                           ESP_MMU_MMAP_FLAG_PADDR_SHARED, &mapped);
+  }
+  if (err != ESP_OK) {
+    if (!in_place)
+      heap_caps_free(block);
+    snprintf(this->detail_, sizeof(this->detail_), "mapping window 0x%08x failed: %s", static_cast<unsigned>(window),
+             esp_err_to_name(err));
+    return this->fail_(this->detail_);
+  }
+  esp_cache_msync(reinterpret_cast<void *>(window), mapped_bytes,
+                  ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+  const auto *descriptor = reinterpret_cast<const package_window_t *>(entry);
+  if (descriptor->magic != PACKAGE_WINDOW_MAGIC || descriptor->abi_version != ESPHOME_MODULE_ABI_VERSION) {
+    esp_mmu_unmap(mapped);
+    if (!in_place)
+      heap_caps_free(block);
+    return this->fail_("window descriptor does not match this core");
+  }
+  if (data_end > data_start && !this->map_pages_(data_start, data_end)) {
+    esp_mmu_unmap(mapped);
+    if (!in_place)
+      heap_caps_free(block);
+    return false;
+  }
+  for (uint16_t i = 0; i < phnum; i++) {
+    const uint8_t *ph = image + phoff + i * phentsize;
+    if (read_at<uint32_t>(ph, 0) != PT_LOAD || (read_at<uint32_t>(ph, 24) & PF_X))
+      continue;
+    const uint32_t vaddr = read_at<uint32_t>(ph, 8);
+    const uint32_t filesz = read_at<uint32_t>(ph, 16);
+    const uint32_t memsz = read_at<uint32_t>(ph, 20);
+    std::memcpy(reinterpret_cast<void *>(vaddr), image + read_at<uint32_t>(ph, 4), filesz);
+    std::memset(reinterpret_cast<void *>(vaddr + filesz), 0, memsz - filesz);
+  }
+  pkg.base_ = window;
+  pkg.image_ = image;
+  pkg.data_start_ = data_end > data_start ? data_start - window : 0;
+  pkg.data_end_ = data_end > data_start ? data_end - window : 0;
+  pkg.window_ = descriptor;
+  pkg.code_mapped_ = mapped;
+  pkg.code_block_ = in_place ? nullptr : block;
+  pkg.next_ = loaded_head;
+  loaded_head = &pkg;
+  for (auto *fn = descriptor->init_start; fn != nullptr && fn < descriptor->init_end; fn++) {
+    if (*fn != nullptr)
+      (*fn)();
+  }
+  ESP_LOGD(TAG, "window at 0x%08x, data 0x%08x-0x%08x", static_cast<unsigned>(window),
+           static_cast<unsigned>(data_start), static_cast<unsigned>(data_end));
   return true;
 }
 
@@ -403,6 +634,10 @@ void PackageLoader::unload(LoadedPackage &pkg) {
     RAMAllocator<PackageExit>(RAMAllocator<PackageExit>::ALLOC_EXTERNAL).deallocate(pkg.exits_, pkg.exit_capacity_);
   if (pkg.data_end_ > pkg.data_start_)
     this->unmap_pages_(pkg.base_ + pkg.data_start_, pkg.base_ + pkg.data_end_);
+  if (pkg.code_mapped_ != nullptr)
+    esp_mmu_unmap(pkg.code_mapped_);
+  if (pkg.code_block_ != nullptr)
+    heap_caps_free(pkg.code_block_);
   pkg = LoadedPackage{};
 }
 
