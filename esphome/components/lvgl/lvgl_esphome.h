@@ -269,6 +269,15 @@ class LvglComponent final : public PollingComponent {
   static void render_start_cb(lv_event_t *event);
   void dump_config() override;
   lv_display_t *get_disp() { return this->disp_; }
+  void for_each_group_object(lv_group_t *group, void (*callback)(lv_obj_t *));
+#ifdef USE_LVGL_CONFIG_CACHE
+  static uint32_t config_fingerprint(uint32_t seed, const void *data, size_t len);
+  size_t config_state_size();
+  void config_state_save(uint8_t *out, size_t size, uint32_t fingerprint);
+  bool config_state_load(const uint8_t *data, size_t size, uint32_t fingerprint);
+  void config_state_generate();
+  bool config_held_{true};
+#endif
   lv_obj_t *get_screen_active() { return lv_display_get_screen_active(this->disp_); }
   // Pause or resume the display.
   // @param paused If true, pause the display. If false, resume the display.
