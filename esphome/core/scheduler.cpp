@@ -662,6 +662,15 @@ uint32_t HOT Scheduler::execute_item_(SchedulerItem *item, uint32_t now) {
 }
 
 // Common implementation for cancel operations - handles locking
+void Scheduler::cancel_component(Component *component) {
+  LockGuard guard{this->lock_};
+#ifndef ESPHOME_THREAD_SINGLE
+  this->mark_component_items_removed_locked_(this->defer_queue_, component);
+#endif
+  this->to_remove_add_locked_(this->mark_component_items_removed_locked_(this->items_, component));
+  this->mark_component_items_removed_locked_(this->to_add_, component);
+}
+
 bool HOT Scheduler::cancel_item_(Component *component, NameType name_type, const char *static_name, uint32_t hash_or_id,
                                  SchedulerItem::Type type) {
   LockGuard guard{this->lock_};

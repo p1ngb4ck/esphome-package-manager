@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 from esphome.const import CONF_FILE, CONF_PLATFORM
@@ -19,6 +20,14 @@ PASS_ENV = "ESPHOME_PACKAGE_PASS"
 CORE_ENV = "ESPHOME_PACKAGE_CORE"
 TOOLCHAIN_ENV = "ESPHOME_PACKAGE_TOOLCHAIN"
 CONF_DEPENDS = "depends"
+CONF_TITLE = "title"
+CONF_SECTION = "section"
+SECTIONS = ("Apps", "Emulators", "Sensors", "Libraries")
+
+
+def package_title(name: str, entry: dict[str, Any]) -> str:
+    title = entry.get(CONF_TITLE) or name.replace("_", " ")
+    return title[:1].upper() + title[1:]
 CORE_SUFFIX = "__core"
 EXTEND = {"api", "esphome", "lvgl"}
 LOOKUP = {"script"}
@@ -46,6 +55,20 @@ _LV_CREATE = re.compile(r"^\s*(\w+)\s*=\s*lv_\w+_create\((.*)\)\s*;\s*$", re.S)
 
 def package_pass() -> bool:
     return PASS_ENV in os.environ
+
+
+KEY_FILE_PACKAGES = "package_manager_file_packages"
+
+
+def add_file_package(item: dict[str, Any]) -> None:
+    CORE.data.setdefault(KEY_FILE_PACKAGES, []).append(item)
+
+
+def file_package_items(abi: int) -> list[dict[str, Any]]:
+    return [
+        {"ids": [], "options": [], "depends": [], **item, "kind": "file", "abi": abi}
+        for item in CORE.data.get(KEY_FILE_PACKAGES, [])
+    ]
 
 
 def _entity_header() -> str:
@@ -84,13 +107,18 @@ def _mine(found: set[str], target: str) -> bool:
     return target in found and not (found & (PACKAGE_DOCUMENTS - {target}))
 
 
+def _whole_domain(domain: str, target: str) -> bool:
+    found = _defined_in(CORE.config.get(domain))
+    return bool(found) and found <= {target}
+
+
 def _owned(declared: Any, path: list[Any], target: str) -> bool:
     if declared.is_manual:
         document = _range_document(declared.id)
         if document is not None:
             return document == target
     for depth in range(len(path) - 1, 0, -1):
-        if depth == 1 and path[0] in EXTEND:
+        if depth == 1 and path[0] in EXTEND and not _whole_domain(path[0], target):
             return False
         try:
             node = CORE.config.get_nested_item(path[:depth])
@@ -128,13 +156,31 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
     exports.manifest(ids)
     language = CORE.data.get("runtime_language", {}).get("keys", [])
     (libs / "language_keys.json").write_text(json.dumps(language), encoding="utf-8")
+    by_document = {str(Path(packages[name][CONF_FILE]).resolve()): name for name in packages}
+    shared: dict[str, list[str]] = {}
+    for component, documents in CORE.data.get(KEY_PLACEMENT, {}).get("users", {}).items():
+        users = [by_document[document] for document in documents if document in by_document]
+        if users:
+            shared[component] = users
+    for component in shared:
+        _copy_component(component, libs / comp_package(component) / "src")
+        (libs / f"{comp_package(component)}.exports.json").write_text("{}\n", encoding="utf-8")
     plan = [
-        {"name": name, "document": str(Path(packages[name][CONF_FILE]).resolve()), "depends": dependencies(packages, name)}
+        {
+            "name": name,
+            "document": str(Path(packages[name][CONF_FILE]).resolve()),
+            "depends": [
+                *(comp_package(component) for component, users in sorted(shared.items()) if name in users),
+                *dependencies(packages, name),
+            ],
+            "components": sorted(component for component, users in shared.items() if name in users),
+        }
         for name in _order(packages)
     ]
     (libs / "passes.json").write_text(json.dumps(plan), encoding="utf-8")
-    if hasattr(os, "fork"):
-        _run_pass(libs, None)
+    _report(plan, shared)
+    if _pass_host is not None:
+        _run_pass_host()
     else:
         for index in range(len(plan)):
             _run_pass(libs, index)
@@ -164,19 +210,31 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
                 runtime_language.register_text(text)
         for platform, count in item.pop("platform_counts").items():
             CORE.platform_counts[platform] += count
-        item["depends"] = [dep.replace("_", "-") for dep in dependencies(packages, name)] + [
+        item["title"] = package_title(name, packages[name])
+        if CONF_SECTION in packages[name]:
+            item["section"] = packages[name][CONF_SECTION]
+        item["depends"] = [dep.replace("_", "-") for dep in entry["depends"]] + [
             lib_package(component).replace("_", "-") for component in needed
         ]
         items.append(item)
-    items = [*lib_items.values(), *items]
+    comp_items = [_comp_item(component, users, shared, libs) for component, users in sorted(shared.items())]
+    items = [*lib_items.values(), *comp_items, *items]
     for platform in _entity_singulars():
         if platform != "singular" and not CORE.platform_counts[platform]:
             CORE.platform_counts[platform] = 1
-    abi = exports.emit(ids)
+    imported = {line.split()[0] for item in items for line in item.get("ids", [])}
+    abi = exports.emit({name: text for name, text in ids.items() if name in imported})
     for item in items:
         item["abi"] = abi
-    (libs / "manifest.json").write_text(json.dumps(items, indent=1) + "\n", encoding="utf-8")
+    items += file_package_items(abi)
+    write_manifest(libs, items)
     return items
+
+
+def write_manifest(libs: Path, items: list[dict[str, Any]]) -> None:
+    (libs / "manifest.json").write_text(json.dumps(items, indent=1) + "\n", encoding="utf-8")
+    key = [{field: value for field, value in item.items() if field != "abi"} for item in items]
+    _write_if_changed(libs / "manifest.key", (json.dumps(key, indent=1) + "\n").encode("utf-8"))
 
 
 def _filter_list(config: Any, path: list[Any], items: list[Any], owned) -> list[Any]:
@@ -199,6 +257,192 @@ def _filter_list(config: Any, path: list[Any], items: list[Any], owned) -> list[
     return [item for index, item in enumerate(items) if index not in gone]
 
 
+KEY_PLACEMENT = "package_manager_placement"
+
+
+def comp_package(component: str) -> str:
+    return "comp_" + component
+
+
+def _copy_component(component: str, source_root: Path) -> list[str]:
+    from esphome import loader
+
+    manifest = loader.get_component(component)
+    headers: list[str] = []
+    for resource in manifest.resources if manifest is not None else []:
+        target = Path(resource.package.replace(".", "/")) / resource.resource
+        with resource.path() as source:
+            _write_if_changed(source_root / target, Path(source).read_bytes())
+        if target.suffix in (".h", ".hpp"):
+            headers.append(f'#include "{target.as_posix()}"')
+    return headers
+
+
+def _comp_item(component: str, users: list[str], shared: dict[str, list[str]], libs: Path) -> dict[str, Any]:
+    name = comp_package(component)
+    root = libs / name
+    headers = _copy_component(component, root / "src")
+    loads = _component_deps(component)
+    for other in sorted(loads & set(shared)):
+        other_root = libs / comp_package(other) / "src"
+        for header in other_root.rglob("*"):
+            if header.suffix in (".h", ".hpp"):
+                _write_if_changed(root / "src" / header.relative_to(other_root), header.read_bytes())
+    include = root / "include"
+    (include / "esphome" / "core").mkdir(parents=True, exist_ok=True)
+    _write_if_changed(
+        include / "esphome" / "core" / "defines.h",
+        (libs / users[0] / "include" / "esphome" / "core" / "defines.h").read_bytes(),
+    )
+    core_header = Path(CORE.relative_src_path("esphome.h")).resolve().as_posix()
+    _write_if_changed(
+        include / "esphome.h",
+        ("#pragma once\n" + f'#include "{core_header}"\n' + "\n".join(headers) + "\n").encode("utf-8"),
+    )
+    glue = libs / f"{name}.lib.cpp"
+    tables_file = libs / f"{name}.tables.cpp"
+    tables = tables_file.read_text(encoding="utf-8") if tables_file.is_file() else ""
+    _write_if_changed(
+        glue,
+        "\n".join(
+            [
+                '#include "esphome.h"',
+                '#include "esphome/components/package_manager/module_abi.h"',
+                '__attribute__((visibility("hidden"))) void *__dso_handle = &__dso_handle;',
+                tables,
+                'extern "C" MODULE_EXPORT uint32_t module_init(const module_host_api_t *host) {',
+                "  return host != nullptr && host->abi_version == ESPHOME_MODULE_ABI_VERSION ? ESPHOME_MODULE_ABI_VERSION : 0;",
+                "}",
+                'extern "C" MODULE_EXPORT uint32_t module_stop(void) { return 1; }',
+                'extern "C" MODULE_EXPORT void module_deinit(void) {}',
+                "",
+            ]
+        ).encode("utf-8"),
+    )
+    digest = hashlib.sha256()
+    digest.update(tables.encode("utf-8"))
+    for path in sorted((root / "src").rglob("*")):
+        if path.is_file():
+            digest.update(path.read_bytes())
+    return {
+        "package": name,
+        "version": "0+" + digest.hexdigest()[:8],
+        "title": f"Component {component}",
+        "glue": str(glue),
+        "include": str(include),
+        "sources": str(root / "src"),
+        "components": [component],
+        "ids": [],
+        "options": [],
+        "depends": [comp_package(other).replace("_", "-") for other in sorted(loads) if other in shared],
+        "manager_api": False,
+    }
+
+
+def _report(plan: list[dict[str, Any]], shared: dict[str, list[str]]) -> None:
+    import logging
+
+    log = logging.getLogger(__name__)
+    for entry in plan:
+        log.info(
+            "package_manager: package %s - components it uses: %s; depends: %s",
+            entry["name"],
+            ", ".join(entry["components"]) or "none",
+            ", ".join(entry["depends"]) or "none",
+        )
+    for component, users in sorted(shared.items()):
+        log.info("package_manager: component %s used by %s: package %s", component, ", ".join(users), comp_package(component))
+
+
+def _component_loads(name: str, conf: Any) -> list[str]:
+    import inspect
+
+    from esphome import loader
+
+    domain, _, platform = name.partition(".")
+    manifest = loader.get_platform(domain, platform) if platform else loader.get_component(domain)
+    if manifest is None:
+        return []
+    auto_load = manifest.auto_load
+    if callable(auto_load):
+        try:
+            auto_load = auto_load(conf) if inspect.signature(auto_load).parameters else auto_load()
+        except (KeyError, TypeError, AttributeError):
+            auto_load = []
+    return [*manifest.dependencies, *auto_load]
+
+
+def _closure(config: Any, roots: list[tuple[str, Any]], edges: dict[str, set[str]] | None = None) -> set[str]:
+    seen: set[str] = set()
+    found: set[str] = set()
+    stack = list(roots)
+    while stack:
+        name, conf = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        domain, _, platform = name.partition(".")
+        found.add(domain)
+        if platform:
+            found.add(platform)
+            stack.append((platform, config.get(platform)))
+        loads = _component_loads(name, conf)
+        if edges is not None:
+            targets = edges.setdefault(platform or domain, set())
+            for load in loads:
+                load_domain, _, load_platform = load.partition(".")
+                targets.add(load_platform or load_domain)
+        stack.extend((load, config.get(load.partition(".")[0])) for load in loads)
+    return found
+
+
+def place_components(config: Any, targets: set[str]) -> dict[str, Any]:
+    def owner_of(node: Any) -> str | None:
+        found = _defined_in(node)
+        mine = found & targets
+        return next(iter(mine)) if len(mine) == 1 and not (found - targets) else None
+
+    roots: dict[str | None, list[tuple[str, Any]]] = {None: []}
+    for domain, conf in config.items():
+        if isinstance(conf, list):
+            for entry in conf:
+                part = roots.setdefault(owner_of(entry), [])
+                part.append((domain, None))
+                if isinstance(entry, dict) and CONF_PLATFORM in entry:
+                    part.append((f"{domain}.{entry[CONF_PLATFORM]}", entry))
+        elif _defined_in(conf):
+            roots.setdefault(owner_of(conf), []).append((domain, conf))
+    from esphome import loader
+
+    def has_sources(component: str) -> bool:
+        manifest = loader.get_component(component)
+        return manifest is not None and any(
+            resource.resource.endswith((".c", ".cpp", ".h", ".hpp")) for resource in manifest.resources
+        )
+
+    edges: dict[str, set[str]] = {}
+    core_needed = _closure(config, roots.pop(None), edges)
+    users: dict[str, list[str]] = {}
+    for document, found in roots.items():
+        for component in sorted(_closure(config, found, edges) - core_needed):
+            if has_sources(component):
+                users.setdefault(component, []).append(document)
+    return {"core": sorted(core_needed), "users": users, "edges": {name: sorted(loads) for name, loads in edges.items()}}
+
+
+def _component_deps(component: str) -> set[str]:
+    edges = CORE.data.get(KEY_PLACEMENT, {}).get("edges", {})
+    found: set[str] = set()
+    stack = list(edges.get(component, []))
+    while stack:
+        name = stack.pop()
+        if name in found or name == component:
+            continue
+        found.add(name)
+        stack.extend(edges.get(name, []))
+    return found
+
+
 def remove_package_nodes(config: Any, documents: list[Path]) -> None:
     targets = {str(document) for document in documents}
 
@@ -206,8 +450,18 @@ def remove_package_nodes(config: Any, documents: list[Path]) -> None:
         found = _defined_in(node)
         return bool(found & targets)
 
+    placement = place_components(config, targets)
+    CORE.data[KEY_PLACEMENT] = placement
     before = {declared.id for declared, _path in config.declare_ids}
-    _remove_nodes(config, owned)
+    _remove_nodes(config, owned, lambda document: document in targets)
+    moved = set(placement["users"])
+    for domain in [domain for domain in config if domain in moved and not _defined_in(config[domain])]:
+        config.declare_ids[:] = [item for item in config.declare_ids if not item[1] or item[1][0] != domain]
+        del config[domain]
+    CORE.loaded_integrations.difference_update(moved)
+    CORE.loaded_platforms.difference_update(
+        {platform for platform in CORE.loaded_platforms if platform.rpartition("/")[2] in moved}
+    )
     removed = before - {declared.id for declared, _path in config.declare_ids}
     mqtt = config.get("mqtt")
     if isinstance(mqtt, dict) and mqtt.get("_publish"):
@@ -225,15 +479,20 @@ def remove_package_nodes(config: Any, documents: list[Path]) -> None:
             stack.extend((value, [*path, index]) for index, value in enumerate(node))
     if references:
         raise EsphomeError(
-            "package_manager: the core config names package objects (the core may not use them): "
+            "package_manager: the core config names package objects (the core may not use them; it calls a package "
+            "through package_manager.call / package_manager::call, the package answers with package_handler): "
             + "; ".join(sorted(references))
         )
 
 
-def _remove_nodes(config: Any, owned) -> None:
+def _remove_nodes(config: Any, owned, owned_by) -> None:
     for domain in list(config):
         conf = config[domain]
-        if domain == "api" and isinstance(conf, dict) and "actions" in conf:
+        found = _defined_in(conf)
+        if domain == "api" and isinstance(conf, dict) and found and all(owned_by(document) for document in found):
+            config.declare_ids[:] = [item for item in config.declare_ids if not item[1] or item[1][0] != domain]
+            del config[domain]
+        elif domain == "api" and isinstance(conf, dict) and "actions" in conf:
             conf["actions"] = _filter_list(config, [domain, "actions"], conf["actions"], owned)
         elif domain == "esphome":
             for key in ("on_boot", "on_shutdown"):
@@ -262,9 +521,75 @@ def removal_step(documents: list[Path]) -> Any:
         priority = -30.0
 
         def run(self, result: Any) -> None:
+            _start_pass_host(result)
             remove_package_nodes(result, documents)
 
     return RemovePackagesStep()
+
+
+_pass_host: tuple[int, int, Any] | None = None
+
+
+def _close_pass_host() -> None:
+    global _pass_host
+    if _pass_host is not None:
+        os.close(_pass_host[1])
+        _pass_host = None
+
+
+def _start_pass_host(result: Any) -> None:
+    global _pass_host
+    import traceback
+
+    _close_pass_host()
+    if result.errors or not hasattr(os, "fork"):
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    output = tempfile.TemporaryFile()
+    release, trigger = os.pipe()
+    pid = os.fork()
+    if pid != 0:
+        os.close(release)
+        _pass_host = (pid, trigger, output)
+        return
+    os.close(trigger)
+    if not os.read(release, 1):
+        os._exit(0)
+    os.dup2(output.fileno(), 1)
+    os.dup2(output.fileno(), 2)
+    os.environ.update({
+        PASS_ENV: "1",
+        CORE_ENV: str(Path(CORE.build_path).resolve()),
+        TOOLCHAIN_ENV: str(CORE.toolchain or ""),
+    })
+    CORE.config = result
+    try:
+        result.run_validation_steps()
+        if result.errors:
+            print(*result.errors, sep="\n")
+            rc = 2
+        else:
+            rc = _pass_run(Path(os.environ[CORE_ENV]) / GLUE_DIR, None)
+    except BaseException:
+        traceback.print_exc()
+        rc = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(rc)
+
+
+def _run_pass_host() -> None:
+    global _pass_host
+    pid, trigger, output = _pass_host
+    _pass_host = None
+    os.write(trigger, b"1")
+    os.close(trigger)
+    _, status = os.waitpid(pid, 0)
+    if os.waitstatus_to_exitcode(status) != 0:
+        output.seek(0)
+        text = output.read().decode("utf-8", "replace")
+        raise EsphomeError(f"package_manager: package pass failed:\n{text[-8000:]}")
 
 
 def _run_pass(libs: Path, index: int | None) -> None:
@@ -310,12 +635,13 @@ def _extend_part(domain: str, conf: Any, target: str) -> Any:
 def _select(target: str, core_domains: set[str]) -> tuple[set[str], dict[str, Any], list[tuple[str, Any, Any]]]:
     from esphome.config import iter_component_configs
 
+    extend = {domain for domain in EXTEND if domain in CORE.config and not (domain not in core_domains and _whole_domain(domain, target))}
     domains = {
         domain
         for domain, conf in CORE.config.items()
-        if domain not in core_domains and domain not in EXTEND and (not _defined_in(conf) or _mine(_defined_in(conf), target))
+        if domain not in core_domains and domain not in extend and (not _defined_in(conf) or _mine(_defined_in(conf), target))
     }
-    parts = {domain: _extend_part(domain, CORE.config[domain], target) for domain in EXTEND if domain in CORE.config}
+    parts = {domain: _extend_part(domain, CORE.config[domain], target) for domain in extend}
     for domain in LOOKUP:
         if isinstance(CORE.config.get(domain), list):
             parts[domain] = [entry for entry in CORE.config[domain] if _mine(_defined_in(entry), target)] or None
@@ -335,6 +661,22 @@ def _select(target: str, core_domains: set[str]) -> tuple[set[str], dict[str, An
         if domain in domains or _mine(_defined_in(conf), target):
             jobs.append((name, component, conf))
     return domains, parts.get("esphome") or {}, jobs
+
+
+async def _package_manager_api(manager_id: Any) -> None:
+    import esphome.codegen as cg
+
+    from . import _add_api_actions
+
+    await _add_api_actions(await cg.get_variable(manager_id))
+
+
+async def _package_manager_mqtt(manager_id: Any) -> None:
+    import esphome.codegen as cg
+
+    cg.add_define("USE_PACKAGE_MANAGER_MQTT")
+    var = await cg.get_variable(manager_id)
+    cg.add(var.start_mqtt())
 
 
 async def _triggers_to_code(parts: dict[str, Any]) -> None:
@@ -407,35 +749,151 @@ def _entity(text: str, core_pools, strings, entities: list[tuple[str, str]], sin
     return text, target
 
 
+def _write_if_changed(path: Path, data: bytes) -> None:
+    if path.is_file() and path.read_bytes() == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
 def _copy_sources(name: str, domains: set[str], libs: Path) -> list[str]:
     from esphome.config import iter_components
 
     source_root = libs / name / "src"
-    if source_root.exists():
-        shutil.rmtree(source_root)
     headers: list[str] = []
+    kept: set[Path] = set()
     for component_name, component in iter_components(CORE.config):
         if component_name.split(".")[0] not in domains and component_name.split(".")[-1] not in domains:
             continue
         for resource in component.resources:
             target = Path(resource.package.replace(".", "/")) / resource.resource
             destination = source_root / target
-            destination.parent.mkdir(parents=True, exist_ok=True)
             with resource.path() as source:
-                destination.write_bytes(Path(source).read_bytes())
+                _write_if_changed(destination, Path(source).read_bytes())
+            kept.add(destination)
             if target.suffix in (".h", ".hpp"):
                 headers.append(f'#include "{target.as_posix()}"')
+    api = CORE.data.get("package_manager_api_in_package")
+    mqtt = CORE.data.get("package_manager_mqtt_in_package")
+    if api or mqtt:
+        own = Path(__file__).parent
+        sources = [*own.glob("*.h"), *([own / "api_actions.cpp"] if api else []), *([own / "mqtt_link.cpp"] if mqtt else [])]
+        for source in sources:
+            destination = source_root / "esphome" / "components" / "package_manager" / source.name
+            _write_if_changed(destination, source.read_bytes())
+            kept.add(destination)
+    if source_root.exists():
+        for stale in [path for path in source_root.rglob("*") if path.is_file() and path not in kept]:
+            stale.unlink()
     return headers
 
 
+SETTER_ALIASES = {"address": ("i2c_address",), "i2c_id": ("i2c_bus",), "spi_id": ("spi_parent",),
+                  "uart_id": ("uart_parent",)}
+
+
+def _option_value(option: dict) -> str | None:
+    kind = option["kind"]
+    if kind == "bool":
+        return 'std::strcmp(v, "true") == 0'
+    if kind == "int":
+        return "std::strtol(v, nullptr, 0)"
+    if kind == "float":
+        return "std::strtof(v, nullptr)"
+    if kind == "time":
+        return "esphome::package_manager::option_ms(v)"
+    if kind == "pin":
+        return "static_cast<gpio_num_t>(std::atoi(v + 4))"
+    return None
+
+
+def _setter(option: dict, main_texts: list[str]) -> str | None:
+    var = option.get("var")
+    keys = (option["key"], *SETTER_ALIASES.get(option["key"], ()))
+    candidates = [f"{var}->set_{key}(" for key in keys] if var else []
+    if option.get("outer") and option.get("parent"):
+        candidates += [f"{option['outer']}->set_{option['parent']}_{key}(" for key in keys]
+    return next((c for c in candidates if any(c in text for text in main_texts)), None)
+
+
+def _option_apply(options: list[dict], main_texts: list[str],
+                  external: dict[str, str]) -> tuple[list[str], list[str], dict[str, int]]:
+    from . import exports
+    from .options import option_line
+
+    lines: list[str] = []
+    code: list[str] = []
+    names: dict[str, int] = {}
+    hashes: dict[str, int] = {}
+    for option in options:
+        var = option.get("var")
+        index = len(lines)
+        body = None
+        if option["kind"] == "ref":
+            target = option["value"]
+            if target in external:
+                wanted = hashes.setdefault(target, exports.type_hash(external[target]))
+                option["allowed"] = sorted(
+                    item for item, text in external.items() if hashes.setdefault(item, exports.type_hash(text)) == wanted
+                )
+                prefix = next(
+                    (text[: text.index(f"({target})") + 1] for text in main_texts
+                     if var and f"{var}->set_" in text and f"({target})" in text),
+                    None,
+                )
+                if prefix is not None:
+                    body = (f"auto *found = reinterpret_cast<decltype({target}{CORE_SUFFIX})>("
+                            f"package_manager_query_id(v, {wanted}u)); if (found != nullptr) {prefix.strip()}(*found));")
+        elif option["key"] == "enabled" and option.get("outer") and option.get("parent"):
+            prefix = f"{option['outer']}->set_{option['parent']}_sensor("
+            if not any(f"{prefix}{var})" in text for text in main_texts):
+                continue
+            body = f'if (std::strcmp(v, "false") == 0) {prefix}nullptr);'
+        elif option["key"] == "name" and option["kind"] == "string":
+            if any(re.search(rf"\bApp\.register_\w+\(\s*{re.escape(var or '')}\s*,", text) for text in main_texts):
+                names[var] = index
+                body = ""
+        else:
+            setter = _setter(option, main_texts)
+            if setter is not None and option["kind"] == "enum" and option.get("enum"):
+                body = " ".join(
+                    f'{"if" if i == 0 else "else if"} (std::strcmp(v, "{key}") == 0) {setter}{value});'
+                    for i, (key, value) in enumerate(option["enum"].items())
+                )
+            elif setter is not None and _option_value(option) is not None:
+                body = f"{setter}{_option_value(option)});"
+        option["editable"] = body is not None
+        if body:
+            code.append(f'  if (host->setting_get(host->ctx, "o{index}", v, sizeof(v)) > 0) {{ {body} }}')
+        lines.append(option_line(option))
+    return lines, code, names
+
+
 def _write_package(name: str, target: str, owned: set[str], external: dict[str, str], core: dict[str, Any],
-                   domains: set[str], depends: list[str], core_language: list[str]) -> None:
-    from esphome.cpp_generator import LineComment
+                   domains: set[str], depends: list[str], core_language: list[str],
+                   components: list[str] | None = None) -> None:
+    from esphome.cpp_generator import ExternProgmemAssignmentExpression, LineComment
 
     from . import cpp, exports
 
     libs = Path(os.environ[CORE_ENV]) / GLUE_DIR
-    global_texts = [str(statement) for statement in CORE.global_statements if not isinstance(statement, LineComment)]
+    tables: dict[str, list[str]] = {}
+    moved = set()
+    for statement in CORE.global_statements:
+        expression = getattr(statement, "expression", statement)
+        if not isinstance(expression, ExternProgmemAssignmentExpression):
+            continue
+        owner = next((c for c in components or [] if str(expression.name).startswith(f"esphome::{c}::")), None)
+        if owner is not None:
+            tables.setdefault(owner, []).append(str(statement))
+            moved.add(id(statement))
+    for component, texts in tables.items():
+        _write_if_changed(libs / f"{comp_package(component)}.tables.cpp", ("\n".join(texts) + "\n").encode("utf-8"))
+    global_texts = [
+        str(statement)
+        for statement in CORE.global_statements
+        if not isinstance(statement, LineComment) and id(statement) not in moved
+    ]
     main_texts = [
         _TRAILING_COMMENT.sub(";", str(statement))
         for statement in CORE.main_statements
@@ -540,6 +998,23 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
         if shared
         else ["static const esphome::package_manager::IdEntry *const package_ids_ = nullptr;"]
     )
+    option_lines, option_code, option_names = _option_apply(
+        CORE.data.get("package_manager_option_list", []), main_texts, external
+    )
+    for i, text in enumerate(construct):
+        for var, index in option_names.items():
+            register = re.search(rf"\bApp\.register_\w+\(\s*{re.escape(var)}\s*,\s*", text)
+            literal = register and re.match(r'ESPHOME_PSTR\(\s*"(?:[^"\\]|\\.)*"\s*\)|"(?:[^"\\]|\\.)*"',
+                                            text[register.end():])
+            if literal:
+                end = register.end() + literal.end()
+                construct[i] = (
+                    text[: register.end()]
+                    + f'package_text_("o{index}", package_name_{index}_, sizeof(package_name_{index}_), '
+                    + text[register.end():end] + ")" + text[end:]
+                )
+                break
+    name_buffers = [f"static char package_name_{index}_[64];" for index in option_names.values()]
     glue = "\n".join(
         [
             '#include "esphome.h"',
@@ -548,6 +1023,7 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             *dict.fromkeys([*core.get("head", []), *head]),
             '#include "esphome/components/package_manager/ids.h"',
             '#include "esphome/components/package_manager/module_abi.h"',
+            '#include "esphome/components/package_manager/options.h"',
             "",
             '__attribute__((visibility("hidden"))) void *__dso_handle = &__dso_handle;',
             *pointers,
@@ -561,6 +1037,14 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             "static void package_add_component_(esphome::Component *component) {",
             "  package_components_[package_component_count_++] = component;",
             "}",
+            "static const module_host_api_t *package_host_ = nullptr;",
+            *name_buffers,
+            "[[maybe_unused]] static const char *package_text_(const char *key, char *buf, size_t len, const char *fallback) {",
+            "  if (package_host_ != nullptr && package_host_->setting_get != nullptr &&",
+            "      package_host_->setting_get(package_host_->ctx, key, buf, len) > 0)",
+            "    return buf;",
+            "  return fallback;",
+            "}",
             "static bool package_import_() {",
             imports_code,
             "  return true;",
@@ -570,11 +1054,19 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             *construct,
             "  return true;",
             "}",
+            "static void package_options_(const module_host_api_t *host) {",
+            "  if (host->setting_get == nullptr)",
+            "    return;",
+            "  char v[256];",
+            *option_code,
+            "}",
             'extern "C" MODULE_EXPORT uint32_t module_init(const module_host_api_t *host) {',
             "  if (host == nullptr || host->abi_version != ESPHOME_MODULE_ABI_VERSION || !package_import_())",
             "    return 0;",
+            "  package_host_ = host;",
             "  if (!package_construct_())",
             "    return 0;",
+            "  package_options_(host);",
             f"  if (!esphome::package_manager::register_ids(package_ids_, package_ids_, {len(shared)}))",
             "    return 0;",
             "  for (size_t i = 1; i < package_component_count_; i++) {",
@@ -623,15 +1115,14 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             "",
         ]
     )
-    (libs / f"{name}.lib.cpp").write_text(glue, encoding="utf-8")
+    _write_if_changed(libs / f"{name}.lib.cpp", glue.encode("utf-8"))
     headers = _copy_sources(name, domains, libs)
     for dep in depends:
         dep_root = libs / dep / "src"
         for header in dep_root.rglob("*"):
             if header.suffix in (".h", ".hpp"):
                 destination = libs / name / "src" / header.relative_to(dep_root)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(header, destination)
+                _write_if_changed(destination, header.read_bytes())
                 headers.append(f'#include "{header.relative_to(dep_root).as_posix()}"')
     include = libs / name / "include"
     (include / "esphome" / "core").mkdir(parents=True, exist_ok=True)
@@ -643,13 +1134,14 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             continue
         macro = line.split()[1].split("(")[0]
         extra += [f"#ifndef {macro}", line, "#endif"]
-    (include / "esphome" / "core" / "defines.h").write_text(
-        "\n".join(["#pragma once", f'#include "{core_defines_h}"', *extra, ""]), encoding="utf-8"
+    _write_if_changed(
+        include / "esphome" / "core" / "defines.h",
+        "\n".join(["#pragma once", f'#include "{core_defines_h}"', *extra, ""]).encode("utf-8"),
     )
     core_header = (Path(os.environ[CORE_ENV]) / "src" / "esphome.h").as_posix()
-    (include / "esphome.h").write_text(
-        "#pragma once\n" + f'#include "{core_header}"\n' + "\n".join(dict.fromkeys(headers)) + "\n",
-        encoding="utf-8",
+    _write_if_changed(
+        include / "esphome.h",
+        ("#pragma once\n" + f'#include "{core_header}"\n' + "\n".join(dict.fromkeys(headers)) + "\n").encode("utf-8"),
     )
     (libs / f"{name}.exports.json").write_text(json.dumps(shared, indent=1) + "\n", encoding="utf-8")
     item = {
@@ -663,6 +1155,10 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
         "properties": exports.properties(),
         "language_keys": CORE.data["runtime_language"]["keys"][len(core_language):],
         "platform_counts": dict(CORE.platform_counts),
+        "options": option_lines,
+        "manager_api": bool(
+            CORE.data.get("package_manager_api_in_package") or CORE.data.get("package_manager_mqtt_in_package")
+        ),
     }
     (libs / f"{name}.item.json").write_text(json.dumps(item, indent=1) + "\n", encoding="utf-8")
 
@@ -682,17 +1178,21 @@ def _pass_main(pass_yaml: str, only: str | None) -> int:
     if config is None:
         return 2
     CORE.config = config
+    return _pass_run(libs, only)
+
+
+def _pass_run(libs: Path, only: str | None) -> int:
     plan = json.loads((libs / "passes.json").read_text(encoding="utf-8"))
     if only is not None:
         entry = plan[int(only)]
-        return _generate(entry["name"], entry["document"], entry["depends"], libs)
+        return _generate(entry["name"], entry["document"], entry["depends"], libs, entry.get("components", []))
     for entry in plan:
         sys.stdout.flush()
         sys.stderr.flush()
         pid = os.fork()
         if pid == 0:
             try:
-                rc = _generate(entry["name"], entry["document"], entry["depends"], libs)
+                rc = _generate(entry["name"], entry["document"], entry["depends"], libs, entry.get("components", []))
             except BaseException:
                 import traceback
 
@@ -712,7 +1212,7 @@ def _pass_main(pass_yaml: str, only: str | None) -> int:
     return 0
 
 
-def _generate(name: str, document: str, depends: list[str], libs: Path) -> int:
+def _generate(name: str, document: str, depends: list[str], libs: Path, components: list[str]) -> int:
     import logging
 
     from esphome import yaml_util
@@ -740,6 +1240,13 @@ def _generate(name: str, document: str, depends: list[str], libs: Path) -> int:
     language = json.loads((libs / "language_keys.json").read_text(encoding="utf-8"))
     CORE.data["runtime_language"] = {"keys": list(language), "index": {text: i for i, text in enumerate(language)}}
     domains, triggers, jobs = _select(target, set(core["domains"]))
+    manager = CORE.config.get("package_manager") or {}
+    if "api" in domains and "package_manager" in core["domains"] and manager.get("api", True):
+        CORE.data["package_manager_api_in_package"] = True
+        CORE.add_job(_package_manager_api, manager["id"])
+    if "mqtt" in domains and "package_manager" in core["domains"] and manager.get("mqtt", True):
+        CORE.data["package_manager_mqtt_in_package"] = True
+        CORE.add_job(_package_manager_mqtt, manager["id"])
     CORE.build_path = libs / name / "pass"
     for declared, _path in CORE.config.declare_ids:
         if declared.id in owned or declared.id not in external:
@@ -773,7 +1280,10 @@ def _generate(name: str, document: str, depends: list[str], libs: Path) -> int:
             )
             logging.error("package '%s': id '%s' never resolved (%s)", name, item, reason)
         raise
-    _write_package(name, target, owned, external, core, domains, depends, language)
+    from .options import package_options
+
+    CORE.data["package_manager_option_list"] = package_options(jobs)
+    _write_package(name, target, owned, external, core, domains - set(components), depends, language, components)
     return 0
 
 

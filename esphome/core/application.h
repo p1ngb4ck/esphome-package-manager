@@ -37,6 +37,7 @@
 #endif
 #include "esphome/core/wake.h"
 #include "esphome/core/entity_includes.h"
+#include "esphome/core/entity_list.h"
 
 #ifdef USE_RUNTIME_STATS
 namespace esphome::runtime_stats {
@@ -119,10 +120,17 @@ class Application {
 // into a single call site, saving flash and a `main.cpp` line per entity.
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
-  void register_##singular(type *obj) { this->plural##_.push_back(obj); } \
+  void register_##singular(type *obj) { \
+    if (this->plural##_.push_back(obj) && this->is_setup_complete()) \
+      this->entities_changed_callbacks_.call(); \
+  } \
   void register_##singular(type *obj, const char *name, uint32_t object_id_hash, uint32_t entity_fields) { \
     obj->configure_entity_(name, object_id_hash, entity_fields); \
-    this->plural##_.push_back(obj); \
+    this->register_##singular(obj); \
+  } \
+  void unregister_##singular(type *obj) { \
+    if (this->plural##_.remove(obj)) \
+      this->entities_changed_callbacks_.call(); \
   }
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
@@ -220,6 +228,24 @@ class Application {
   uint32_t get_loop_interval() const { return static_cast<uint32_t>(this->loop_interval_); }
 
   void schedule_dump_config() { this->dump_config_at_ = 0; }
+  size_t component_count() const { return this->components_.size(); }
+  uint32_t setup_done() const { return this->setup_done_; }
+  uint32_t setup_done_{0};
+  void setup_added_components(size_t first);
+  void set_setup_range(uint8_t from, uint8_t to, size_t first) {
+    this->setup_from_ = from;
+    this->setup_to_ = to;
+    this->setup_first_ = first;
+  }
+  uint8_t setup_percent() const;
+  uint8_t setup_from_{10};
+  uint8_t setup_to_{90};
+  size_t setup_first_{0};
+  void stop_setup() { this->stop_setup_ = true; }
+  void set_setup_skip(int32_t index) { this->setup_skip_ = index; }
+  static int32_t last_setup_index();
+  bool stop_setup_{false};
+  int32_t setup_skip_{-1};
 
   /// Minimum interval between real arch_feed_wdt() calls. Sized so the outer
   /// feed in Application::loop() is effectively rate-limited across both the
@@ -327,6 +353,14 @@ class Application {
   /// forced bit doesn't get wiped. Stored as a free bit on app_state_
   /// (bit 6) to avoid costing additional RAM.
   bool is_setup_complete() const { return (this->app_state_ & APP_STATE_SETUP_COMPLETE) != 0; }
+
+  void notify_entities_changed() {
+    if (this->is_setup_complete())
+      this->entities_changed_callbacks_.call();
+  }
+  template<typename F> void add_on_entities_changed_callback(F &&callback) {
+    this->entities_changed_callbacks_.add(std::forward<F>(callback));
+  }
 
 // Helper macro for entity getter method declarations
 #ifdef USE_DEVICES
@@ -536,6 +570,8 @@ class Application {
   bool in_loop_{false};
   volatile bool has_pending_enable_loop_requests_{false};
 
+  LazyCallbackManager<void()> entities_changed_callbacks_;
+
   // StaticVectors (largest members - contain actual array data inline)
   StaticVector<Component *, ESPHOME_COMPONENT_COUNT> components_{};
 
@@ -547,7 +583,7 @@ class Application {
 #endif
 // Entity StaticVector fields (generated from entity_types.h)
 // NOLINTBEGIN(bugprone-macro-parentheses)
-#define ENTITY_TYPE_(type, singular, plural, count, upper) StaticVector<type *, count> plural##_{};
+#define ENTITY_TYPE_(type, singular, plural, count, upper) EntityList<type *, count> plural##_{};
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
 #include "esphome/core/entity_types.h"
