@@ -469,6 +469,8 @@ async def register_component(var, config):
         _LOGGER.warning(
             "Error while finding name of component, please report this", exc_info=e
         )
+    if name == "esphome.coroutine" and "::" in str(var.base.type):
+        name = str(var.base.type).removeprefix("esphome::").split("::")[0]
     if name is not None:
         idx = register_component_source(name)
         add(App.register_component_(var, idx))
