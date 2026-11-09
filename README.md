@@ -1,16 +1,34 @@
-# ESPHome [![Discord Chat](https://img.shields.io/discord/429907082951524364.svg)](https://discord.gg/KhAMKrd) [![GitHub release](https://img.shields.io/github/release/esphome/esphome.svg)](https://GitHub.com/esphome/esphome/releases/) [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/esphome/esphome)
+# package_handler: named functions a package can call
 
-<a href="https://esphome.io/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://media.esphome.io/logo/logo-text-on-dark.svg">
-    <img src="https://media.esphome.io/logo/logo-text-on-light.svg" alt="ESPHome Logo">
-  </picture>
-</a>
+A package is compiled once and cannot know a function its own configuration has not declared. `package_handler` is the
+small bridge: the firmware names a function, any package can call it by name.
+
+```yaml
+package_handler:
+  - name: show_message
+    lambda: |-
+      ESP_LOGI("handler", "%s", text.c_str());
+      return true;
+```
+
+From a package, or from the firmware:
+
+```yaml
+- package_manager.call:
+    name: show_message
+    text: Hello
+```
+
+```yaml
+- package_manager.call:
+    name: set_level
+    number: 128
+```
+
+`text` and `number` are both optional. The lambda gets `text` (`std::string`) and `number` (`int`) and returns `bool`.
 
 ---
 
-[Documentation](https://esphome.io) -- [Issues](https://github.com/esphome/esphome/issues) -- [Feature requests](https://github.com/orgs/esphome/discussions)
+Needs: `pr/package-manager`.
 
----
-
-[![ESPHome - A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/esphome.png)](https://www.openhomefoundation.org/)
+Part of [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager): the whole topic and every branch are in its README, every option in [ALL-OPTIONS.md](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md).
