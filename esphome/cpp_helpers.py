@@ -123,8 +123,14 @@ def _generate_source_table_code(
     entries = ", ".join(var_names)
     lines.append(f"static const char *const {table_var}[] PROGMEM = {{{entries}}};")
     lines.append(f"const LogString *{lookup_fn}(uint8_t index) {{")
-    cond = "index == 0" if count >= 255 else f"index == 0 || index > {count}"
-    lines.append(f'  if ({cond}) return LOG_STR("<unknown>");')
+    lines.append('  if (index == 0) return LOG_STR("<unknown>");')
+    if count < 255:
+        lines.append(f"  if (index > {count}) {{")
+        lines.append("    const char *extra = entity_string_extra(COMPONENT_SOURCE_CATEGORY, index);")
+        lines.append(
+            "    return extra[0] != '\\0' ? reinterpret_cast<const LogString *>(extra) : LOG_STR(\"<unknown>\");"
+        )
+        lines.append("  }")
     lines.append("  return reinterpret_cast<const LogString *>(")
     lines.append(f"    progmem_read_ptr(&{table_var}[index - 1]));")
     lines.append("}")
