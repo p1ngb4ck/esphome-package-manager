@@ -1,18 +1,49 @@
 # esphome-package-manager
 
-Packages for ESPHome: parts of a configuration built together with the firmware as separate packages (opkg `.ipk`),
-installed, started, stopped and removed at runtime - from a storage or from online repositories with one package
-directory per firmware.
+ESPHome as a base system with installable packages: a firmware that is pre-built and flashed from a web page, apps and
+drivers installed on the device later, and still plain ESPHome underneath. Every configuration keeps working, everything
+stays modifiable.
 
-- `package_manager`: the package system. Builds the packages a configuration names into `.ipk` files during the
-  firmware build; installs a package into the `packages` flash partition (SHA-256 checked, dependencies first) and
-  runs its code from PSRAM; enable / disable / hold / remove at runtime; settings per package in the preferences or a
-  file. Repositories: `<url>/<firmware id>/Packages(.gz)`, the firmware id unique per compile (a package matches
-  exactly the firmware it was built with), indexes signed with Ed25519 and checked with ESPHome's libsodium.
-- Every function on Home Assistant API actions, MQTT, the web server (REST and a card on the version 3 page) and
-  YAML actions.
+## Why
 
-## Getting started
+- **Pre-built firmware as the goal.** A device can be set up without a build environment and without writing YAML.
+- **Installing every component, hopefully, in the future.** What works as a package today shows the way for the rest.
+- **Finished projects for end users.** Installing apps, together with a web flasher and pre-built firmwares, makes
+  really end-user-ready projects possible.
+- **Still a completely modifiable and extendable base**, fully compatible with ESPHome.
+
+## How
+
+- **Away from splitting the flash for OTA.** An update is received completely into PSRAM and written from there, with
+  progress in the UI, from storages too (`execute_from_psram`, [OTA](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/ota-packages),
+  [firmware_update](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/firmware-update-packages)).
+- **The C6 can always be flashed.** Serial flashing of the coprocessor and updates from a storage extend the ways to
+  reach it ([esp32_hosted](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/esp32-hosted-packages)).
+- **An extra partition for packages, the package manager and build changes** allow packages from repositories
+  ([package_manager](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/package-manager), [build](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/build-packages)).
+- **Packages are built together with the firmware** and published automatically for every build. A package matches
+  exactly the firmware it was built with, so what a device is offered always fits.
+
+## What
+
+Beyond the package system itself, this is the base a device can be built on:
+
+- **Broad hardware drivers**: USB drivers beyond upstream ([esphome-usb-host](https://github.com/p1ngb4ck/esphome-usb-host),
+  [esphome-usb-drivers](https://github.com/p1ngb4ck/esphome-usb-drivers)), Bluetooth including offloading to the C6
+  ([esphome-bluetooth](https://github.com/p1ngb4ck/esphome-bluetooth)), new displays
+  ([esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display)), `usb_hid` completed on NonaSuomy's base with
+  our layout additions ([esphome-hid](https://github.com/p1ngb4ck/esphome-hid)), `usb_ethernet`.
+- **Apps**: SIP phone ([esphome-phone](https://github.com/p1ngb4ck/esphome-phone)), messenger
+  ([esphome-messenger](https://github.com/p1ngb4ck/esphome-messenger)), games
+  ([esphome-emulator](https://github.com/p1ngb4ck/esphome-emulator)), camera app, settings UI with assistants, and the
+  apps one expects: editor, file manager, log viewer.
+
+## When
+
+Close to the first public beta. Most of the features above work well; the page with the installer follows once the few
+remaining points are done.
+
+## Quick start
 
 ```yaml
 external_components:
@@ -20,72 +51,149 @@ external_components:
     components: [package_manager, storage, web_server]
 
 http_request:
-  id: http
+  id: http_client
 
 package_manager:
-  http_request_id: http
+  http_request_id: http_client
   repositories:
-    - name: packages
+    - name: main
       url: https://example.org/esphome-packages
-      public_key: RWQ...
   packages:
     my_sensor: my_sensor.yaml
 ```
 
-The partition table needs a data partition named `packages` for the installed code. `packages:` builds every named
-YAML document as its own package; the firmware build leaves them as `.ipk` files next to the firmware.
+Every named document is built as its own package next to the firmware. The partition table needs a data partition named
+`packages`. `external_components` brings components only: the core and build changes ([foundations](#foundations)) come
+with the ESPHome install, so for the whole system install ESPHome from this repository's `main`.
 
-## More
+### Most important options
 
-**[CONFIGURATION.md](CONFIGURATION.md)**: every option, action and interface, the repository layout, signing.
+**Packages built with the firmware**
+
+```yaml
+package_manager:
+  packages:
+    my_sensor: my_sensor.yaml
+```
+
+```yaml
+package_manager:
+  packages:
+    messenger:
+      file: apps/messenger.yaml
+      title: Messenger
+      section: Apps
+      required: true
+```
+
+**A flash layout with one app partition and packages**
+
+```yaml
+esp32:
+  variant: esp32p4
+  partitions: partitions.csv
+  framework:
+    type: esp-idf
+    advanced:
+      execute_from_psram: true
+```
+
+```
+nvs,      data, nvs,      0x9000,  0x5000
+app,      app,  factory,  0x10000, 0x800000
+packages, data, 0x40,     ,        0x600000
+coredump, data, coredump, ,        0x10000
+```
+
+**Safe mode tiers**
+
+```yaml
+safe_mode:
+  keep_components: [sd_storage, usb_storage, binary_storage, web_server]
+  includes: [recovery_ui.yaml]
+```
+
+```yaml
+safe_mode:
+  num_attempts: 5
+  wait_for_usb:
+    timeout: 30s
+```
+
+**Every option, action and interface: [ALL-OPTIONS.md](ALL-OPTIONS.md).**
 
 ## Branches
 
-One branch per change; `main` contains every branch. Base: ESPHome `dev` at `dddacfa239`.
+One branch per change, each with a detailed README: open a branch to read what it brings. `main` contains every branch.
+Base: ESPHome `dev` at `428883ed80`.
 
-| Branch | Change | Needs | Chips |
-|---|---|---|---|
-| `pr/package-manager` | `package_manager`: packages built with the firmware (`.ipk`), installed into the `packages` partition and run from PSRAM; install from a storage or from repositories (per-compile firmware id, `Packages` / `Packages.gz`, Ed25519 signatures, dependencies, download progress); enable, disable, hold, recovery flag, remove; info, files, find, depends / whatdepends, architecture, download; HA API actions and MQTT | `pr/storage` ([esphome-storage-interface](https://github.com/p1ngb4ck/esphome-storage-interface)) | ESP32-S3, ESP32-P4 with PSRAM (ESP-IDF) |
-| `pr/package-manager-web` | `web_server`: the package REST interface (`/api/packages/...`) and the Packages card on the version 3 page | `pr/package-manager` | as above |
+### Foundations
 
-The package system in other components, one branch per component (`pr/<component>-packages`, each on
-`pr/package-manager`): the component as in esphome-testing with the package system's changes - registrations undone
-when a package stops (`api`, `lvgl`, `script`, `interval`, `mqtt`, `wifi`, `ethernet`, `network`, `camera`,
-`esp32_camera`, `mipi_csi`, `usb_uvc`, `runtime_language`), runtime entity lists (`api`, `web_server`,
-`web_server_idf`), one firmware with safe mode (`safe_mode`, `ota`, `esphome`, `esp32`, `esp32_hosted`,
-`improv_serial`, `firmware_update`, `http_request`):
+What the package manager builds on.
+
+| Branch | What it brings |
+|---|---|
+| [`pr/core-runtime-entities`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/core-runtime-entities) | Entities, device classes, units, icons added and removed at runtime |
+| [`pr/core-undoable-registrations`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/core-undoable-registrations) | Everything a package registers can be taken back |
+| [`pr/core-safe-mode-tiers`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/core-safe-mode-tiers) | Code generation and startup for one firmware in tiers |
+| [`pr/build-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/build-packages) | Build changes around the package build |
+| [`pr/storage-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/storage-packages) | Installs and package disks through the storage worker |
+
+### The package system
+
+| Branch | What it brings |
+|---|---|
+| [`pr/package-manager`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/package-manager) | `package_manager`: build, install, run, stop, remove; repositories, signatures, stores |
+| [`pr/package-manager-web`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/package-manager-web) | Packages card and REST interface |
+| [`pr/package-handler-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/package-handler-packages) | Named firmware functions a package can call |
+
+### Updates and safe mode
+
+| Branch | What it brings |
+|---|---|
+| [`pr/esp32-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/esp32-packages) | Firmware runs from PSRAM; partition tables with one app |
+| [`pr/ota-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/ota-packages) | OTA received into PSRAM, one app partition |
+| [`pr/esphome-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/esphome-packages) | OTA write progress for the client |
+| [`pr/firmware-update-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/firmware-update-packages) | Flash a firmware from a storage |
+| [`pr/esp32-hosted-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/esp32-hosted-packages) | C6 firmware from a storage or over serial |
+| [`pr/improv-serial-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/improv-serial-packages) | Repair and identity over a cable |
+| [`pr/http-request-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/http-request-packages) | Update manifests with several builds |
+| [`pr/safe-mode-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/safe-mode-packages) | Safe mode in tiers, in place |
+
+### Storage and settings
+
+| Branch | What it brings |
+|---|---|
+| [`pr/binary-storage-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/binary-storage-packages) | External NVS for package settings |
+| [`pr/preferences-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/preferences-packages) | Core and package settings separated |
+| [`pr/sd-storage-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/sd-storage-packages) | Package disks on SD |
+| [`pr/usb-storage-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/usb-storage-packages) | Package disks on USB |
+| [`pr/nfs-client-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/nfs-client-packages) | Package disks on a share |
+
+### Components that packages extend
+
+What a package registers in these is removed when it stops.
 
 | Branch | Component |
 |---|---|
-| `pr/api-packages` | `api` |
-| `pr/lvgl-packages` | `lvgl` |
-| `pr/script-packages` | `script` |
-| `pr/interval-packages` | `interval` |
-| `pr/mqtt-packages` | `mqtt` |
-| `pr/wifi-packages` | `wifi` |
-| `pr/ethernet-packages` | `ethernet` |
-| `pr/network-packages` | `network` |
-| `pr/camera-packages` | `camera` |
-| `pr/esp32-camera-packages` | `esp32_camera` |
-| `pr/mipi-csi-packages` | `mipi_csi` |
-| `pr/usb-uvc-packages` | `usb_uvc` |
-| `pr/runtime-language-packages` | `runtime_language` |
-| `pr/web-server-packages` | `web_server` |
-| `pr/web-server-idf-packages` | `web_server_idf` |
-| `pr/esp32-packages` | `esp32` |
-| `pr/esp32-hosted-packages` | `esp32_hosted` |
-| `pr/improv-serial-packages` | `improv_serial` |
-| `pr/firmware-update-packages` | `firmware_update` |
-| `pr/safe-mode-packages` | `safe_mode` |
-| `pr/ota-packages` | `ota` |
-| `pr/esphome-packages` | `esphome` (OTA platform) |
-| `pr/http-request-packages` | `http_request` |
+| [`pr/api-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/api-packages) | `api` |
+| [`pr/mqtt-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/mqtt-packages) | `mqtt` |
+| [`pr/lvgl-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/lvgl-packages) | `lvgl` |
+| [`pr/web-server-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/web-server-packages) | `web_server` |
+| [`pr/web-server-idf-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/web-server-idf-packages) | `web_server_idf` |
+| [`pr/script-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/script-packages) | `script` |
+| [`pr/interval-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/interval-packages) | `interval` |
+| [`pr/wifi-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/wifi-packages) | `wifi` |
+| [`pr/ethernet-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/ethernet-packages) | `ethernet` |
+| [`pr/network-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/network-packages) | `network` |
+| [`pr/camera-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/camera-packages) | `camera` |
+| [`pr/esp32-camera-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/esp32-camera-packages) | `esp32_camera` |
+| [`pr/mipi-csi-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/mipi-csi-packages) | `mipi_csi` |
+| [`pr/usb-uvc-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/usb-uvc-packages) | `usb_uvc` |
+| [`pr/runtime-language-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/runtime-language-packages) | `runtime_language` |
 
-The core changes the package system also uses (`esphome/core`, runtime entity lists and undoable registrations)
-are in esphome-testing; `external_components` brings components only.
-
-All topics together: `github://p1ngb4ck/esphome@dev`. `external_components` replaces components only; the ESPHome
-core of the build host stays as installed.
+Bluetooth, and the core system with safe mode and partitions, are documentation topics of their own:
+[esphome-bluetooth](https://github.com/p1ngb4ck/esphome-bluetooth).
 
 ## License
 
