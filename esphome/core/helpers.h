@@ -2033,6 +2033,14 @@ template<typename... Ts> struct Callback<void(Ts...)> {
   }
 };
 
+using RegistrationUndo = void (*)(void *target, void *first, void *second);
+extern void (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second);
+extern bool (*package_stop_blocked)();
+inline void note_registration(RegistrationUndo undo, void *target, void *first, void *second) {
+  if (registration_hook != nullptr)
+    registration_hook(undo, target, first, second);
+}
+
 /// Grow a CallbackManager's backing array to exactly size+1. Defined in helpers.cpp.
 void *callback_manager_grow(void *data, uint16_t size, uint16_t &capacity, size_t elem_size);
 
@@ -2092,6 +2100,7 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
 
  protected:
   template<typename...> friend class LazyCallbackManager;
+  template<size_t, typename...> friend class StaticCallbackManager;
   /// Non-template core to avoid code duplication per lambda type.
   /// Inline fast path; cold growth path is in helpers.cpp via callback_manager_grow().
   void add_(CbType cb) {
@@ -2100,6 +2109,22 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
           static_cast<CbType *>(callback_manager_grow(this->data_, this->size_, this->capacity_, sizeof(CbType)));
     }
     this->data_[this->size_++] = cb;
+    note_registration(&CallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
+  }
+  static void undo_(void *target, void *fn, void *ctx) {
+    auto *self = static_cast<CallbackManager *>(target);
+    for (uint16_t i = 0; i < self->size_; i++) {
+      if (reinterpret_cast<void *>(self->data_[i].fn_) != fn || self->data_[i].ctx_ != ctx)
+        continue;
+      for (uint16_t j = i + 1; j < self->size_; j++)
+        self->data_[j - 1] = self->data_[j];
+      if (--self->size_ == 0) {
+        ::operator delete(self->data_);
+        self->data_ = nullptr;
+        self->capacity_ = 0;
+      }
+      return;
+    }
   }
   CbType *data_{nullptr};
   uint16_t size_{0};
@@ -2126,16 +2151,36 @@ template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
   void call(Ts... args) {
     for (auto &cb : this->callbacks_)
       cb.call(args...);
+    this->extra_.call(args...);
   }
-  size_t size() const { return this->callbacks_.size(); }
+  size_t size() const { return this->callbacks_.size() + this->extra_.size(); }
 
   /// Call all callbacks in this manager.
   void operator()(Ts... args) { call(args...); }
 
  protected:
   /// Non-template core to avoid code duplication per lambda type.
-  void add_(Callback<void(Ts...)> cb) { this->callbacks_.push_back(cb); }
+  void add_(Callback<void(Ts...)> cb) {
+    if (this->callbacks_.size() == N) {
+      this->extra_.add_(cb);
+      return;
+    }
+    this->callbacks_.push_back(cb);
+    note_registration(&StaticCallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
+  }
+  static void undo_(void *target, void *fn, void *ctx) {
+    auto &callbacks = static_cast<StaticCallbackManager *>(target)->callbacks_;
+    for (size_t i = 0; i < callbacks.size(); i++) {
+      if (reinterpret_cast<void *>(callbacks[i].fn_) != fn || callbacks[i].ctx_ != ctx)
+        continue;
+      for (size_t j = i + 1; j < callbacks.size(); j++)
+        callbacks[j - 1] = callbacks[j];
+      callbacks.resize(callbacks.size() - 1);
+      return;
+    }
+  }
   StaticVector<Callback<void(Ts...)>, N> callbacks_;
+  CallbackManager<void(Ts...)> extra_;
 };
 
 template<typename... X> class LazyCallbackManager;
