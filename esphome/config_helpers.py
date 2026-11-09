@@ -1,4 +1,6 @@
 from collections.abc import Callable, Collection
+from pathlib import Path
+from typing import Any
 
 from esphome.const import (
     CONF_LEVEL,
@@ -8,7 +10,7 @@ from esphome.const import (
     KEY_TARGET_PLATFORM,
     PlatformFramework,
 )
-from esphome.core import CORE
+from esphome.core import CORE, ID, Lambda
 from esphome.util import OrderedDict
 
 # Pre-build lookup map from (platform, framework) tuples to PlatformFramework enum
@@ -191,3 +193,58 @@ def get_logger_level() -> str:
 
     logger_config = CORE.config[CONF_LOGGER]
     return logger_config.get(CONF_LEVEL, "DEBUG")
+
+
+def range_document(value: Any) -> str | None:
+    doc_range = getattr(value, "esp_range", None)
+    if doc_range is None:
+        return None
+    return str(Path(doc_range.start_mark.document).resolve())
+
+
+def documents(node: Any) -> set[str]:
+    documents: set[str] = set()
+    stack = [node]
+    seen: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Lambda):
+            item = item._value
+        document = range_document(item)
+        if document is not None:
+            documents.add(document)
+        if isinstance(item, (dict, list, tuple)) and id(item) not in seen:
+            seen.add(id(item))
+            if isinstance(item, dict):
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            else:
+                stack.extend(item)
+    return documents
+
+
+def defined_in(node: Any) -> set[str]:
+    if isinstance(node, dict):
+        if len(node) == 1:
+            value = next(iter(node.values()))
+            if isinstance(value, dict) and "id" in value:
+                return defined_in(value)
+        ident = node.get("id")
+        if isinstance(ident, ID):
+            ident = ident.id
+        document = range_document(ident) if ident is not None else None
+        if document is not None:
+            return {document}
+        shallow: set[str] = set()
+        for key, value in node.items():
+            for item in (key, value):
+                if isinstance(item, Lambda):
+                    item = item._value
+                if isinstance(item, (dict, list, tuple)):
+                    continue
+                document = range_document(item)
+                if document is not None:
+                    shallow.add(document)
+        if shallow:
+            return shallow
+    return documents(node)
