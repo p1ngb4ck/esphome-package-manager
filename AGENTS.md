@@ -461,7 +461,7 @@ repositories of [p1ngb4ck/esphome](https://github.com/p1ngb4ck/esphome).
 
 ### Documentation belongs to the change
 - `README.md`: what the topic is, the first steps (the smallest working configuration), the branch table.
-- `CONFIGURATION.md`: every option of every component the topic adds or changes, with defaults and an example per
+- `ALL-OPTIONS.md`: every option of every component the topic adds or changes, with defaults and an example per
   variant. A new or changed option is documented there in the same change.
 - The component's `AGENTS.md`: updated when the design, the threading or the memory use changes.
 - Licences: new files are MIT (`LICENSE-MIT`); changes to ESPHome's own files stay under that file's ESPHome
