@@ -275,7 +275,8 @@ esp_err_t AsyncWebServer::request_handler_(AsyncWebServerRequest *request) const
     this->on_not_found_(request);
     return ESP_OK;
   }
-  return ESP_ERR_NOT_FOUND;
+  request->send(404);
+  return ESP_OK;
 }
 
 esp_err_t AsyncWebServer::handle_raw_body_(httpd_req_t *r, const char *content_type) {
