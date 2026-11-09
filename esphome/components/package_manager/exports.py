@@ -23,6 +23,7 @@ import esphome.codegen as cg
 from . import cpp
 
 CORE_FILE = "core.json"
+ABI_SOURCE = "component_as_lib_abi.c"
 NUMBERED = re.compile(r"_\d+$")
 KEY_COMPILE_STAMP = "package_manager_compile_stamp"
 
@@ -191,15 +192,20 @@ def manifest(ids: dict[str, str]) -> dict[str, Any]:
 
 def emit(ids: dict[str, str]) -> int:
     abi = abi_id(define_lines(), sdkconfig_options())
-    lines = [f'extern "C" __attribute__((used)) const uint32_t component_as_lib_abi_id = {abi}u;']
+    directory = Path(CORE.relative_build_path("component_libs"))
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / ABI_SOURCE).write_text(
+        f"#include <stdint.h>\n__attribute__((used)) const uint32_t component_as_lib_abi_id = {abi}u;\n",
+        encoding="utf-8",
+    )
     if ids:
         entries = ",\n".join(
             f'    {{"{name}", (void *) &{name}, {type_hash(text)}u}}' for name, text in sorted(ids.items())
         )
-        lines.append(f"static const esphome::package_manager::IdEntry ESPHOME_CORE_IDS[] = {{\n{entries}\n}};")
-        lines.append(
+        lines = [
+            f"static const esphome::package_manager::IdEntry ESPHOME_CORE_IDS[] = {{\n{entries}\n}};",
             "static const bool ESPHOME_CORE_IDS_SET = "
-            f"(esphome::package_manager::set_core_ids(ESPHOME_CORE_IDS, {len(ids)}), true);"
-        )
-    cg.add_global(cg.RawStatement("\n".join(lines)))
+            f"(esphome::package_manager::set_core_ids(ESPHOME_CORE_IDS, {len(ids)}), true);",
+        ]
+        cg.add_global(cg.RawStatement("\n".join(lines)))
     return abi
