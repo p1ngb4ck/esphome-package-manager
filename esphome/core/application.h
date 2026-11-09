@@ -220,6 +220,24 @@ class Application {
   uint32_t get_loop_interval() const { return static_cast<uint32_t>(this->loop_interval_); }
 
   void schedule_dump_config() { this->dump_config_at_ = 0; }
+  size_t component_count() const { return this->components_.size(); }
+  uint32_t setup_done() const { return this->setup_done_; }
+  uint32_t setup_done_{0};
+  void setup_added_components(size_t first);
+  void set_setup_range(uint8_t from, uint8_t to, size_t first) {
+    this->setup_from_ = from;
+    this->setup_to_ = to;
+    this->setup_first_ = first;
+  }
+  uint8_t setup_percent() const;
+  uint8_t setup_from_{10};
+  uint8_t setup_to_{90};
+  size_t setup_first_{0};
+  void stop_setup() { this->stop_setup_ = true; }
+  void set_setup_skip(int32_t index) { this->setup_skip_ = index; }
+  static int32_t last_setup_index();
+  bool stop_setup_{false};
+  int32_t setup_skip_{-1};
 
   /// Minimum interval between real arch_feed_wdt() calls. Sized so the outer
   /// feed in Application::loop() is effectively rate-limited across both the
