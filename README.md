@@ -1,16 +1,27 @@
-# ESPHome [![Discord Chat](https://img.shields.io/discord/429907082951524364.svg)](https://discord.gg/KhAMKrd) [![GitHub release](https://img.shields.io/github/release/esphome/esphome.svg)](https://GitHub.com/esphome/esphome/releases/) [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/esphome/esphome)
+# Code generation and startup for the safe mode tiers
 
-<a href="https://esphome.io/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://media.esphome.io/logo/logo-text-on-dark.svg">
-    <img src="https://media.esphome.io/logo/logo-text-on-light.svg" alt="ESPHome Logo">
-  </picture>
-</a>
+One firmware instead of a firmware plus a separate recovery image: the same binary has to be able to start only part of
+itself. This branch is the code generation and startup underneath the safe mode tiers; the configuration is in
+[`pr/safe-mode-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/safe-mode-packages).
+
+## What it brings
+
+- **Every statement of the generated `main.cpp` belongs to a unit**: a component or an automation. A safe-mode split
+  sorts the units into the shared part, the normal part and the rescue part.
+- **Triggers belong to the tier of their automation.** An `on_boot` in a normal-only automation is not created in the
+  safe tier, and a trigger is never left without its automation.
+- **Tiers start in order, each sorted by setup priority**, and can be added at runtime: going to safe mode and back to
+  normal happens in place, without a reboot.
+- **Safe mode at any point of the boot.** A running tier stops at once; a component that crashed its setup in the
+  recovery tier is left out on the next attempt.
+- **`includes:` documents of `safe_mode` are merged like packages**, so a recovery UI stays one normal YAML file.
+- **Boot progress**: `setup_percent()` reports the progress of a tier over its components, and never goes back. A boot
+  screen can show real progress.
+
+## Options
+
+None here. All of it is driven by the [`safe_mode` options](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md#safe_mode).
 
 ---
 
-[Documentation](https://esphome.io) -- [Issues](https://github.com/esphome/esphome/issues) -- [Feature requests](https://github.com/orgs/esphome/discussions)
-
----
-
-[![ESPHome - A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/esphome.png)](https://www.openhomefoundation.org/)
+Part of [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager): the whole topic and every branch are in its README, every option in [ALL-OPTIONS.md](https://github.com/p1ngb4ck/esphome-package-manager/blob/main/ALL-OPTIONS.md).
