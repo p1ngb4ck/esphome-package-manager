@@ -30,6 +30,9 @@
 #if defined(USE_API) && defined(USE_API_NOISE) && !defined(USE_API_NOISE_PSK_FROM_YAML)
 #include "esphome/components/api/api_server.h"
 #endif
+#if defined(IMPROV_SERIAL_IDENTITY_NAMESPACE) && defined(USE_MQTT)
+#include "esphome/components/mqtt/mqtt_client.h"
+#endif
 
 namespace esphome::improv_serial {
 
@@ -54,6 +57,8 @@ static constexpr uint8_t RPC_NVS_LIST = 0x8D;
 static constexpr uint8_t RPC_NVS_ERASE = 0x8E;
 static constexpr uint8_t RPC_NVS_REQUEST = 0x8F;
 static constexpr uint8_t RPC_NVS_RESET = 0x90;
+static constexpr uint8_t RPC_GET_PUBLISH = 0x91;
+static constexpr uint8_t RPC_SET_PUBLISH = 0x92;
 static constexpr size_t NVS_LIST_SCAN_MAX = 256;
 static constexpr size_t IDENTITY_NAME_MAX = 24;
 static constexpr size_t IDENTITY_FRIENDLY_NAME_MAX = 63;
@@ -624,6 +629,58 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
       this->send_ack_(code);
       return true;
     }
+#ifdef USE_MQTT
+    case RPC_GET_PUBLISH: {
+      mqtt::MQTTClientComponent *client = mqtt::global_mqtt_client;
+      const uint16_t count = client != nullptr ? client->publish_count() : 0;
+      const unsigned long index = args.empty() ? 0 : std::strtoul(args[0].c_str(), nullptr, 10);
+      std::array<uint8_t, improv::RPC_RESPONSE_MAX_SIZE> buf;
+      improv::RpcResponseBuilder builder(buf, static_cast<improv::Command>(code));
+      char total[8];
+      const int total_len = snprintf(total, sizeof(total), "%u", static_cast<unsigned>(count));
+      bool ok = builder.add_string(total, static_cast<size_t>(total_len));
+      if (ok && index < count) {
+        static const char *const WAYS[] = {"both", "api", "mqtt"};
+        const EntityBase *entity = client->publish_entity(static_cast<uint16_t>(index));
+        std::array<char, ENTITY_NAME_BUF_SIZE> name_buf;
+        const StringRef name = entity->get_name_to(name_buf);
+        const char *kind = client->publish_kind(static_cast<uint16_t>(index));
+        const char *way = WAYS[client->publish_way(static_cast<uint16_t>(index))];
+        ok = builder.add_string(name.c_str(), name.size()) && builder.add_string(kind, std::strlen(kind)) &&
+             builder.add_string(way, std::strlen(way));
+      }
+      if (!ok) {
+        this->set_error_(improv::ERROR_UNKNOWN);
+        return true;
+      }
+      this->send_response_(builder.finish(false));
+      return true;
+    }
+    case RPC_SET_PUBLISH: {
+      mqtt::MQTTClientComponent *client = mqtt::global_mqtt_client;
+      const std::string way_text = args.size() >= 2 ? args[1] : "";
+      const int way = way_text == "both" ? mqtt::PUBLISH_BOTH : way_text == "api" ? mqtt::PUBLISH_API
+                      : way_text == "mqtt"                     ? mqtt::PUBLISH_MQTT
+                                                                : -1;
+      if (client == nullptr || way < 0) {
+        this->set_error_(improv::ERROR_INVALID_RPC);
+        return true;
+      }
+      if (args[0] == "all") {
+        client->set_publish_way_all(static_cast<mqtt::PublishWay>(way));
+      } else {
+        char *end = nullptr;
+        const unsigned long index = std::strtoul(args[0].c_str(), &end, 10);
+        if (end == args[0].c_str() || *end != '\0' || index >= client->publish_count()) {
+          this->set_error_(improv::ERROR_INVALID_RPC);
+          return true;
+        }
+        client->set_publish_way(static_cast<uint16_t>(index), static_cast<mqtt::PublishWay>(way));
+      }
+      this->send_ack_(code);
+      return true;
+    }
+#endif
     case RPC_GET_MQTT: {
       const std::string broker = stored("mqtt_broker");
       const std::string port = stored("mqtt_port");
