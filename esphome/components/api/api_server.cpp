@@ -17,6 +17,9 @@
 #ifdef USE_LOGGER
 #include "esphome/components/logger/logger.h"
 #endif
+#ifdef USE_SAFE_MODE_SPLIT
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
 
 #include <algorithm>
 #include <utility>
@@ -173,7 +176,13 @@ void APIServer::setup() {
 
 void APIServer::loop() {
   // Accept new clients only if the socket exists and has incoming connections
-  if (this->socket_ && this->socket_->ready()) {
+#ifdef USE_SAFE_MODE_SPLIT
+  const bool accepting =
+      safe_mode::global_safe_mode_component == nullptr || safe_mode::global_safe_mode_component->tiers_ready();
+#else
+  const bool accepting = true;
+#endif
+  if (accepting && this->socket_ && this->socket_->ready()) {
     this->accept_new_connections_();
   }
 
