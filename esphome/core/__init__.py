@@ -1,5 +1,6 @@
 from collections import defaultdict
 from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass
 import logging
 import math
@@ -56,6 +57,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # Key for the controllers (APIServer, WebServer) that receive entity state updates
 KEY_CONTROLLER_REGISTRY_CONTROLLERS = "controller_registry_controllers"
+KEY_CODEGEN_SPLIT = "codegen_split"
+CODEGEN_UNIT: contextvars.ContextVar[Any] = contextvars.ContextVar("codegen_unit", default=None)
 
 # CORE.data key for the "is_rp2040 deprecation warning already fired this
 # run" flag. Mirrors the ``cv.only_on_rp2040`` dedupe pattern; cleared
@@ -667,6 +670,7 @@ class EsphomeCore:
         self.variables: dict[str, MockObj] = {}
         # A list of statements that go in the main setup() block
         self.main_statements: list[Statement] = []
+        self.main_units: list[Any] = []
         # A list of statements to insert in the global block (includes and global variables)
         self.global_statements: list[Statement] = []
         # Generated code emitted after the user includes, so it can use what they declare
@@ -740,6 +744,7 @@ class EsphomeCore:
         self.task_counter = 0
         self.variables = {}
         self.main_statements = []
+        self.main_units = []
         self.global_statements = []
         self.global_statements_after_includes = []
         self.platformio_libraries = {}
@@ -762,6 +767,14 @@ class EsphomeCore:
         self.toolchain = None
         self.error_format = ErrorFormat.YAML
         PIN_SCHEMA_REGISTRY.reset()
+
+    @contextmanager
+    def codegen_unit(self, unit: Any):
+        token = CODEGEN_UNIT.set(unit)
+        try:
+            yield
+        finally:
+            CODEGEN_UNIT.reset(token)
 
     @contextmanager
     def component_context(self, component: str):
@@ -1087,8 +1100,10 @@ class EsphomeCore:
         expression = self._as_statement(expression)
         if prepend:
             self.main_statements.insert(0, expression)
+            self.main_units.insert(0, CODEGEN_UNIT.get())
         else:
             self.main_statements.append(expression)
+            self.main_units.append(CODEGEN_UNIT.get())
         _LOGGER.debug("Adding: %s", expression)
         return expression
 
@@ -1277,11 +1292,24 @@ class EsphomeCore:
     def cpp_main_section(self):
         from esphome.cpp_generator import statement
 
-        main_code = []
-        for exp in self.main_statements:
+        split = self.data.get(KEY_CODEGEN_SPLIT)
+        blocks: list[list[str]] = [[] for _ in range(len(split[1]) if split is not None else 1)]
+        for exp, unit in zip(self.main_statements, self.main_units):
             text = str(statement(exp))
             text = text.rstrip()
-            main_code.append(text)
+            blocks[0 if split is None or unit is None else split[0](unit)].append(text)
+        main_code = blocks[0]
+        functions = split[2] if split is not None and len(split) > 2 else {}
+        for index in range(1, len(blocks)):
+            if not blocks[index]:
+                continue
+            function = functions.get(index)
+            main_code.append(f"{function} = []() {{" if function else f"if ({split[1][index]}) {{")
+            main_code.extend(
+                "\n".join(f"  {line}" if line else line for line in text.split("\n"))
+                for text in blocks[index]
+            )
+            main_code.append("};" if function else "}")
         return "\n".join(main_code) + "\n\n"
 
     @property

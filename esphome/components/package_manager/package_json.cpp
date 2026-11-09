@@ -11,9 +11,10 @@ namespace esphome::package_manager {
 
 void PackageManager::dump_installed(JsonObject root) {
   JsonArray list = root["packages"].to<JsonArray>();
-  this->for_each([&list](const Package &p) {
+  this->for_each([this, &list](const Package &p) {
     JsonObject e = list.add<JsonObject>();
     e["name"] = p.name;
+    e["title"] = this->title(p);
     e["version"] = p.version;
     e["flash"] = p.size;
     e["psram"] = p.psram;
@@ -24,9 +25,32 @@ void PackageManager::dump_installed(JsonObject root) {
     e["abi"] = p.abi;
     e["enabled"] = p.enabled != 0;
     e["running"] = p.module.ok();
-    e["settings"] = p.settings == SettingsTarget::STORAGE ? "storage" : "preferences";
+    e["store"] = this->store_path(p.store);
+    e["available"] = this->store_open(p.store);
   });
+  JsonArray stores = root["stores"].to<JsonArray>();
+  for (uint8_t s = 0; s <= DISK_MAX; s++) {
+    if (s > 0 && this->disks_[s - 1] == nullptr)
+      continue;
+    uint32_t used = 0;
+    uint32_t count = 0;
+    for (size_t i = 0; i < this->package_count_; i++) {
+      if (this->packages_[i]->store != s || !this->packages_[i]->used)
+        continue;
+      used += this->packages_[i]->size;
+      count++;
+    }
+    JsonObject e = stores.add<JsonObject>();
+    e["store"] = s;
+    e["path"] = this->store_path(s);
+    e["available"] = this->store_open(s);
+    e["size"] = s == 0 ? this->store_.size() : this->disks_[s - 1]->size();
+    e["used"] = used;
+    e["packages"] = count;
+    e["default"] = s == this->default_store_;
+  }
   root["directory"] = this->directory_ != nullptr ? this->directory_ : "";
+  root["download_folder"] = this->download_folder() != nullptr ? this->download_folder() : "";
   root["installing"] = this->installing_name();
   root["last_error"] = this->last_error();
 }
@@ -74,7 +98,6 @@ void PackageManager::dump_info(const std::string &name, JsonObject root) {
     e["running"] = p.module.ok();
     e["recovery"] = (p.recovery & RECOVERY_BIT) != 0;
     e["hold"] = (p.recovery & HOLD_BIT) != 0;
-    e["settings"] = p.settings == SettingsTarget::STORAGE ? "storage" : "preferences";
   });
 #ifdef USE_PACKAGE_MANAGER_HTTP
   this->for_each_available([&](const AvailablePackage &p, const Repository &r) {
@@ -142,12 +165,17 @@ void PackageManager::dump_depends(const std::string &name, bool reverse, bool re
     each_name(depends.c_str(), [&list](const char *dep) { list.add(std::string(dep)); });
     return;
   }
-  char found[STORE_MAX_ENTRIES][sizeof(StoreEntry::name)];
+  using FoundName = char[sizeof(StoreEntry::name)];
+  RAMAllocator<FoundName> names(RAMAllocator<FoundName>::ALLOC_EXTERNAL);
+  const size_t cap = this->package_count_;
+  FoundName *found = cap > 0 ? names.allocate(cap) : nullptr;
+  if (found == nullptr)
+    return;
   size_t count = 0;
   for (size_t pass = 0; pass <= count; pass++) {
     const char *target = pass == 0 ? name.c_str() : found[pass - 1];
     this->for_each([&](const Package &p) {
-      if (count >= STORE_MAX_ENTRIES || !lists(p.depends, target) || name == p.name)
+      if (count >= cap || !lists(p.depends, target) || name == p.name)
         return;
       for (size_t i = 0; i < count; i++) {
         if (std::strcmp(found[i], p.name) == 0)
@@ -162,6 +190,7 @@ void PackageManager::dump_depends(const std::string &name, bool reverse, bool re
   }
   for (size_t i = 0; i < count; i++)
     list.add(std::string(found[i]));
+  names.deallocate(found, cap);
 }
 
 void PackageManager::dump_architecture(JsonObject root) {
@@ -193,6 +222,7 @@ void PackageManager::dump_available(JsonObject root) {
     e["builtin"] = r.builtin != 0;
     e["state"] = repo_state(r.state);
     e["count"] = r.count;
+    e["signed"] = r.signed_ok != 0;
   });
   JsonArray list = root["packages"].to<JsonArray>();
   this->for_each_available([this, &list](const AvailablePackage &p, const Repository &r) {
@@ -200,6 +230,7 @@ void PackageManager::dump_available(JsonObject root) {
     e["name"] = p.name;
     e["version"] = p.version;
     e["repository"] = r.name;
+    e["signed"] = r.signed_ok != 0;
     e["size"] = p.size;
     e["flash"] = p.flash;
     e["psram"] = p.psram;
