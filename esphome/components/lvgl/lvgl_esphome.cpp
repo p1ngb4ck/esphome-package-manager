@@ -6,11 +6,19 @@
 
 #include "core/lv_global.h"
 #include "core/lv_obj_class_private.h"
+#include "core/lv_group_private.h"
+#include "core/lv_obj_style_private.h"
 #include "core/lv_obj_private.h"
 #include "core/lv_refr_private.h"
 #include "display/lv_display_private.h"
 #include "misc/lv_area_private.h"
 #include "misc/lv_text_private.h"
+#ifdef USE_LVGL_CONFIG_CACHE
+#include "esp_rom_crc.h"
+#ifdef USE_SAFE_MODE_SPLIT
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
+#endif
 #ifdef USE_LVGL_MENU
 #include "widgets/menu/lv_menu_private.h"
 #endif
@@ -245,6 +253,9 @@ void LvglComponent::set_paused(bool paused, bool show_snow) {
 
 void LvglComponent::esphome_lvgl_init() {
   lv_init();
+#ifdef USE_LVGL_CONFIG_CACHE
+  lv_obj_enable_style_refresh(false);
+#endif
   // override draw buf alloc to ensure proper alignment for PPA
   LV_GLOBAL_DEFAULT()->draw_buf_handlers.buf_malloc_cb = draw_buf_alloc_cb;
   LV_GLOBAL_DEFAULT()->draw_buf_handlers.buf_free_cb = lv_free_core;
@@ -2969,6 +2980,188 @@ void LvglComponent::update_orientation_() {
 static LvglComponent *stop_guard = nullptr;
 static bool lvgl_blocks_package_stop() { return stop_guard != nullptr && stop_guard->is_paused(); }
 
+#ifdef USE_LVGL_CONFIG_CACHE
+struct ConfigHeader {
+  uint32_t magic;
+  uint32_t fingerprint;
+  uint32_t screens;
+  uint32_t crc;
+};
+
+struct ConfigRecord {
+  lv_area_t coords;
+  int32_t scroll_x;
+  int32_t scroll_y;
+  int32_t ext_draw_size;
+  uint32_t text;
+};
+
+static constexpr uint32_t CONFIG_MAGIC = 0x4C564346;
+
+template<typename F> static void walk_object(lv_obj_t *obj, F &visit) {
+  visit(obj);
+  const uint32_t count = lv_obj_get_child_count(obj);
+  for (uint32_t i = 0; i < count; i++)
+    walk_object(obj->spec_attr->children[i], visit);
+}
+
+template<typename F> static void walk_display(lv_display_t *disp, F &&visit) {
+  for (uint32_t i = 0; i < disp->screen_cnt; i++)
+    walk_object(disp->screens[i], visit);
+}
+
+static uint32_t config_text_hash(lv_obj_t *obj) {
+#if LV_USE_LABEL
+  if (lv_obj_check_type(obj, &lv_label_class)) {
+    const char *text = lv_label_get_text(obj);
+    if (text != nullptr)
+      return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(text), strlen(text));
+  }
+#endif
+  return 0;
+}
+
+uint32_t LvglComponent::config_fingerprint(uint32_t seed, const void *data, size_t len) {
+  return esp_rom_crc32_le(seed, static_cast<const uint8_t *>(data), len);
+}
+
+size_t LvglComponent::config_state_size() {
+  size_t count = 0;
+  walk_display(this->disp_, [&count](lv_obj_t *) { count++; });
+  return sizeof(ConfigHeader) + this->disp_->screen_cnt * sizeof(uint32_t) + count * sizeof(ConfigRecord);
+}
+
+static uint32_t config_tree_size(lv_obj_t *root) {
+  uint32_t count = 0;
+  auto visit = [&count](lv_obj_t *) { count++; };
+  walk_object(root, visit);
+  return count;
+}
+
+template<typename F> static void config_for_each_screen(lv_display_t *disp, const uint8_t *body, F &&visit) {
+  const uint8_t *cursor = body;
+  for (uint32_t s = 0; s < disp->screen_cnt; s++) {
+    const uint32_t stored = *reinterpret_cast<const uint32_t *>(cursor);
+    cursor += sizeof(uint32_t);
+    visit(disp->screens[s], reinterpret_cast<const ConfigRecord *>(cursor), stored,
+          stored == config_tree_size(disp->screens[s]));
+    cursor += stored * sizeof(ConfigRecord);
+  }
+}
+
+void LvglComponent::config_state_save(uint8_t *out, size_t size, uint32_t fingerprint) {
+  for (uint32_t i = 0; i < this->disp_->screen_cnt; i++)
+    lv_obj_update_layout(this->disp_->screens[i]);
+  uint8_t *cursor = out + sizeof(ConfigHeader);
+  const uint8_t *const end = out + size;
+  for (uint32_t s = 0; s < this->disp_->screen_cnt; s++) {
+    auto *stored = reinterpret_cast<uint32_t *>(cursor);
+    cursor += sizeof(uint32_t);
+    uint32_t count = 0;
+    auto visit = [&](lv_obj_t *obj) {
+      if (cursor + sizeof(ConfigRecord) > end)
+        return;
+      auto &record = *reinterpret_cast<ConfigRecord *>(cursor);
+      record.coords = obj->coords;
+      record.scroll_x = obj->spec_attr != nullptr ? obj->spec_attr->scroll.x : 0;
+      record.scroll_y = obj->spec_attr != nullptr ? obj->spec_attr->scroll.y : 0;
+      record.ext_draw_size = obj->spec_attr != nullptr ? obj->spec_attr->ext_draw_size : 0;
+      record.text = config_text_hash(obj);
+      cursor += sizeof(ConfigRecord);
+      count++;
+    };
+    walk_object(this->disp_->screens[s], visit);
+    *stored = count;
+  }
+  auto *header = reinterpret_cast<ConfigHeader *>(out);
+  header->magic = CONFIG_MAGIC;
+  header->fingerprint = fingerprint;
+  header->screens = this->disp_->screen_cnt;
+  header->crc = esp_rom_crc32_le(0, out + sizeof(ConfigHeader), size - sizeof(ConfigHeader));
+}
+
+bool LvglComponent::config_state_load(const uint8_t *data, size_t size, uint32_t fingerprint) {
+  if (data == nullptr || size < sizeof(ConfigHeader)) {
+    ESP_LOGI(TAG, "UI config: none stored");
+    return false;
+  }
+  const auto *header = reinterpret_cast<const ConfigHeader *>(data);
+  if (header->magic != CONFIG_MAGIC || header->fingerprint != fingerprint) {
+    ESP_LOGI(TAG, "UI config: changed, generating");
+    return false;
+  }
+  const uint8_t *const body = data + sizeof(ConfigHeader);
+  if (header->screens != this->disp_->screen_cnt ||
+      esp_rom_crc32_le(0, body, size - sizeof(ConfigHeader)) != header->crc) {
+    ESP_LOGW(TAG, "UI config: stored state does not fit, generating");
+    return false;
+  }
+  uint32_t loaded = 0;
+  uint32_t rebuilt = 0;
+  config_for_each_screen(this->disp_, body, [&](lv_obj_t *screen, const ConfigRecord *records, uint32_t, bool fits) {
+    if (!fits) {
+      rebuilt++;
+      return;
+    }
+    size_t index = 0;
+    auto restore = [&](lv_obj_t *obj) {
+      const ConfigRecord &record = records[index++];
+      obj->coords = record.coords;
+      if (obj->spec_attr == nullptr && (record.ext_draw_size != 0 || record.scroll_x != 0 || record.scroll_y != 0))
+        lv_obj_allocate_spec_attr(obj);
+      if (obj->spec_attr != nullptr) {
+        obj->spec_attr->ext_draw_size = record.ext_draw_size;
+        obj->spec_attr->scroll.x = record.scroll_x;
+        obj->spec_attr->scroll.y = record.scroll_y;
+      }
+      lv_obj_update_layer_type(obj);
+      lv_obj_update_blur_status(obj);
+    };
+    walk_object(screen, restore);
+    loaded += index;
+    auto changed = [](lv_obj_t *obj) { lv_obj_send_event(obj, LV_EVENT_STYLE_CHANGED, nullptr); };
+    walk_object(screen, changed);
+    index = 0;
+    auto settle = [&](lv_obj_t *obj) {
+      const ConfigRecord &record = records[index++];
+      obj->layout_inv = 0;
+      obj->scr_layout_inv = 0;
+      obj->readjust_scroll_after_layout = 0;
+      if (record.text != config_text_hash(obj))
+        lv_obj_mark_layout_as_dirty(obj);
+    };
+    walk_object(screen, settle);
+  });
+  this->config_held_ = false;
+  lv_obj_enable_style_refresh(true);
+  if (rebuilt != 0) {
+    config_for_each_screen(this->disp_, body, [](lv_obj_t *screen, const ConfigRecord *, uint32_t, bool fits) {
+      if (fits)
+        return;
+      lv_obj_refresh_style(screen, LV_PART_ANY, LV_STYLE_PROP_ANY);
+      lv_obj_update_layout(screen);
+    });
+  }
+  ESP_LOGI(TAG, "UI config: loaded, %u objects, %u screens rebuilt", (unsigned) loaded, (unsigned) rebuilt);
+  return true;
+}
+
+void LvglComponent::config_state_generate() {
+  if (!this->config_held_ || this->disp_ == nullptr)
+    return;
+  this->config_held_ = false;
+  lv_obj_enable_style_refresh(true);
+  lv_obj_report_style_change(nullptr);
+  for (uint32_t i = 0; i < this->disp_->screen_cnt; i++)
+    lv_obj_update_layout(this->disp_->screens[i]);
+}
+#endif
+
+void LvglComponent::for_each_group_object(lv_group_t *group, void (*callback)(lv_obj_t *)) {
+  for (void *node = lv_ll_get_head(&group->obj_ll); node != nullptr; node = lv_ll_get_next(&group->obj_ll, node))
+    callback(*static_cast<lv_obj_t **>(node));
+}
+
 void LvglComponent::setup() {
   stop_guard = this;
   package_stop_blocked = lvgl_blocks_package_stop;
@@ -3109,6 +3302,15 @@ void LvglComponent::loop() {
     this->vc_service_();
     hold = hold || this->scanout_wait_ || this->vc_ui_back_ || this->vc_state_.load() != VC_IDLE;
   }
+#endif
+#ifdef USE_LVGL_CONFIG_CACHE
+#ifdef USE_SAFE_MODE_SPLIT
+  if (this->config_held_ && safe_mode::global_safe_mode_component != nullptr &&
+      safe_mode::global_safe_mode_component->get_target_level() < safe_mode::LEVEL_NORMAL &&
+      safe_mode::global_safe_mode_component->tiers_ready())
+    this->config_state_generate();
+#endif
+  hold = hold || this->config_held_;
 #endif
   if (hold && !this->refr_timer_paused_) {
     this->refr_timer_paused_ = true;

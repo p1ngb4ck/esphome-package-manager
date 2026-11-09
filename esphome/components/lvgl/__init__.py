@@ -418,6 +418,12 @@ async def _package_to_code(configs):
             await generate_page_triggers(config)
 
 
+DEPTH_IMAGE_FORMATS = {
+    16: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+    32: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+}
+
+
 async def to_code(configs):
     from esphome.components.package_manager.build import package_pass
 
@@ -457,6 +463,8 @@ async def to_code(configs):
     df.add_define("LV_USE_STDLIB_MALLOC", "LV_STDLIB_CUSTOM")
     df.add_define("LV_DEF_REFR_PERIOD", "16")
     cg.add_define("USE_LVGL")
+    if config_0.get("config_cache"):
+        cg.add_define("USE_LVGL_CONFIG_CACHE")
     # suppress default enabling of extra widgets
     # cg.add_define("LV_KCONFIG_PRESENT")
     # Always enable - lots of things use it.
@@ -643,6 +651,7 @@ async def to_code(configs):
     # The display buffer format is always needed, RGB565 is used by canvas buffers and
     # ARGB8888 for layer blending
     lv_image_formats = {"RGB565", display_format, "ARGB8888"}
+    lv_image_formats.update(DEPTH_IMAGE_FORMATS[config_0[CONF_COLOR_DEPTH]])
 
     for image_id in get_lv_images_used():
         await cg.get_variable(image_id)
@@ -724,6 +733,7 @@ LVGL_TOP_LEVEL_SCHEMA = (
             ),  # 32 = RGB888 (3 bytes/px) on ESP32-P4
             cv.Optional(df.CONF_DEFAULT_FONT, default="montserrat_14"): lvalid.lv_font,
             cv.Optional(df.CONF_FULL_REFRESH, default=False): cv.boolean,
+            cv.Optional("config_cache", default=False): cv.boolean,
             cv.Optional(df.CONF_UPDATE_WHEN_DISPLAY_IDLE, default=False): cv.boolean,
             cv.Optional(df.CONF_REFRESH_INTERVAL): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_DRAW_ROUNDING, default=2): cv.positive_int,
