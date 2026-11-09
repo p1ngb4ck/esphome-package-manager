@@ -6,7 +6,7 @@
   var installed = null;
   var available = null;
   var busyTimer = null;
-  var view, errorLine, nameInput, fileInput;
+  var view, errorLine, nameInput, fileInput, storeSelect;
 
   function call(method, op, params, cb) {
     var parts = [];
@@ -66,6 +66,99 @@
     });
   }
 
+  function install(params) {
+    if (!storeSelect || storeSelect.options.length < 2) {
+      act('install', params);
+      return;
+    }
+    call('POST', 'install_store', { store: storeSelect.value }, function () {
+      act('install', params);
+    });
+  }
+
+  function fillStores() {
+    if (!storeSelect || !installed) return;
+    var keep = storeSelect.value;
+    storeSelect.textContent = '';
+    (installed.stores || []).forEach(function (s) {
+      if (!s.available) return;
+      var o = el('option', '', (s.store === 0 ? 'Internal' : s.path) + (s.default ? ' (default)' : ''));
+      o.value = String(s.store);
+      if (keep === '' ? s.default : keep === o.value) o.selected = true;
+      storeSelect.appendChild(o);
+    });
+    storeSelect.parentNode.style.display = storeSelect.options.length < 2 ? 'none' : '';
+  }
+
+  function renderStores() {
+    var t = table(['Store', 'Used', 'Packages', 'State']);
+    (installed.stores || []).forEach(function (s) {
+      var actions = [];
+      if (!s.default) actions.push(button('Make default', false, function () {
+        act('default_store', { store: String(s.store) });
+      }));
+      else actions.push(el('span', 'opacity:.7', 'Default'));
+      if (s.store !== 0) actions.push(button('Forget', false, function () {
+        if (confirm('Forget ' + s.path + '? The file stays.')) act('disk_forget', { path: s.path });
+      }));
+      var state = s.available ? 'available' : 'not available (medium removed)';
+      row(t, [s.store === 0 ? 'Internal (packages partition)' : s.path, kb(s.used) + ' of ' + kb(s.size), String(s.packages),
+        el('span', 'color:' + (s.available ? '#8bc34a' : '#9e9e9e'), state)], actions);
+    });
+    view.appendChild(t);
+    var add = el('div', 'margin-top:10px;display:flex;gap:6px;align-items:center');
+    add.appendChild(el('span', 'flex:0 0 140px', 'Add existing disk'));
+    var a = el('input', 'flex:1');
+    a.placeholder = '/sdcard/packages.disk';
+    add.appendChild(a);
+    add.appendChild(button('Add', true, function () {
+      act('disk_add', { path: a.value });
+    }));
+    view.appendChild(add);
+    var create = el('div', 'margin-top:6px;display:flex;gap:6px;align-items:center');
+    create.appendChild(el('span', 'flex:0 0 140px', 'New disk'));
+    var p = el('input', 'flex:1');
+    p.placeholder = '/sdcard/packages.disk';
+    var size = el('input', 'flex:0 0 90px');
+    size.type = 'number';
+    size.min = '1';
+    size.max = '4095';
+    size.value = '256';
+    var def = el('input');
+    def.type = 'checkbox';
+    create.appendChild(p);
+    create.appendChild(size);
+    create.appendChild(el('span', '', 'MB'));
+    create.appendChild(def);
+    create.appendChild(el('span', '', 'default'));
+    create.appendChild(button('Create', true, function () {
+      var path = p.value;
+      call('POST', 'disk_create', { path: path, size_mb: size.value }, function (ok, body, status) {
+        if (!ok || !body.success) {
+          showError(body && body.error ? body.error : 'no answer from the device (HTTP ' + status + ')');
+          load();
+          return;
+        }
+        showError('');
+        if (!def.checked) {
+          load();
+          return;
+        }
+        call('GET', 'list', null, function (ok2, list) {
+          var store = null;
+          ((ok2 && list.stores) || []).forEach(function (s) {
+            if (s.path === path) store = s.store;
+          });
+          if (store === null) load();
+          else act('default_store', { store: String(store) });
+        });
+      });
+    }));
+    view.appendChild(create);
+    view.appendChild(el('div', 'margin-top:6px;opacity:.7;font-size:12px',
+      'A package disk is a plain file (1 MB to 4 GB); removing its medium stops its packages, nothing else.'));
+  }
+
   function table(head) {
     var t = el('table', 'width:100%;border-collapse:collapse;font-size:13px');
     var tr = el('tr', 'opacity:.7;text-align:left');
@@ -93,7 +186,7 @@
   }
 
   function renderInstalled() {
-    var t = table(['Package', 'Version', 'Flash', 'PSRAM', 'State']);
+    var t = table(['Package', 'Details', 'Flash', 'PSRAM', 'State']);
     installed.packages.forEach(function (p) {
       var state = installed.installing === p.name ? 'installing' : p.running ? 'running' : p.enabled ? 'enabled' : 'disabled';
       var color = state === 'running' ? '#8bc34a' : state === 'disabled' ? '#9e9e9e' : '#03a9f4';
@@ -107,7 +200,12 @@
       actions.push(button('Remove', false, function () {
         if (confirm('Remove ' + p.name + '?')) act('remove', { name: p.name });
       }));
-      row(t, [p.name, p.version, kb(p.flash), kb(p.psram), el('span', 'color:' + color, state)], actions);
+      if (p.available === false) {
+        state = 'unavailable';
+        color = '#9e9e9e';
+      }
+      var where = p.store && p.store !== 'internal' ? '  -  ' + p.store : '';
+      row(t, [p.title || p.name, p.name + ' ' + p.version + where, kb(p.flash), kb(p.psram), el('span', 'color:' + color, state)], actions);
     });
     view.appendChild(t);
     var drop = el('div', 'margin-top:10px;border:1px dashed rgba(127,127,127,.6);border-radius:6px;padding:14px;text-align:center;opacity:.8', 'Drop an .ipk here: uploaded to the packages folder, then installed');
@@ -131,14 +229,14 @@
       view.appendChild(el('div', 'opacity:.7;padding:6px', 'No repository index loaded.'));
       return;
     }
-    var t = table(['Package', 'Version', 'Repository', 'Size', 'Description']);
+    var t = table(['Package', 'Details', 'Repository', 'Size']);
     available.packages.forEach(function (p) {
       var actions = [];
       if (!p.installed) actions.push(button('Install', true, function () {
-        act('install', { name: p.name });
+        install({ name: p.name });
       }));
       else actions.push(el('span', 'opacity:.7', 'Installed'));
-      row(t, [p.name, p.version, p.repository, kb(p.size), p.description], actions);
+      row(t, [p.description || p.name, p.name + ' ' + p.version, p.repository, kb(p.size)], actions);
     });
     view.appendChild(t);
   }
@@ -169,13 +267,25 @@
       act('repo_add', { name: n.value, url: u.value, public_key: k.value });
     }));
     view.appendChild(add);
+    var folder = el('div', 'margin-top:12px;display:flex;gap:6px;align-items:center');
+    folder.appendChild(el('span', 'flex:0 0 140px', 'Download folder'));
+    var f = el('input', 'flex:1');
+    f.value = installed.download_folder || '';
+    f.placeholder = '/sdcard/packages';
+    folder.appendChild(f);
+    folder.appendChild(button('Set', true, function () {
+      act('download_folder', { folder: f.value });
+    }));
+    view.appendChild(folder);
   }
 
   function render() {
     view.textContent = '';
     if (!installed) return;
+    fillStores();
     if (tab === 'installed') renderInstalled();
     else if (tab === 'available') renderAvailable();
+    else if (tab === 'stores') renderStores();
     else renderRepositories();
   }
 
@@ -220,7 +330,7 @@
         showError('Upload failed (HTTP ' + xhr.status + ')');
         return;
       }
-      act('install', { name: name, source: path });
+      install({ name: name, source: path });
     };
     xhr.onerror = function () {
       showError('Upload failed');
@@ -235,7 +345,7 @@
     var head = el('div', 'display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap');
     head.appendChild(el('b', 'font-size:16px', 'Packages'));
     var tabs = {};
-    [['installed', 'Installed'], ['available', 'Available'], ['repositories', 'Repositories']].forEach(function (t, i) {
+    [['installed', 'Installed'], ['available', 'Available'], ['repositories', 'Repositories'], ['stores', 'Stores']].forEach(function (t, i) {
       var s = el('span', 'padding:4px 10px;border-radius:6px;cursor:pointer;' + (i === 0 ? 'margin-left:12px' : ''), t[1]);
       s.addEventListener('click', function () {
         tab = t[0];
@@ -263,6 +373,11 @@
         fileInput.value = '';
       }
     });
+    var to = el('span', 'display:none');
+    to.appendChild(el('span', 'margin-right:4px;opacity:.7', 'Install to'));
+    storeSelect = el('select');
+    to.appendChild(storeSelect);
+    head.appendChild(to);
     head.appendChild(nameInput);
     head.appendChild(fileInput);
     head.appendChild(button('Upload .ipk', false, function () {

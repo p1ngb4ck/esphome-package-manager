@@ -121,10 +121,6 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   // Sends a 403 with a small JSON body; `what` names the disallowed operation group for the log.
   void send_forbidden_(AsyncWebServerRequest *request, const char *what);
   void handle_upload_response_(AsyncWebServerRequest *request);
-  // Atomically publish a finished upload: rename the temp sibling to its final name (a
-  // same-directory rename is atomic); overwrite is remove-then-rename. Main-loop-only.
-  static storage::StorageError publish_upload_(storage::PathStorage *ps, const char *temp, const char *final_path,
-                                               bool overwrite);
 
   static void send_error_(AsyncWebServerRequest *request, storage::StorageError err);
   static int http_status_for_(storage::StorageError err);
@@ -250,6 +246,13 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     // main-loop hop per chunk; nullptr keeps the plain streaming path.
     uint8_t *staged{nullptr};
     size_t staged_cap{0};
+    uint8_t *window{nullptr};
+    size_t window_half{0};
+    size_t window_fill{0};
+    uint8_t window_index{0};
+    bool window_inflight{false};
+    TaskHandle_t window_task{nullptr};
+    storage::StorageError window_result{storage::StorageError::STORAGE_ERROR_OK};
 #endif
   } upload_{};
 
@@ -267,12 +270,14 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     bool stream_open{false};
     bool writing{false};   // a worker write_chunk is in flight
     bool closing{false};   // a worker end_write is in flight
+    bool publishing{false};
     char rel_path[storage::STORAGE_PATH_MAX]{};
     char final_path[storage::STORAGE_PATH_MAX]{};
     bool overwrite{false};
     const uint8_t *data{nullptr};
     size_t total{0};
     size_t done{0};
+    size_t chunk_max{0};
     storage::StorageError result{storage::StorageError::STORAGE_ERROR_OK};
   } flush_{};
   uint32_t flush_job_counter_{0};
@@ -293,6 +298,9 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   // Publishes a drained staged upload (rename temp -> final, change note, cache) once the worker
   // end_write has completed. Runs on the main loop (from the flush completion callback).
   void finalize_flush_();
+  void finish_flush_();
+  storage::StorageError window_hand_();
+  void window_wait_();
 #endif
 };
 

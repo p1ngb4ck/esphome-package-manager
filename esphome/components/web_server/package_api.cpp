@@ -71,6 +71,23 @@ bool WebServerPackageApi::command_(const char *op, AsyncWebServerRequest *reques
     return pm->set_recovery(name, param_on(request, "recovery"));
   if (strcmp(op, "hold") == 0 || strcmp(op, "unhold") == 0)
     return pm->set_hold(name, strcmp(op, "hold") == 0);
+  if (strcmp(op, "download_folder") == 0)
+    return pm->set_download_folder(param(request, "folder"));
+  if (strcmp(op, "option_set") == 0)
+    return pm->set_option(name, param(request, "path"), param(request, "value"));
+  if (strcmp(op, "disk_create") == 0)
+    return pm->disk_create(param(request, "path"),
+                           static_cast<uint32_t>(strtoul(param(request, "size_mb").c_str(), nullptr, 10)));
+  if (strcmp(op, "disk_add") == 0)
+    return pm->disk_add(param(request, "path"));
+  if (strcmp(op, "disk_forget") == 0)
+    return pm->disk_forget(param(request, "path"));
+  if (strcmp(op, "default_store") == 0)
+    return pm->set_default_store(static_cast<uint8_t>(strtoul(param(request, "store").c_str(), nullptr, 10)));
+  if (strcmp(op, "install_store") == 0) {
+    pm->set_install_store(static_cast<uint8_t>(strtoul(param(request, "store").c_str(), nullptr, 10)));
+    return true;
+  }
 #ifdef USE_PACKAGE_MANAGER_HTTP
   if (strcmp(op, "refresh") == 0)
     return pm->refresh();
@@ -103,8 +120,9 @@ void WebServerPackageApi::handleRequest(AsyncWebServerRequest *request) {
   const char *op = url.c_str() + strlen(API_PREFIX);
   std::string json;
   if (is_get) {
-    static const char *const QUERIES[] = {"list",           "info",         "files",    "find", "depends", "whatdepends",
-                                          "whatdependsrec", "architecture", "available"};
+    static const char *const QUERIES[] = {"list",        "info",           "files",        "options",  "find",
+                                          "depends",     "whatdepends",    "whatdependsrec", "architecture",
+                                          "available"};
     bool known = false;
     for (const char *query : QUERIES)
       known = known || strcmp(op, query) == 0;
@@ -124,6 +142,8 @@ void WebServerPackageApi::handleRequest(AsyncWebServerRequest *request) {
         this->pm_->dump_info(name, root);
       } else if (strcmp(op, "files") == 0) {
         this->pm_->dump_files(name, root);
+      } else if (strcmp(op, "options") == 0) {
+        this->pm_->dump_options(name, root);
       } else if (strcmp(op, "find") == 0) {
         this->pm_->dump_find(query, root);
       } else if (strcmp(op, "depends") == 0 || strcmp(op, "whatdepends") == 0 || strcmp(op, "whatdependsrec") == 0) {
