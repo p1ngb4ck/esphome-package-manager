@@ -23,6 +23,10 @@ namespace esphome {
 extern const char *entity_device_class_lookup(uint8_t index);
 extern const char *entity_uom_lookup(uint8_t index);
 extern const char *entity_icon_lookup(uint8_t index);
+inline constexpr uint8_t COMPONENT_SOURCE_CATEGORY = 3;
+uint8_t entity_string_add(uint8_t category, const char *text);
+void entity_string_release(uint8_t category, uint8_t index);
+const char *entity_string_extra(uint8_t category, uint8_t index);
 
 // Maximum device name length - keep in sync with validate_hostname() in esphome/core/config.py
 static constexpr size_t ESPHOME_DEVICE_NAME_MAX_LEN = 31;
