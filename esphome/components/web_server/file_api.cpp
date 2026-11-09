@@ -474,20 +474,13 @@ void WebServerFileApi::handle_stat_(AsyncWebServerRequest *request) {
   std::string path = param->value();
   normalize_vfs_path(path);
   storage::FileStat st{};
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
-  bool ok = this->run_on_loop_([this, &path, &st, &err]() {
+  const storage::StorageError err = this->worker_await_([this, &path, &st](storage::CompletionCallback cb) {
     const char *rel = nullptr;
     storage::PathStorage *ps = this->resolve_(path.c_str(), &rel);
-    if (ps == nullptr) {
-      err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-      return;
-    }
-    err = ps->stat(rel, &st);
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_stat(ps, rel, &st, std::move(cb));
   });
-  if (!ok) {
-    request->send(504);
-    return;
-  }
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     send_error_(request, err);
     return;
@@ -569,22 +562,13 @@ void WebServerFileApi::handle_mkdir_(AsyncWebServerRequest *request) {
   }
   std::string path = param->value();
   normalize_vfs_path(path);
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
-  bool ok = this->run_on_loop_([this, &path, &err]() {
+  const storage::StorageError err = this->worker_await_([this, &path](storage::CompletionCallback cb) {
     const char *rel = nullptr;
     storage::PathStorage *ps = this->resolve_(path.c_str(), &rel);
-    if (ps == nullptr) {
-      err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-      return;
-    }
-    err = ps->mkdir(rel);
-    if (err == storage::StorageError::STORAGE_ERROR_OK)
-      storage::global_storage_registry->note_parent_changed(path);
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_mkdir(ps, rel, std::move(cb));
   });
-  if (!ok) {
-    request->send(504);
-    return;
-  }
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     send_error_(request, err);
     return;
@@ -602,22 +586,13 @@ void WebServerFileApi::handle_delete_(AsyncWebServerRequest *request) {
   normalize_vfs_path(path);
   auto *rec = request->getParam("recursive");
   bool recursive = rec != nullptr && rec->value() == "1";
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
-  bool ok = this->run_on_loop_([this, &path, recursive, &err]() {
+  const storage::StorageError err = this->worker_await_([this, &path, recursive](storage::CompletionCallback cb) {
     const char *rel = nullptr;
     storage::PathStorage *ps = this->resolve_(path.c_str(), &rel);
-    if (ps == nullptr) {
-      err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-      return;
-    }
-    err = recursive ? storage::remove_recursive(ps, rel) : ps->remove(rel);
-    if (err == storage::StorageError::STORAGE_ERROR_OK)
-      storage::global_storage_registry->note_parent_changed(path);
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_remove(ps, rel, std::move(cb), nullptr, recursive);
   });
-  if (!ok) {
-    request->send(504);
-    return;
-  }
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     send_error_(request, err);
     return;
@@ -866,12 +841,13 @@ void WebServerFileApi::cache_flush_result_(uint32_t job, storage::StorageError r
 void WebServerFileApi::loop() {
 #ifdef USE_STORAGE_TRANSFER_BUFFER
   if (this->flush_.active && !this->flush_.finished) {
-    if (this->flush_.writing || this->flush_.closing) {
+    if (this->flush_.writing || this->flush_.closing || this->flush_.publishing) {
       // A worker write/close is in flight; its callback advances the drain. Nothing to do here.
     } else if (this->flush_.result == storage::StorageError::STORAGE_ERROR_OK && this->flush_.done < this->flush_.total) {
       size_t chunk = this->flush_.total - this->flush_.done;
-      if (chunk > 4 * FILE_API_CHUNK)
-        chunk = 4 * FILE_API_CHUNK;
+      const size_t chunk_max = this->flush_.chunk_max != 0 ? this->flush_.chunk_max : 4 * FILE_API_CHUNK;
+      if (chunk > chunk_max)
+        chunk = chunk_max;
       this->flush_.writing = true;
       storage::StorageError rej = storage::global_storage_worker->write_chunk(
           this->flush_.stream, this->flush_.data + this->flush_.done, chunk,
@@ -914,13 +890,28 @@ void WebServerFileApi::loop() {
 void WebServerFileApi::finalize_flush_() {
   storage::global_transfer_buffer->release();
   if (this->flush_.result == storage::StorageError::STORAGE_ERROR_OK) {
-    // Publish the staged upload atomically (rename temp -> final).
-    this->flush_.result = this->publish_upload_(this->flush_.storage, this->flush_.rel_path,
-                                                this->flush_.final_path, this->flush_.overwrite);
+    this->flush_.publishing = true;
+    const storage::StorageError rej = storage::global_storage_worker->async_move(
+        this->flush_.storage, this->flush_.rel_path, this->flush_.storage, this->flush_.final_path,
+        [this](storage::StorageError e) {
+          this->flush_.publishing = false;
+          this->flush_.result = e;
+          this->finish_flush_();
+        },
+        nullptr, this->flush_.overwrite);
+    if (rej == storage::StorageError::STORAGE_ERROR_OK)
+      return;
+    this->flush_.publishing = false;
+    this->flush_.result = rej;
   }
+  this->finish_flush_();
+}
+
+void WebServerFileApi::finish_flush_() {
   if (this->flush_.result != storage::StorageError::STORAGE_ERROR_OK && this->flush_.storage != nullptr) {
     // Drop the temp so a failed publish does not leave it behind.
-    this->flush_.storage->remove(this->flush_.rel_path);
+    storage::global_storage_worker->async_remove(this->flush_.storage, this->flush_.rel_path, [](storage::StorageError) {},
+                                                 nullptr, false);
   }
   this->flush_.finished = true;  // stays queryable via /files/job until the next staged upload
   this->cache_flush_result_(this->flush_.job, this->flush_.result, (uint32_t) this->flush_.done,
@@ -932,6 +923,36 @@ void WebServerFileApi::finalize_flush_() {
   this->loop_requester_.stop();
   ESP_LOGD(TAG, "staged upload flushed: %u/%u bytes (%s)", (unsigned) this->flush_.done,
            (unsigned) this->flush_.total, storage::error_to_string(this->flush_.result));
+}
+
+storage::StorageError WebServerFileApi::window_hand_() {
+  this->window_wait_();
+  if (this->upload_.window_result != storage::StorageError::STORAGE_ERROR_OK)
+    return this->upload_.window_result;
+  const uint8_t *block = this->upload_.window + this->upload_.window_index * this->upload_.window_half;
+  const size_t len = this->upload_.window_fill;
+  this->upload_.window_inflight = true;
+  this->defer([this, block, len]() {
+    const storage::StorageError rej = storage::global_storage_worker->write_chunk(
+        this->upload_.stream, block, len, [this](storage::StorageError e) {
+          this->upload_.window_result = e;
+          xTaskNotifyGive(this->upload_.window_task);
+        });
+    if (rej != storage::StorageError::STORAGE_ERROR_OK) {
+      this->upload_.window_result = rej;
+      xTaskNotifyGive(this->upload_.window_task);
+    }
+  });
+  this->upload_.window_index ^= 1;
+  this->upload_.window_fill = 0;
+  return storage::StorageError::STORAGE_ERROR_OK;
+}
+
+void WebServerFileApi::window_wait_() {
+  if (!this->upload_.window_inflight)
+    return;
+  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  this->upload_.window_inflight = false;
 }
 #endif  // USE_STORAGE_TRANSFER_BUFFER
 
@@ -1069,30 +1090,20 @@ void WebServerFileApi::handle_download_(AsyncWebServerRequest *request) {
 
   // Control plane only: resolve + stat are synchronous and polymorphic (any storage type). The
   // data read is the worker's job, so no handle is opened here.
-  bool ok = this->run_on_loop_([this, &path, &ps, &size, &rel_buf, &err]() {
+  storage::FileStat st{};
+  err = this->worker_await_([this, &path, &ps, &rel_buf, &st](storage::CompletionCallback cb) {
     const char *rel = nullptr;
     ps = this->resolve_(path.c_str(), &rel);
-    if (ps == nullptr) {
-      err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-      return;
-    }
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
     strncpy(rel_buf, rel, sizeof(rel_buf) - 1);
-    storage::FileStat st{};
-    err = ps->stat(rel, &st);
-    if (err != storage::StorageError::STORAGE_ERROR_OK)
-      return;
-    if (st.is_dir) {
-      err = storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
-      return;
-    }
-    size = st.size;
+    return storage::global_storage_worker->async_stat(ps, rel, &st, std::move(cb));
   });
-  if (!ok || err != storage::StorageError::STORAGE_ERROR_OK) {
-    if (!ok) {
-      request->send(504);
-    } else {
-      send_error_(request, err);
-    }
+  if (err == storage::StorageError::STORAGE_ERROR_OK && st.is_dir)
+    err = storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
+  size = st.size;
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    send_error_(request, err);
     return;
   }
 
@@ -1339,19 +1350,6 @@ void WebServerFileApi::download_task_() {
 // Upload (multipart; one main-loop hop per received chunk)
 // ---------------------------------------------------------------------------
 
-storage::StorageError WebServerFileApi::publish_upload_(storage::PathStorage *ps, const char *temp,
-                                                        const char *final_path, bool overwrite) {
-  // Main-loop-only. rename() cannot replace, so an overwrite is remove-then-rename -- a tiny
-  // window in which the old file is gone, but never a half-written one. A same-directory
-  // rename is atomic: the final path flips from absent/old to complete in one step.
-  if (overwrite) {
-    storage::StorageError rerr = ps->remove(final_path);
-    if (rerr != storage::StorageError::STORAGE_ERROR_OK && rerr != storage::StorageError::STORAGE_ERROR_NOT_FOUND)
-      return rerr;
-  }
-  return ps->rename(temp, final_path);
-}
-
 void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::string &filename, size_t index,
                                     uint8_t *data, size_t len, bool final) {
   // Start marker: index 0, no data -- and not final. An explicitly-created empty file
@@ -1408,25 +1406,26 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
         return;
       }
       this->upload_.overwrite = overwrite;
-      if (!overwrite) {
-        // Refuse a silent overwrite: if the final destination already exists, answer
-        // ALREADY_EXISTS. stat() OK means it exists; NOT_FOUND is the wanted case.
-        storage::FileStat st{};
-        storage::StorageError serr = ps->stat(this->upload_.final_path, &st);
-        if (serr == storage::StorageError::STORAGE_ERROR_OK) {
-          err = storage::StorageError::STORAGE_ERROR_ALREADY_EXISTS;
-          return;
-        }
-        if (serr != storage::StorageError::STORAGE_ERROR_NOT_FOUND) {
-          err = serr;
-          return;
-        }
-      }
-      // Drop any leftover temp from an earlier aborted upload before opening.
-      ps->remove(this->upload_.rel_path);
     });
     if (!ok)
       err = storage::StorageError::STORAGE_ERROR_NOT_READY;
+    if (err == storage::StorageError::STORAGE_ERROR_OK && !overwrite) {
+      storage::FileStat st{};
+      const storage::StorageError serr = this->worker_await_([this, &st](storage::CompletionCallback cb) {
+        return storage::global_storage_worker->async_stat(this->upload_.storage, this->upload_.final_path, &st,
+                                                          std::move(cb));
+      });
+      if (serr == storage::StorageError::STORAGE_ERROR_OK)
+        err = storage::StorageError::STORAGE_ERROR_ALREADY_EXISTS;
+      else if (serr != storage::StorageError::STORAGE_ERROR_NOT_FOUND)
+        err = serr;
+    }
+    if (err == storage::StorageError::STORAGE_ERROR_OK) {
+      this->worker_await_([this](storage::CompletionCallback cb) {
+        return storage::global_storage_worker->async_remove(this->upload_.storage, this->upload_.rel_path,
+                                                            std::move(cb));
+      });
+    }
     if (err == storage::StorageError::STORAGE_ERROR_OK) {
       // Open the temp for writing through the worker's stream API (polymorphic: it opens/truncates
       // for filesystem and network storages alike). On the httpd task via the worker bridge -- not
@@ -1446,6 +1445,15 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
       httpd_req_t *raw = *request;
       this->upload_.staged = storage::global_transfer_buffer->try_acquire(raw->content_len);
       this->upload_.staged_cap = this->upload_.staged != nullptr ? raw->content_len : 0;
+      const size_t cap = storage::global_transfer_buffer->capacity();
+      const size_t half = (cap / 2) & ~static_cast<size_t>(511);
+      if (this->upload_.staged == nullptr && raw->content_len > cap && half > 0) {
+        this->upload_.window = storage::global_transfer_buffer->try_acquire(cap);
+        if (this->upload_.window != nullptr) {
+          this->upload_.window_task = xTaskGetCurrentTaskHandle();
+          this->upload_.window_half = half;
+        }
+      }
     }
 #endif
     return;
@@ -1466,6 +1474,19 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
         memcpy(this->upload_.staged + this->upload_.offset, data, len);
         this->upload_.offset += len;
       }
+    } else if (this->upload_.window != nullptr) {
+      size_t off = 0;
+      while (off < len && err == storage::StorageError::STORAGE_ERROR_OK) {
+        uint8_t *base = this->upload_.window + this->upload_.window_index * this->upload_.window_half;
+        const size_t room = this->upload_.window_half - this->upload_.window_fill;
+        const size_t n = (len - off) < room ? (len - off) : room;
+        memcpy(base + this->upload_.window_fill, data + off, n);
+        this->upload_.window_fill += n;
+        this->upload_.offset += n;
+        off += n;
+        if (this->upload_.window_fill == this->upload_.window_half)
+          err = this->window_hand_();
+      }
     } else
 #endif
     {
@@ -1482,6 +1503,21 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
 
   if (final) {
 #ifdef USE_STORAGE_TRANSFER_BUFFER
+    size_t staged_len = this->upload_.offset;
+    size_t staged_chunk = 0;
+    if (this->upload_.window != nullptr) {
+      this->window_wait_();
+      if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK)
+        this->upload_.error = this->upload_.window_result;
+      if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK) {
+        this->upload_.staged = this->upload_.window + this->upload_.window_index * this->upload_.window_half;
+        staged_len = this->upload_.window_fill;
+        staged_chunk = this->upload_.window_half;
+      } else {
+        storage::global_transfer_buffer->release();
+      }
+      this->upload_.window = nullptr;
+    }
     if (this->upload_.staged != nullptr) {
       if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK) {
         this->flush_ = StagedFlush{};
@@ -1496,7 +1532,8 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
         memcpy(this->flush_.final_path, this->upload_.final_path, sizeof(this->flush_.final_path));
         this->flush_.overwrite = this->upload_.overwrite;
         this->flush_.data = this->upload_.staged;
-        this->flush_.total = this->upload_.offset;
+        this->flush_.total = staged_len;
+        this->flush_.chunk_max = staged_chunk;
         this->upload_.stream_open = false;    // the flush owns and closes the stream now
         this->upload_.staged_handoff = true;  // the change note fires at flush completion
       } else {
@@ -1522,17 +1559,21 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
       // Publish atomically (rename temp -> final), then note the final path's directory.
       // Both the rename and the note are main-loop-only.
       std::string abs = std::string(this->upload_.storage->get_mount_path()) + "/" + this->upload_.final_path;
-      this->run_on_loop_([this, &abs]() {
-        this->upload_.error = this->publish_upload_(this->upload_.storage, this->upload_.rel_path,
-                                                    this->upload_.final_path, this->upload_.overwrite);
-        if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK)
-          storage::global_storage_registry->note_parent_changed(abs);
+      this->upload_.error = this->worker_await_([this](storage::CompletionCallback cb) {
+        return storage::global_storage_worker->async_move(this->upload_.storage, this->upload_.rel_path,
+                                                          this->upload_.storage, this->upload_.final_path,
+                                                          std::move(cb), nullptr, this->upload_.overwrite);
       });
+      if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK)
+        this->run_on_loop_([&abs]() { storage::global_storage_registry->note_parent_changed(abs); });
     }
     if (this->upload_.error != storage::StorageError::STORAGE_ERROR_OK && this->upload_.storage != nullptr &&
         !this->upload_.staged_handoff && this->upload_.rel_path[0] != '\0') {
       // Failed before (or during) publish -- drop the partial temp so it does not linger.
-      this->run_on_loop_([this]() { this->upload_.storage->remove(this->upload_.rel_path); });
+      this->worker_await_([this](storage::CompletionCallback cb) {
+        return storage::global_storage_worker->async_remove(this->upload_.storage, this->upload_.rel_path,
+                                                            std::move(cb), nullptr, false);
+      });
     }
   }
 }

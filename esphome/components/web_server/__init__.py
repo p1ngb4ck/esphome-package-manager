@@ -777,7 +777,7 @@ def add_resource_as_progmem(
     """Add a resource to progmem."""
     content_encoded = content.encode("utf-8")
     if compress:
-        content_encoded = gzip.compress(content_encoded)
+        content_encoded = gzip.compress(content_encoded, mtime=0)
     cg.extern_progmem_array(
         f"ESPHOME_WEBSERVER_{resource_name}", cg.uint8, list(content_encoded)
     )
@@ -816,7 +816,7 @@ def _flash_row(here: Path, rel: str, url: str, ctype: str, compress: bool) -> st
     """Compiles one asset in and returns its table row."""
     data = (here / rel).read_bytes()
     if compress:
-        data = gzip.compress(data, 9)
+        data = gzip.compress(data, 9, mtime=0)
     symbol = _asset_symbol(Path(rel).name)
     add_bytes_as_progmem(symbol, data)
     return (
