@@ -32,6 +32,7 @@ std::string progmem_string(ProgmemStr str) {
 ESPHOME_LOG_TAG(TAG, "helpers");
 
 void (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second) = nullptr;
+void (*registration_target_gone)(void *target) = nullptr;
 bool (*package_stop_blocked)() = nullptr;
 
 __attribute__((noinline, cold)) void *callback_manager_grow(void *data, uint16_t size, uint16_t &capacity,

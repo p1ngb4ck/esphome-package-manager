@@ -392,6 +392,10 @@
   }
 
   function attach(card) {
+    if (window.ESPHFE_TABS && window.ESPHFE_TABS.add('packages', 'Packages', card)) {
+      card.style.margin = '0';
+      return;
+    }
     var app = document.querySelector('esp-app');
     function mount() {
       var root = app && app.shadowRoot;

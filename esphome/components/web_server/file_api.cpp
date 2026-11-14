@@ -319,8 +319,62 @@ static void append_json_escaped(std::string &out, const char *s) {
 // ---------------------------------------------------------------------------
 
 void WebServerFileApi::handle_storages_(AsyncWebServerRequest *request) {
+  struct Probe {
+    char mount[storage::STORAGE_VFS_PATH_MAX];
+    storage::StorageInfo info;
+    storage::StorageError err;
+  };
+  struct Probes {
+    Probe *list{nullptr};
+    size_t count{0};
+    storage::PathStorage *scope{nullptr};
+  } probes{nullptr, 0, this->scoped_storage_};
+  RAMAllocator<Probe> probe_alloc(RAMAllocator<Probe>::ALLOC_EXTERNAL);
+  size_t probe_cap = 0;
+  this->run_on_loop_([&probes, &probe_alloc, &probe_cap]() {
+    auto *reg = storage::global_storage_registry;
+    if (reg == nullptr)
+      return;
+    reg->for_each_path_based(
+        [](storage::PathStorage *s, storage::StorageType, void *c) {
+          auto *p = static_cast<Probes *>(c);
+          if (p->scope == nullptr || s == p->scope)
+            p->count++;
+        },
+        &probes);
+    if (probes.count == 0)
+      return;
+    probes.list = probe_alloc.allocate(probes.count);
+    if (probes.list == nullptr) {
+      probes.count = 0;
+      return;
+    }
+    probe_cap = probes.count;
+    probes.count = 0;
+    reg->for_each_path_based(
+        [](storage::PathStorage *s, storage::StorageType, void *c) {
+          auto *p = static_cast<Probes *>(c);
+          if (p->scope != nullptr && s != p->scope)
+            return;
+          Probe &e = p->list[p->count++];
+          snprintf(e.mount, sizeof(e.mount), "%s", s->get_mount_path());
+          e.info = storage::StorageInfo{};
+          e.err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+        },
+        &probes);
+  });
+  for (size_t i = 0; i < probes.count; i++) {
+    Probe &e = probes.list[i];
+    e.err = this->worker_await_([&e](storage::CompletionCallback cb) {
+      const char *rel = nullptr;
+      storage::PathStorage *ps = storage::global_storage_registry->resolve_path(e.mount, &rel);
+      if (ps == nullptr || rel[0] != '\0')
+        return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+      return storage::global_storage_worker->async_get_info(ps, &e.info, std::move(cb));
+    });
+  }
   std::string json;
-  bool ok = this->run_on_loop_([this, &json]() {
+  bool ok = this->run_on_loop_([this, &json, &probes]() {
     // Advertise the per-operation access this build allows, so the browser only renders buttons
     // that can actually work (a disabled operation is also enforced server-side with 403).
     json = "{\"access\":{\"list\":";
@@ -341,8 +395,9 @@ void WebServerFileApi::handle_storages_(AsyncWebServerRequest *request) {
     struct Ctx {
       std::string *out;
       storage::PathStorage *scope;
+      const Probes *probes;
       bool first{true};
-    } ctx{&json, this->scoped_storage_};
+    } ctx{&json, this->scoped_storage_, &probes};
     storage::global_storage_registry->for_each_path_based(
         [](storage::PathStorage *s, storage::StorageType type, void *c) {
           auto *ctx = static_cast<Ctx *>(c);
@@ -366,7 +421,15 @@ void WebServerFileApi::handle_storages_(AsyncWebServerRequest *request) {
           *ctx->out += ",\"can_unmount\":";
           *ctx->out += (caps & storage::MountableStorage::MOUNT_CAP_UNMOUNT) != 0 ? "true" : "false";
           storage::StorageInfo info{};
-          storage::StorageError info_err = s->get_info(&info);
+          storage::StorageError info_err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+          for (size_t i = 0; i < ctx->probes->count; i++) {
+            const Probe &e = ctx->probes->list[i];
+            if (strcmp(e.mount, s->get_mount_path()) == 0) {
+              info = e.info;
+              info_err = e.err;
+              break;
+            }
+          }
           // is_mounted is filled by drivers even on NOT_READY (unmounted); the zero-initialized
           // struct covers any other failure, so the flag is always safe to emit.
           *ctx->out += ",\"mounted\":";
@@ -398,6 +461,8 @@ void WebServerFileApi::handle_storages_(AsyncWebServerRequest *request) {
         &ctx);
     json += "]}";
   });
+  if (probes.list != nullptr)
+    probe_alloc.deallocate(probes.list, probe_cap);
   if (!ok) {
     request->send(504);
     return;
@@ -413,26 +478,31 @@ void WebServerFileApi::handle_list_(AsyncWebServerRequest *request) {
   }
   std::string path = param->value();
   normalize_vfs_path(path);
-  std::string json;
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
-  bool ok = this->run_on_loop_([this, &path, &json, &err]() {
+  uint32_t offset = 0;
+  auto *from = request->getParam("offset");
+  if (from != nullptr)
+    offset = strtoul(from->value().c_str(), nullptr, 10);
+  std::string json = "{\"entries\":[";
+  struct Ctx {
+    std::string *out;
+    uint32_t skip;
+    uint16_t remaining;
+    bool truncated{false};
+    bool first{true};
+  } ctx{&json, offset, this->max_dir_entries_};
+  storage::StorageError err = this->worker_await_([this, &path, &ctx](storage::CompletionCallback cb) {
     const char *rel = nullptr;
     storage::PathStorage *ps = this->resolve_(path.c_str(), &rel);
-    if (ps == nullptr) {
-      err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-      return;
-    }
-    struct Ctx {
-      std::string *out;
-      uint16_t remaining;
-      bool truncated{false};
-      bool first{true};
-    } ctx{&json, this->max_dir_entries_};
-    json = "{\"entries\":[";
-    err = ps->list_dir(
-        rel,
+    if (ps == nullptr)
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    return storage::global_storage_worker->async_list_dir(
+        ps, rel,
         [](const storage::FileStat *entry, void *c) -> bool {
           auto *ctx = static_cast<Ctx *>(c);
+          if (ctx->skip > 0) {
+            ctx->skip--;
+            return true;
+          }
           if (ctx->remaining == 0) {
             ctx->truncated = true;
             return false;  // stop enumeration -- not an error per the list_dir contract
@@ -449,19 +519,15 @@ void WebServerFileApi::handle_list_(AsyncWebServerRequest *request) {
           *ctx->out += buf;
           return true;
         },
-        &ctx);
-    json += "],\"truncated\":";
-    json += ctx.truncated ? "true" : "false";
-    json += '}';
+        &ctx, std::move(cb));
   });
-  if (!ok) {
-    request->send(504);
-    return;
-  }
   if (err != storage::StorageError::STORAGE_ERROR_OK) {
     send_error_(request, err);
     return;
   }
+  json += "],\"truncated\":";
+  json += ctx.truncated ? "true" : "false";
+  json += '}';
   request->send(200, "application/json", json.c_str());
 }
 
@@ -678,35 +744,36 @@ void WebServerFileApi::handle_format_(AsyncWebServerRequest *request) {
   }
   std::string path = param->value();
   normalize_vfs_path(path);
-  storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
   bool not_formattable = false;
-  bool still_mounted = false;
-  bool ok = this->run_on_loop_([this, &path, &err, &not_formattable, &still_mounted]() {
+  storage::StorageInfo info{};
+  storage::StorageError err = this->worker_await_([this, &path, &info, &not_formattable](storage::CompletionCallback cb) {
     const char *rel = nullptr;
     storage::PathStorage *ps = this->resolve_(path.c_str(), &rel);
-    if (ps == nullptr || rel[0] != '\0') {  // must target a mount path exactly, not a file
-      err = storage::StorageError::STORAGE_ERROR_NOT_FOUND;
-      return;
-    }
-    storage::FilesystemStorage *fs = ps->as_filesystem();
-    if (fs == nullptr) {
+    if (ps == nullptr || rel[0] != '\0')
+      return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+    if (ps->as_filesystem() == nullptr) {
       not_formattable = true;
-      return;
+      return storage::StorageError::STORAGE_ERROR_NOT_SUPPORTED;
     }
-    // Format is destructive and operates on the raw volume: require the filesystem to be unmounted
-    // first (the UI unmounts, then formats). Refuse while mounted rather than silently unmounting.
-    storage::StorageInfo info{};
-    if (fs->get_info(&info) == storage::StorageError::STORAGE_ERROR_OK && info.is_mounted) {
-      still_mounted = true;
-      return;
-    }
-    err = fs->format();
-    if (err == storage::StorageError::STORAGE_ERROR_OK)
-      storage::global_storage_registry->note_dir_changed("");  // the roots level: state changed
+    return storage::global_storage_worker->async_get_info(ps, &info, std::move(cb));
   });
-  if (!ok) {
-    request->send(504);
-    return;
+  const bool still_mounted = err == storage::StorageError::STORAGE_ERROR_OK && info.is_mounted;
+  if (!not_formattable && !still_mounted) {
+    err = this->worker_await_([this, &path](storage::CompletionCallback cb) {
+      const char *rel = nullptr;
+      storage::PathStorage *ps = this->resolve_(path.c_str(), &rel);
+      if (ps == nullptr || rel[0] != '\0')
+        return storage::StorageError::STORAGE_ERROR_NOT_FOUND;
+      storage::FilesystemStorage *fs = ps->as_filesystem();
+      if (fs == nullptr)
+        return storage::StorageError::STORAGE_ERROR_NOT_SUPPORTED;
+      return storage::global_storage_worker->async_format(
+          fs, [cb = std::move(cb)](storage::StorageError r) {
+            if (r == storage::StorageError::STORAGE_ERROR_OK && storage::global_storage_registry != nullptr)
+              storage::global_storage_registry->note_dir_changed("");
+            cb(r);
+          });
+    });
   }
   if (not_formattable) {
     request->send(400, "application/json", "{\"error\":\"operation not supported by this storage\"}");
@@ -840,12 +907,12 @@ void WebServerFileApi::cache_flush_result_(uint32_t job, storage::StorageError r
 
 void WebServerFileApi::loop() {
 #ifdef USE_STORAGE_TRANSFER_BUFFER
-  if (this->flush_.active && !this->flush_.finished) {
+  if (this->flush_.active && !this->flush_.finished && !this->flush_.on_task) {
     if (this->flush_.writing || this->flush_.closing || this->flush_.publishing) {
       // A worker write/close is in flight; its callback advances the drain. Nothing to do here.
     } else if (this->flush_.result == storage::StorageError::STORAGE_ERROR_OK && this->flush_.done < this->flush_.total) {
       size_t chunk = this->flush_.total - this->flush_.done;
-      const size_t chunk_max = this->flush_.chunk_max != 0 ? this->flush_.chunk_max : 4 * FILE_API_CHUNK;
+      const size_t chunk_max = this->flush_.chunk_max != 0 ? this->flush_.chunk_max : this->transfer_chunk_;
       if (chunk > chunk_max)
         chunk = chunk_max;
       this->flush_.writing = true;
@@ -887,8 +954,52 @@ void WebServerFileApi::loop() {
 }
 
 #ifdef USE_STORAGE_TRANSFER_BUFFER
+void WebServerFileApi::buffer_release_(uint8_t *own, size_t size) {
+  if (own != nullptr) {
+    RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).deallocate(own, size);
+  } else {
+    storage::global_transfer_buffer->release();
+  }
+}
+
+void WebServerFileApi::pump_flush_() {
+  const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+  while (this->flush_.result == storage::StorageError::STORAGE_ERROR_OK && this->flush_.done < this->flush_.total) {
+    size_t chunk = this->flush_.total - this->flush_.done;
+    const size_t chunk_max = this->flush_.chunk_max != 0 ? this->flush_.chunk_max : this->transfer_chunk_;
+    if (chunk > chunk_max)
+      chunk = chunk_max;
+    const uint8_t *data = this->flush_.data + this->flush_.done;
+    storage::StorageError err = storage::StorageError::STORAGE_ERROR_OK;
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+    if (storage::global_storage_worker->write_chunk_direct(this->flush_.stream, data, chunk, &err, self) ==
+        storage::StorageError::STORAGE_ERROR_OK) {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    } else
+#endif
+    {
+      err = this->worker_await_([this, data, chunk](storage::CompletionCallback cb) {
+        return storage::global_storage_worker->write_chunk(this->flush_.stream, data, chunk, std::move(cb));
+      });
+    }
+    if (err == storage::StorageError::STORAGE_ERROR_OK) {
+      this->flush_.done += chunk;
+    } else {
+      this->flush_.result = err;
+    }
+  }
+  const storage::StorageError closed = this->worker_await_([this](storage::CompletionCallback cb) {
+    return storage::global_storage_worker->end_write(this->flush_.stream, std::move(cb));
+  });
+  this->flush_.stream_open = false;
+  if (this->flush_.result == storage::StorageError::STORAGE_ERROR_OK)
+    this->flush_.result = closed;
+  this->defer([this]() { this->finalize_flush_(); });
+}
+
 void WebServerFileApi::finalize_flush_() {
-  storage::global_transfer_buffer->release();
+  this->buffer_release_(this->flush_.own, this->flush_.own_size);
+  this->flush_.own = nullptr;
   if (this->flush_.result == storage::StorageError::STORAGE_ERROR_OK) {
     this->flush_.publishing = true;
     const storage::StorageError rej = storage::global_storage_worker->async_move(
@@ -932,6 +1043,15 @@ storage::StorageError WebServerFileApi::window_hand_() {
   const uint8_t *block = this->upload_.window + this->upload_.window_index * this->upload_.window_half;
   const size_t len = this->upload_.window_fill;
   this->upload_.window_inflight = true;
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+  if (storage::global_storage_worker->write_chunk_direct(this->upload_.stream, block, len, &this->upload_.window_result,
+                                                          this->upload_.window_task) ==
+      storage::StorageError::STORAGE_ERROR_OK) {
+    this->upload_.window_index ^= 1;
+    this->upload_.window_fill = 0;
+    return storage::StorageError::STORAGE_ERROR_OK;
+  }
+#endif
   this->defer([this, block, len]() {
     const storage::StorageError rej = storage::global_storage_worker->write_chunk(
         this->upload_.stream, block, len, [this](storage::StorageError e) {
@@ -1263,7 +1383,8 @@ void WebServerFileApi::pump_download_(DownloadJob *job) {
         failed = true;
     }
     RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
-    uint8_t *bufs[2] = {failed ? nullptr : allocator.allocate(DL_CHUNK), failed ? nullptr : allocator.allocate(DL_CHUNK)};
+    const size_t chunk = this->transfer_chunk_;
+    uint8_t *bufs[2] = {failed ? nullptr : allocator.allocate(chunk), failed ? nullptr : allocator.allocate(chunk)};
     if (!failed && (bufs[0] == nullptr || bufs[1] == nullptr)) {
       ESP_LOGE(TAG, "download '%s': no PSRAM for its buffers", job->rel);
       failed = true;
@@ -1273,7 +1394,7 @@ void WebServerFileApi::pump_download_(DownloadJob *job) {
     uint8_t cur = 0;
     bool pending = !failed;
     if (pending)
-      this->dl_read_start_(stream, bufs[0], &got[0], &read_err[0]);
+      this->dl_read_start_(stream, bufs[0], chunk, &got[0], &read_err[0]);
     while (pending) {
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       pending = false;
@@ -1289,7 +1410,7 @@ void WebServerFileApi::pump_download_(DownloadJob *job) {
         send_n = static_cast<size_t>(remaining);
       const uint8_t next = cur ^ 1;
       if (!ranged || remaining > send_n) {
-        this->dl_read_start_(stream, bufs[next], &got[next], &read_err[next]);
+        this->dl_read_start_(stream, bufs[next], chunk, &got[next], &read_err[next]);
         pending = true;
       }
       if (send_n > 0 && httpd_resp_send_chunk(req, reinterpret_cast<const char *>(bufs[cur]), send_n) != ESP_OK) {
@@ -1304,7 +1425,7 @@ void WebServerFileApi::pump_download_(DownloadJob *job) {
     }
     for (uint8_t *b : bufs) {
       if (b != nullptr)
-        allocator.deallocate(b, DL_CHUNK);
+        allocator.deallocate(b, chunk);
     }
     this->worker_await_([&stream](storage::CompletionCallback cb) {
       return storage::global_storage_worker->end_read(stream, std::move(cb));
@@ -1317,12 +1438,17 @@ void WebServerFileApi::pump_download_(DownloadJob *job) {
   httpd_resp_send_chunk(req, nullptr, 0);  // finish chunked response (also on abort)
 }
 
-void WebServerFileApi::dl_read_start_(storage::StreamHandle stream, uint8_t *buf, size_t *got,
+void WebServerFileApi::dl_read_start_(storage::StreamHandle stream, uint8_t *buf, size_t len, size_t *got,
                                       storage::StorageError *err) {
   TaskHandle_t task = this->dl_task_.get_handle();
-  this->defer([stream, buf, got, err, task]() {
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+  if (storage::global_storage_worker->read_chunk_direct(stream, buf, len, got, err, task) ==
+      storage::StorageError::STORAGE_ERROR_OK)
+    return;
+#endif
+  this->defer([stream, buf, len, got, err, task]() {
     const storage::StorageError rej = storage::global_storage_worker->read_chunk(
-        stream, buf, DL_CHUNK, got, [err, task](storage::StorageError e) {
+        stream, buf, len, got, [err, task](storage::StorageError e) {
           *err = e;
           xTaskNotifyGive(task);
         });
@@ -1338,8 +1464,15 @@ void WebServerFileApi::download_task_trampoline_(void *arg) { static_cast<WebSer
 void WebServerFileApi::download_task_() {
   for (;;) {
     DownloadJob *job = nullptr;
-    if (xQueueReceive(this->dl_queue_, &job, portMAX_DELAY) != pdTRUE || job == nullptr)
+    if (xQueueReceive(this->dl_queue_, &job, portMAX_DELAY) != pdTRUE)
       continue;
+    if (job == nullptr) {
+#ifdef USE_STORAGE_TRANSFER_BUFFER
+      if (this->flush_.on_task)
+        this->pump_flush_();
+#endif
+      continue;
+    }
     this->pump_download_(job);
     httpd_req_async_handler_complete(job->req);
     delete job;  // NOLINT(cppcoreguidelines-owning-memory)
@@ -1445,13 +1578,18 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
       httpd_req_t *raw = *request;
       this->upload_.staged = storage::global_transfer_buffer->try_acquire(raw->content_len);
       this->upload_.staged_cap = this->upload_.staged != nullptr ? raw->content_len : 0;
-      const size_t cap = storage::global_transfer_buffer->capacity();
-      const size_t half = (cap / 2) & ~static_cast<size_t>(511);
-      if (this->upload_.staged == nullptr && raw->content_len > cap && half > 0) {
-        this->upload_.window = storage::global_transfer_buffer->try_acquire(cap);
+      if (this->upload_.staged == nullptr) {
+        const size_t chunk = this->transfer_chunk_;
+        this->upload_.window = storage::global_transfer_buffer->try_acquire(2 * chunk);
+        this->upload_.window_own = false;
+        if (this->upload_.window == nullptr) {
+          this->upload_.window = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(2 * chunk);
+          this->upload_.window_own = this->upload_.window != nullptr;
+        }
         if (this->upload_.window != nullptr) {
           this->upload_.window_task = xTaskGetCurrentTaskHandle();
-          this->upload_.window_half = half;
+          this->upload_.window_half = chunk;
+          this->upload_.window_size = 2 * chunk;
         }
       }
     }
@@ -1505,6 +1643,7 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
 #ifdef USE_STORAGE_TRANSFER_BUFFER
     size_t staged_len = this->upload_.offset;
     size_t staged_chunk = 0;
+    uint8_t *staged_own = nullptr;
     if (this->upload_.window != nullptr) {
       this->window_wait_();
       if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK)
@@ -1513,17 +1652,23 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
         this->upload_.staged = this->upload_.window + this->upload_.window_index * this->upload_.window_half;
         staged_len = this->upload_.window_fill;
         staged_chunk = this->upload_.window_half;
+        staged_own = this->upload_.window_own ? this->upload_.window : nullptr;
       } else {
-        storage::global_transfer_buffer->release();
+        this->buffer_release_(this->upload_.window_own ? this->upload_.window : nullptr, this->upload_.window_size);
       }
       this->upload_.window = nullptr;
+      this->upload_.window_own = false;
     }
     if (this->upload_.staged != nullptr) {
       if (this->upload_.error == storage::StorageError::STORAGE_ERROR_OK) {
         this->flush_ = StagedFlush{};
         this->flush_.active = true;
-        // Drained in loop(), so the same applies here as to the walker: ask for the phase.
-        this->loop_requester_.start();
+        this->flush_.own = staged_own;
+        this->flush_.own_size = this->upload_.window_size;
+        DownloadJob *flush_job = nullptr;
+        this->flush_.on_task = this->dl_queue_ != nullptr;
+        if (!this->flush_.on_task)
+          this->loop_requester_.start();
         this->flush_.job = FLUSH_JOB_FLAG | (++this->flush_job_counter_ & JOB_COUNTER_MASK);
         this->flush_.storage = this->upload_.storage;
         this->flush_.stream = this->upload_.stream;
@@ -1536,8 +1681,12 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
         this->flush_.chunk_max = staged_chunk;
         this->upload_.stream_open = false;    // the flush owns and closes the stream now
         this->upload_.staged_handoff = true;  // the change note fires at flush completion
+        if (this->flush_.on_task && xQueueSend(this->dl_queue_, &flush_job, 0) != pdTRUE) {
+          this->flush_.on_task = false;
+          this->loop_requester_.start();
+        }
       } else {
-        storage::global_transfer_buffer->release();  // receive failed -- nothing to flush
+        this->buffer_release_(staged_own, this->upload_.window_size);
       }
       this->upload_.staged = nullptr;
     }
