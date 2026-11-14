@@ -206,3 +206,46 @@ Bluetooth, and the core system with safe mode and partitions, are documentation 
 
 Package code is loaded through Espressif's elf_loader (Apache-2.0); signatures are checked with libsodium (ISC).
 Everyone this project builds on: [ATTRIBUTIONS.md](https://github.com/p1ngb4ck/esphome/blob/dev/ATTRIBUTIONS.md).
+
+## Branch structure
+
+Each `pr/` branch holds one part of this topic on top of upstream and says in its `BRANCH.md` what it is based on. `main` holds all of them.
+
+| Branch | Based on |
+|---|---|
+| `pr/api-packages` | `pr/package-manager` |
+| `pr/binary-storage-packages` | `pr/package-manager` |
+| `pr/build-packages` | upstream only |
+| `pr/camera-packages` | `pr/package-manager` |
+| `pr/core-runtime-entities` | upstream only |
+| `pr/core-safe-mode-tiers` | upstream only |
+| `pr/core-undoable-registrations` | upstream only |
+| `pr/esp32-camera-packages` | `pr/package-manager` |
+| `pr/esp32-hosted-packages` | `pr/package-manager` |
+| `pr/esp32-packages` | `pr/build-packages`, `pr/storage-packages` |
+| `pr/esphome-packages` | `pr/package-manager` |
+| `pr/ethernet-packages` | `pr/package-manager` |
+| `pr/firmware-update-packages` | `pr/package-manager` |
+| `pr/http-request-packages` | `pr/package-manager` |
+| `pr/improv-serial-packages` | `pr/package-manager` |
+| `pr/interval-packages` | `pr/package-manager` |
+| `pr/lvgl-packages` | `pr/package-manager` |
+| `pr/mipi-csi-packages` | `pr/package-manager` |
+| `pr/mqtt-packages` | `pr/package-manager` |
+| `pr/network-packages` | `pr/package-manager` |
+| `pr/nfs-client-packages` | `pr/package-manager` |
+| `pr/ota-packages` | `pr/package-manager` |
+| `pr/package-handler-packages` | `pr/package-manager` |
+| `pr/package-manager` | `pr/build-packages`, `pr/storage-packages` |
+| `pr/package-manager-web` | `pr/package-manager` |
+| `pr/preferences-packages` | `pr/package-manager` |
+| `pr/runtime-language-packages` | `pr/package-manager` |
+| `pr/safe-mode-packages` | `pr/package-manager` |
+| `pr/script-packages` | `pr/package-manager` |
+| `pr/sd-storage-packages` | `pr/package-manager` |
+| `pr/storage-packages` | upstream only |
+| `pr/usb-storage-packages` | `pr/package-manager` |
+| `pr/usb-uvc-packages` | `pr/package-manager` |
+| `pr/web-server-idf-packages` | `pr/package-manager` |
+| `pr/web-server-packages` | `pr/package-manager` |
+| `pr/wifi-packages` | `pr/package-manager` |
