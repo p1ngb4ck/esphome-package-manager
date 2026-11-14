@@ -503,6 +503,7 @@ class PackageManager : public Component {
   uintptr_t find_symbol(const char *name);
   void forget_registrations(void *target);
   Package *code_owner(const void *address);
+  Package *data_owner(const void *address);
   void meta_fetch_();
   void meta_done_(storage::StorageError err);
 #ifdef USE_SAFE_MODE_SPLIT
@@ -565,7 +566,7 @@ class PackageManager : public Component {
 #endif
   void finish_stop_(Package &pkg);
   void after_stop_(Package &pkg);
-  void undo_registrations_(Package &pkg);
+  bool undo_registrations_(Package &pkg, bool retry);
   storage::PathStorage *storage_at_(const char *dir, char *rel, size_t len, const char *file);
   void installed_(storage::StorageError err, const char *why = nullptr);
   void unpack_start_(storage::PathStorage *ps, const char *rel);
