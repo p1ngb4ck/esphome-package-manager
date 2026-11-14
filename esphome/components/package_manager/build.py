@@ -11,7 +11,7 @@ import sys
 import tempfile
 from typing import Any
 
-from esphome.const import CONF_FILE, CONF_PLATFORM
+from esphome.const import CONF_ANY, CONF_DEFAULT, CONF_FILE, CONF_ICON, CONF_PLATFORM
 from esphome.config_helpers import defined_in as _defined_in, range_document as _range_document
 from esphome.core import CORE, ID, EsphomeError, Lambda
 
@@ -20,9 +20,13 @@ PASS_ENV = "ESPHOME_PACKAGE_PASS"
 CORE_ENV = "ESPHOME_PACKAGE_CORE"
 TOOLCHAIN_ENV = "ESPHOME_PACKAGE_TOOLCHAIN"
 CONF_DEPENDS = "depends"
+CONF_FEATURES = "features"
+CONF_REQUIRES = "requires"
 CONF_TITLE = "title"
 CONF_SECTION = "section"
-SECTIONS = ("Apps", "Emulators", "Sensors", "Libraries")
+CONF_ON_DEMAND = "on_demand"
+SECTIONS = ("Apps", "Emulators", "Sensors", "Libraries", "Developer")
+FEATURES_MAX = 480
 
 
 def package_title(name: str, entry: dict[str, Any]) -> str:
@@ -47,10 +51,11 @@ _CATEGORIES = (("device_classes", 0, 0), ("units", 1, 8), ("icons", 2, 16))
 _INCLUDE = re.compile(r"^\s*(#include\b|using\s+namespace\b|using\s+[\w:]+\s*;)")
 _CORE_ONLY_INCLUDES = ("esphome/core/controller_dispatch.h",)
 _LOCAL_NAMES = re.compile(
-    r"(?:^[ \t]*|[;{(,]\s*)(?:const\s+)?(?:auto|[A-Za-z_][\w:]*(?:<[^;={}]*?>)?)\s*(?:const\s*)?[*&]*\s+([A-Za-z_]\w*)\s*(?=[=;{(\[,)])",
+    r"(?:^[ \t]*|[;{(,]\s*)(?:const\s+)?(?:auto|[A-Za-z_][\w:]*(?:<[^;={}]*?>)?)\s*(?:const\s*)?(?:[*&]+\s*|(?<=\s))([A-Za-z_]\w*)\s*(?=[=;{(\[,)])",
     re.M,
 )
 _LV_CREATE = re.compile(r"^\s*(\w+)\s*=\s*lv_\w+_create\((.*)\)\s*;\s*$", re.S)
+_CREATES = re.compile(r"^\s*(?:new\b|[^()=]*=(?!=))")
 
 
 def package_pass() -> bool:
@@ -61,7 +66,9 @@ KEY_FILE_PACKAGES = "package_manager_file_packages"
 
 
 def add_file_package(item: dict[str, Any]) -> None:
-    CORE.data.setdefault(KEY_FILE_PACKAGES, []).append(item)
+    items = CORE.data.setdefault(KEY_FILE_PACKAGES, [])
+    if all(known["package"] != item["package"] for known in items):
+        items.append(item)
 
 
 def file_package_items(abi: int) -> list[dict[str, Any]]:
@@ -87,17 +94,80 @@ def _entity_singulars() -> set[str]:
     return set(_ENTITY_TYPE.findall(_entity_header()))
 
 
+def depend_names(depends: list[Any]) -> list[str]:
+    names: list[str] = []
+    for dep in depends:
+        names += dep[CONF_ANY] if isinstance(dep, dict) else [dep]
+    return names
+
+
+def all_depends(entry: dict[str, Any]) -> list[str]:
+    names = depend_names(entry[CONF_DEPENDS])
+    for feature in entry.get(CONF_FEATURES, {}).values():
+        names += depend_names(feature[CONF_DEPENDS])
+    return names
+
+
 def dependencies(packages: dict[str, Any], name: str) -> list[str]:
     ordered: list[str] = []
 
     def visit(current: str) -> None:
-        for dep in packages[current][CONF_DEPENDS]:
+        for dep in all_depends(packages[current]):
             if dep not in ordered:
                 visit(dep)
                 ordered.append(dep)
 
     visit(name)
     return ordered
+
+
+def required_dependencies(packages: dict[str, Any], name: str) -> list[str]:
+    ordered: list[str] = []
+
+    def visit(current: str) -> None:
+        for dep in packages[current][CONF_DEPENDS]:
+            if not isinstance(dep, dict) and dep not in ordered:
+                visit(dep)
+                ordered.append(dep)
+
+    visit(name)
+    return ordered
+
+
+def optional_dependencies(packages: dict[str, Any], name: str) -> list[str]:
+    required = set(required_dependencies(packages, name))
+    return [dep for dep in dependencies(packages, name) if dep not in required]
+
+
+def _depend_token(dep: Any) -> str:
+    return "|".join(dep[CONF_ANY]) if isinstance(dep, dict) else dep
+
+
+def control_depends(packages: dict[str, Any], name: str) -> list[str]:
+    groups = [_depend_token(dep) for dep in packages[name][CONF_DEPENDS] if isinstance(dep, dict)]
+    return list(dict.fromkeys([*required_dependencies(packages, name), *groups]))
+
+
+def feature_text(entry: dict[str, Any]) -> str:
+    return ";".join(
+        f"{feature}={int(conf[CONF_DEFAULT])}={package_title(feature, conf)}="
+        + ",".join(_depend_token(dep) for dep in conf[CONF_DEPENDS])
+        + ("=" + ",".join(conf[CONF_REQUIRES]) if conf.get(CONF_REQUIRES) else "")
+        for feature, conf in entry.get(CONF_FEATURES, {}).items()
+    )
+
+
+def _feature_plan(entry: dict[str, Any]) -> dict[str, Any] | None:
+    features = entry.get(CONF_FEATURES, {})
+    if not features:
+        return None
+    return {
+        "ids": list(features),
+        "defaults": ",".join(feature for feature, conf in features.items() if conf[CONF_DEFAULT]),
+        "requires": {
+            feature: list(conf[CONF_REQUIRES]) for feature, conf in features.items() if conf.get(CONF_REQUIRES)
+        },
+    }
 
 
 PACKAGE_DOCUMENTS: set[str] = set()
@@ -162,6 +232,10 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
         users = [by_document[document] for document in documents if document in by_document]
         if users:
             shared[component] = users
+    current = {comp_package(component) for component in shared}
+    for folder in libs.glob("comp_*"):
+        if folder.is_dir() and folder.suffix != ".obj" and folder.name not in current:
+            shutil.rmtree(folder)
     for component in shared:
         _copy_component(component, libs / comp_package(component) / "src")
         (libs / f"{comp_package(component)}.exports.json").write_text("{}\n", encoding="utf-8")
@@ -173,6 +247,9 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
                 *(comp_package(component) for component, users in sorted(shared.items()) if name in users),
                 *dependencies(packages, name),
             ],
+            "optional": optional_dependencies(packages, name),
+            "control": control_depends(packages, name),
+            "features": _feature_plan(packages[name]),
             "components": sorted(component for component, users in shared.items() if name in users),
         }
         for name in _order(packages)
@@ -190,6 +267,8 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
         name = entry["name"]
         item = json.loads((libs / f"{name}.item.json").read_text(encoding="utf-8"))
         properties = item.pop("properties")
+        for file_item in item.pop("file_packages", []):
+            add_file_package(file_item)
         needed = sorted(set(properties.get("idf_components", {})) - base_components)
         for component in needed:
             spec = properties["idf_components"][component]
@@ -197,6 +276,7 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
                 "package": lib_package(component),
                 "version": "0+" + hashlib.sha256(json.dumps([component, spec], sort_keys=True).encode()).hexdigest()[:8],
                 "lib": component,
+                "override_path": spec.get("override_path"),
                 "components": [],
                 "ids": [],
                 "depends": [],
@@ -213,11 +293,22 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
         item["title"] = package_title(name, packages[name])
         if CONF_SECTION in packages[name]:
             item["section"] = packages[name][CONF_SECTION]
-        item["depends"] = [dep.replace("_", "-") for dep in entry["depends"]] + [
-            lib_package(component).replace("_", "-") for component in needed
-        ]
+        if packages[name].get(CONF_ON_DEMAND):
+            item["on_demand"] = True
+        if CONF_ICON in packages[name]:
+            item["icon"] = packages[name][CONF_ICON]
+        item["depends"] = [
+            dep.replace("_", "-") for dep in [*(comp_package(c) for c in entry["components"]), *entry["control"]]
+        ] + [lib_package(component).replace("_", "-") for component in needed]
+        item["optional"] = entry["optional"]
+        features = feature_text(packages[name])
+        if features:
+            item["features"] = features
         items.append(item)
     comp_items = [_comp_item(component, users, shared, libs) for component, users in sorted(shared.items())]
+    for comp_item, users in zip(comp_items, (users for _component, users in sorted(shared.items()))):
+        if all(packages[user].get(CONF_ON_DEMAND) for user in users):
+            comp_item["on_demand"] = True
     items = [*lib_items.values(), *comp_items, *items]
     for platform in _entity_singulars():
         if platform != "singular" and not CORE.platform_counts[platform]:
@@ -258,38 +349,49 @@ def _filter_list(config: Any, path: list[Any], items: list[Any], owned) -> list[
 
 
 KEY_PLACEMENT = "package_manager_placement"
+COMP_DEPS_FILE = "comp_deps.txt"
 
 
 def comp_package(component: str) -> str:
     return "comp_" + component
 
 
-def _copy_component(component: str, source_root: Path) -> list[str]:
+def _copy_component(
+    component: str, source_root: Path, headers_only: bool = False, kept: set[Path] | None = None
+) -> list[str]:
     from esphome import loader
 
-    manifest = loader.get_component(component)
+    platforms = CORE.data.get(KEY_PLACEMENT, {}).get("platforms", {}).get(component, [])
+    manifests = [loader.get_component(component), *(loader.get_platform(domain, component) for domain in platforms)]
     headers: list[str] = []
-    for resource in manifest.resources if manifest is not None else []:
-        target = Path(resource.package.replace(".", "/")) / resource.resource
-        with resource.path() as source:
-            _write_if_changed(source_root / target, Path(source).read_bytes())
-        if target.suffix in (".h", ".hpp"):
-            headers.append(f'#include "{target.as_posix()}"')
+    for manifest in manifests:
+        for resource in manifest.resources if manifest is not None else []:
+            target = Path(resource.package.replace(".", "/")) / resource.resource
+            if headers_only and target.suffix not in (".h", ".hpp"):
+                continue
+            with resource.path() as source:
+                _write_if_changed(source_root / target, Path(source).read_bytes())
+            if kept is not None:
+                kept.add(source_root / target)
+            if target.suffix in (".h", ".hpp"):
+                headers.append(f'#include "{target.as_posix()}"')
     return headers
 
 
 def _comp_item(component: str, users: list[str], shared: dict[str, list[str]], libs: Path) -> dict[str, Any]:
     name = comp_package(component)
     root = libs / name
-    headers = _copy_component(component, root / "src")
+    kept: set[Path] = set()
+    headers = _copy_component(component, root / "src", kept=kept)
     loads = _component_deps(component)
-    for other in sorted(loads & set(shared)):
-        other_root = libs / comp_package(other) / "src"
-        for header in other_root.rglob("*"):
-            if header.suffix in (".h", ".hpp"):
-                _write_if_changed(root / "src" / header.relative_to(other_root), header.read_bytes())
+    _write_if_changed(root / COMP_DEPS_FILE, "\n".join(sorted(comp_package(c) for c in loads if c in shared)).encode("utf-8"))
+    for other in sorted(set(shared) - {component}):
+        _copy_component(other, root / "src", headers_only=True, kept=kept)
+    for stale in [path for path in (root / "src").rglob("*") if path.is_file() and path not in kept]:
+        stale.unlink()
     include = root / "include"
     (include / "esphome" / "core").mkdir(parents=True, exist_ok=True)
+    _drop_stale_include(include)
     _write_if_changed(
         include / "esphome" / "core" / "defines.h",
         (libs / users[0] / "include" / "esphome" / "core" / "defines.h").read_bytes(),
@@ -427,7 +529,18 @@ def place_components(config: Any, targets: set[str]) -> dict[str, Any]:
         for component in sorted(_closure(config, found, edges) - core_needed):
             if has_sources(component):
                 users.setdefault(component, []).append(document)
-    return {"core": sorted(core_needed), "users": users, "edges": {name: sorted(loads) for name, loads in edges.items()}}
+    platforms: dict[str, set[str]] = {}
+    for found in roots.values():
+        for name, _conf in found:
+            domain, _, platform = name.partition(".")
+            if platform in users:
+                platforms.setdefault(platform, set()).add(domain)
+    return {
+        "core": sorted(core_needed),
+        "users": users,
+        "edges": {name: sorted(loads) for name, loads in edges.items()},
+        "platforms": {name: sorted(domains) for name, domains in platforms.items()},
+    }
 
 
 def _component_deps(component: str) -> set[str]:
@@ -463,6 +576,11 @@ def remove_package_nodes(config: Any, documents: list[Path]) -> None:
         {platform for platform in CORE.loaded_platforms if platform.rpartition("/")[2] in moved}
     )
     removed = before - {declared.id for declared, _path in config.declare_ids}
+    if "lvgl" in config:
+        from esphome.components.lvgl.defines import get_lv_images_used
+
+        images = get_lv_images_used()
+        images.difference_update({image for image in images if image.id in removed})
     mqtt = config.get("mqtt")
     if isinstance(mqtt, dict) and mqtt.get("_publish"):
         mqtt["_publish"] = [entry for entry in mqtt["_publish"] if str(entry[0]) not in removed]
@@ -746,6 +864,8 @@ def _entity(text: str, core_pools, strings, entities: list[tuple[str, str]], sin
     if packed is not None:
         remapped = _remap_packed(int(packed.group(2)), core_pools, strings)
         text = text[: packed.start()] + packed.group(1) + remapped + packed.group(3)
+    if register is None:
+        text = _CONFIGURE_ENTITY.sub(lambda found: f"package_configure_entity_({found.group(1)}, {found.group(2)});", text)
     return text, target
 
 
@@ -754,6 +874,12 @@ def _write_if_changed(path: Path, data: bytes) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+def _drop_stale_include(include: Path) -> None:
+    stale = include / "esphome" / "components"
+    if stale.is_dir():
+        shutil.rmtree(stale)
 
 
 def _copy_sources(name: str, domains: set[str], libs: Path) -> list[str]:
@@ -790,6 +916,7 @@ def _copy_sources(name: str, domains: set[str], libs: Path) -> list[str]:
 
 SETTER_ALIASES = {"address": ("i2c_address",), "i2c_id": ("i2c_bus",), "spi_id": ("spi_parent",),
                   "uart_id": ("uart_parent",)}
+SETTER_LITERALS = {"bool": r"(?:true|false)\)", "int": r"-?\d", "float": r"-?[\d.]", "time": r"\d"}
 
 
 def _option_value(option: dict) -> str | None:
@@ -813,7 +940,8 @@ def _setter(option: dict, main_texts: list[str]) -> str | None:
     candidates = [f"{var}->set_{key}(" for key in keys] if var else []
     if option.get("outer") and option.get("parent"):
         candidates += [f"{option['outer']}->set_{option['parent']}_{key}(" for key in keys]
-    return next((c for c in candidates if any(c in text for text in main_texts)), None)
+    literal = SETTER_LITERALS.get(option["kind"], "")
+    return next((c for c in candidates if any(re.search(re.escape(c) + literal, text) for text in main_texts)), None)
 
 
 def _option_apply(options: list[dict], main_texts: list[str],
@@ -869,9 +997,62 @@ def _option_apply(options: list[dict], main_texts: list[str],
     return lines, code, names
 
 
+def _optional_guard(text: str, optional: set[str]) -> str:
+    from . import cpp
+
+    if not optional or _CREATES.match(text):
+        return ""
+    names = sorted(cpp.identifiers(cpp.outside_braces(text)) & optional)
+    return " && ".join(f"(*{item}{CORE_SUFFIX}) != nullptr" for item in names)
+
+
+def _feature_code(features: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+    if features is None:
+        return [], []
+    size = len(",".join(features["ids"])) + 1
+    code = [
+        f"static char package_features_[{size}];",
+        "[[maybe_unused]] static bool package_feature_listed_(const char *id) {",
+        "  const size_t len = std::strlen(id);",
+        "  for (const char *p = package_features_; *p != '\\0';) {",
+        "    const char *end = p;",
+        "    while (*end != '\\0' && *end != ',')",
+        "      end++;",
+        "    if (static_cast<size_t>(end - p) == len && std::strncmp(p, id, len) == 0)",
+        "      return true;",
+        "    p = *end == ',' ? end + 1 : end;",
+        "  }",
+        "  return false;",
+        "}",
+        "[[maybe_unused]] static bool package_feature_(const char *id) {",
+        "  if (!package_feature_listed_(id))",
+        "    return false;",
+        *(
+            f"  if (std::strcmp(id, {json.dumps(feature)}) == 0)\n    return "
+            + " && ".join(f"package_feature_({json.dumps(other)})" for other in needed)
+            + ";"
+            for feature, needed in features.get("requires", {}).items()
+        ),
+        "  return true;",
+        "}",
+        "static void package_features_load_(const module_host_api_t *host) {",
+        "  char selection[256];",
+        f"  const char *text = {json.dumps(features['defaults'])};",
+        '  if (host->setting_get != nullptr && host->setting_get(host->ctx, ".sel", selection, sizeof(selection)) >= 0)',
+        "    text = selection;",
+        "  size_t i = 0;",
+        "  for (; text[i] != '\\0' && text[i] != ';' && i + 1 < sizeof(package_features_); i++)",
+        "    package_features_[i] = text[i];",
+        "  package_features_[i] = '\\0';",
+        "}",
+    ]
+    return code, ["  package_features_load_(host);"]
+
+
 def _write_package(name: str, target: str, owned: set[str], external: dict[str, str], core: dict[str, Any],
                    domains: set[str], depends: list[str], core_language: list[str],
-                   components: list[str] | None = None) -> None:
+                   components: list[str] | None = None, optional_ids: set[str] | None = None,
+                   features: dict[str, Any] | None = None) -> None:
     from esphome.cpp_generator import ExternProgmemAssignmentExpression, LineComment
 
     from . import cpp, exports
@@ -930,6 +1111,13 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
     if None in pointers:
         bad = [imports[i] for i, value in enumerate(pointers) if value is None]
         raise EsphomeError(f"package_manager: package '{name}' cannot import {', '.join(bad)}")
+    optional_imports = {item for item in imports if item in (optional_ids or set())}
+    null_objects = [cpp.null_declaration(external[item], item, f"{item}__none") for item in sorted(optional_imports)]
+    if None in null_objects:
+        bad = [item for item, value in zip(sorted(optional_imports), null_objects) if value is None]
+        raise EsphomeError(
+            f"package_manager: package '{name}' cannot import {', '.join(bad)} optionally: not a pointer to an object"
+        )
     singulars = _entity_singulars()
     pool = CORE.data.get("component_source_pool")
     source_names = {index: source for source, index in pool.sources.items()} if pool is not None else {}
@@ -953,7 +1141,8 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
         if created is not None and not (cpp.identifiers(created.group(2)) & set(declared)):
             widgets.append(created.group(1))
         text, entity = _entity(text, core["pools"], strings, entities, singulars)
-        construct.append(rename(text))
+        guard = _optional_guard(text, optional_imports)
+        construct.append(f"  if ({guard}) {{ {rename(text).strip()} }}" if guard else rename(text))
         if entity is not None:
             construct.append(f"  if (!esphome::package_manager::entity_key_free({rename(entity)}))\n    return false;")
     objects = []
@@ -968,7 +1157,8 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
     imports_code = "\n".join(
         f"  {item}{CORE_SUFFIX} = reinterpret_cast<decltype({item}{CORE_SUFFIX})>("
         f'package_manager_query_id("{item}", {exports.type_hash(external[item])}u));\n'
-        f"  if ({item}{CORE_SUFFIX} == nullptr)\n    return false;"
+        f"  if ({item}{CORE_SUFFIX} == nullptr)\n"
+        + (f"    {item}{CORE_SUFFIX} = &{item}__none;" if item in optional_imports else "    return false;")
         for item in imports
     )
     strings_code = "\n".join(
@@ -1015,6 +1205,7 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
                 )
                 break
     name_buffers = [f"static char package_name_{index}_[64];" for index in option_names.values()]
+    feature_code, feature_init = _feature_code(features)
     glue = "\n".join(
         [
             '#include "esphome.h"',
@@ -1027,6 +1218,8 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             "",
             '__attribute__((visibility("hidden"))) void *__dso_handle = &__dso_handle;',
             *pointers,
+            *null_objects,
+            *feature_code,
             "",
             *(rename(text) for text in definitions),
             "",
@@ -1064,6 +1257,7 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             "  if (host == nullptr || host->abi_version != ESPHOME_MODULE_ABI_VERSION || !package_import_())",
             "    return 0;",
             "  package_host_ = host;",
+            *feature_init,
             "  if (!package_construct_())",
             "    return 0;",
             "  package_options_(host);",
@@ -1082,6 +1276,7 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             "}",
             'extern "C" MODULE_EXPORT void module_loop(void) {',
             "  for (size_t i = 0; i < package_component_count_; i++) {",
+            "    package_components_[i]->enable_pending_loop();",
             "    package_components_[i]->call();",
             "    if (!package_components_[i]->can_proceed())",
             "      break;",
@@ -1117,15 +1312,24 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
     )
     _write_if_changed(libs / f"{name}.lib.cpp", glue.encode("utf-8"))
     headers = _copy_sources(name, domains, libs)
+    allowed = {dep for dep in depends if dep.startswith("comp_")}
+    for dep in depends:
+        if (libs / dep / COMP_DEPS_FILE).is_file():
+            allowed |= set((libs / dep / COMP_DEPS_FILE).read_text(encoding="utf-8").split())
+    _write_if_changed(libs / name / COMP_DEPS_FILE, "\n".join(sorted(allowed)).encode("utf-8"))
     for dep in depends:
         dep_root = libs / dep / "src"
         for header in dep_root.rglob("*"):
             if header.suffix in (".h", ".hpp"):
                 destination = libs / name / "src" / header.relative_to(dep_root)
                 _write_if_changed(destination, header.read_bytes())
-                headers.append(f'#include "{header.relative_to(dep_root).as_posix()}"')
+                parts = header.relative_to(dep_root).parts
+                other = comp_package(parts[2]) if len(parts) > 3 and parts[:2] == ("esphome", "components") else None
+                if other is None or other in allowed or not (libs / other).is_dir():
+                    headers.append(f'#include "{header.relative_to(dep_root).as_posix()}"')
     include = libs / name / "include"
     (include / "esphome" / "core").mkdir(parents=True, exist_ok=True)
+    _drop_stale_include(include)
     core_defines = set(core["defines"])
     core_defines_h = (Path(os.environ[CORE_ENV]) / "src" / "esphome" / "core" / "defines.h").as_posix()
     extra = []
@@ -1136,7 +1340,19 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
         extra += [f"#ifndef {macro}", line, "#endif"]
     _write_if_changed(
         include / "esphome" / "core" / "defines.h",
-        "\n".join(["#pragma once", f'#include "{core_defines_h}"', *extra, ""]).encode("utf-8"),
+        "\n".join(
+            [
+                "#pragma once",
+                f'#include "{core_defines_h}"',
+                *(
+                    f'#include "{(libs / dep / "include" / "esphome" / "core" / "defines.h").as_posix()}"'
+                    for dep in depends
+                    if (libs / dep / "include" / "esphome" / "core" / "defines.h").is_file()
+                ),
+                *extra,
+                "",
+            ]
+        ).encode("utf-8"),
     )
     core_header = (Path(os.environ[CORE_ENV]) / "src" / "esphome.h").as_posix()
     _write_if_changed(
@@ -1152,9 +1368,11 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
         "sources": str(libs / name / "src"),
         "components": sorted(domains),
         "ids": [f"{item} {exports.type_hash(external[item])}" for item in imports],
+        "optional_ids": sorted(optional_imports),
         "properties": exports.properties(),
         "language_keys": CORE.data["runtime_language"]["keys"][len(core_language):],
         "platform_counts": dict(CORE.platform_counts),
+        "file_packages": CORE.data.get(KEY_FILE_PACKAGES, []),
         "options": option_lines,
         "manager_api": bool(
             CORE.data.get("package_manager_api_in_package") or CORE.data.get("package_manager_mqtt_in_package")
@@ -1185,14 +1403,16 @@ def _pass_run(libs: Path, only: str | None) -> int:
     plan = json.loads((libs / "passes.json").read_text(encoding="utf-8"))
     if only is not None:
         entry = plan[int(only)]
-        return _generate(entry["name"], entry["document"], entry["depends"], libs, entry.get("components", []))
+        return _generate(entry["name"], entry["document"], entry["depends"], libs, entry.get("components", []),
+                         entry.get("optional", []), entry.get("features"))
     for entry in plan:
         sys.stdout.flush()
         sys.stderr.flush()
         pid = os.fork()
         if pid == 0:
             try:
-                rc = _generate(entry["name"], entry["document"], entry["depends"], libs, entry.get("components", []))
+                rc = _generate(entry["name"], entry["document"], entry["depends"], libs, entry.get("components", []),
+                               entry.get("optional", []), entry.get("features"))
             except BaseException:
                 import traceback
 
@@ -1212,7 +1432,8 @@ def _pass_run(libs: Path, only: str | None) -> int:
     return 0
 
 
-def _generate(name: str, document: str, depends: list[str], libs: Path, components: list[str]) -> int:
+def _generate(name: str, document: str, depends: list[str], libs: Path, components: list[str],
+              optional: list[str] | None = None, features: dict[str, Any] | None = None) -> int:
     import logging
 
     from esphome import yaml_util
@@ -1223,8 +1444,13 @@ def _generate(name: str, document: str, depends: list[str], libs: Path, componen
 
     core = json.loads((libs / "core.json").read_text(encoding="utf-8"))
     external: dict[str, str] = dict(core["ids"])
+    certain = set(external)
     for dep in depends:
-        external.update(json.loads((libs / f"{dep}.exports.json").read_text(encoding="utf-8")))
+        exported = json.loads((libs / f"{dep}.exports.json").read_text(encoding="utf-8"))
+        external.update(exported)
+        if dep not in (optional or []):
+            certain.update(exported)
+    optional_ids = set(external) - certain
     target = str(Path(document).resolve())
     PACKAGE_DOCUMENTS.update(
         str(Path(entry[CONF_FILE]).resolve())
@@ -1240,6 +1466,10 @@ def _generate(name: str, document: str, depends: list[str], libs: Path, componen
     language = json.loads((libs / "language_keys.json").read_text(encoding="utf-8"))
     CORE.data["runtime_language"] = {"keys": list(language), "index": {text: i for i, text in enumerate(language)}}
     domains, triggers, jobs = _select(target, set(core["domains"]))
+    plan = json.loads((libs / "passes.json").read_text(encoding="utf-8"))
+    foreign = {component for entry in plan for component in entry["components"]} - set(components)
+    domains -= foreign
+    jobs = [job for job in jobs if job[0].split(".")[0] not in foreign and job[0].split(".")[-1] not in foreign]
     manager = CORE.config.get("package_manager") or {}
     if "api" in domains and "package_manager" in core["domains"] and manager.get("api", True):
         CORE.data["package_manager_api_in_package"] = True
@@ -1283,7 +1513,8 @@ def _generate(name: str, document: str, depends: list[str], libs: Path, componen
     from .options import package_options
 
     CORE.data["package_manager_option_list"] = package_options(jobs)
-    _write_package(name, target, owned, external, core, domains - set(components), depends, language, components)
+    _write_package(name, target, owned, external, core, domains - set(components), depends, language, components,
+                   optional_ids, features)
     return 0
 
 
