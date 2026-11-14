@@ -2082,6 +2082,10 @@ template<typename... Ts> struct Callback<void(Ts...)> {
 using RegistrationUndo = void (*)(void *target, void *first, void *second);
 extern void (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second);
 extern bool (*package_stop_blocked)();
+extern bool (*callback_call_enter)();
+extern void (*callback_call_leave)();
+extern bool (*callback_change_begin)(bool wait);
+extern void (*callback_change_end)();
 inline void note_registration(RegistrationUndo undo, void *target, void *first, void *second) {
   if (registration_hook != nullptr)
     registration_hook(undo, target, first, second);
@@ -2134,9 +2138,12 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
   /// Call all callbacks in this manager.
   inline void ESPHOME_ALWAYS_INLINE call(const Ts &...args) {
     if (this->size_ != 0) {
+      const bool entered = callback_call_enter != nullptr && callback_call_enter();
       for (auto *it = this->data_, *end = it + this->size_; it != end; ++it) {
         it->call(args...);
       }
+      if (entered)
+        callback_call_leave();
     }
   }
   uint16_t size() const { return this->size_; }
@@ -2150,14 +2157,20 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
   /// Non-template core to avoid code duplication per lambda type.
   /// Inline fast path; cold growth path is in helpers.cpp via callback_manager_grow().
   void add_(CbType cb) {
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
     if (this->size_ == this->capacity_) {
       this->data_ =
           static_cast<CbType *>(callback_manager_grow(this->data_, this->size_, this->capacity_, sizeof(CbType)));
     }
     this->data_[this->size_++] = cb;
+    if (callback_change_end != nullptr)
+      callback_change_end();
     note_registration(&CallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
   }
   static void undo_(void *target, void *fn, void *ctx) {
+    if (callback_change_begin != nullptr && !callback_change_begin(false))
+      return;
     auto *self = static_cast<CallbackManager *>(target);
     for (uint16_t i = 0; i < self->size_; i++) {
       if (reinterpret_cast<void *>(self->data_[i].fn_) != fn || self->data_[i].ctx_ != ctx)
@@ -2169,8 +2182,10 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
         self->data_ = nullptr;
         self->capacity_ = 0;
       }
-      return;
+      break;
     }
+    if (callback_change_end != nullptr)
+      callback_change_end();
   }
   CbType *data_{nullptr};
   uint16_t size_{0};
@@ -2195,9 +2210,12 @@ template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
 
   /// Call all callbacks in this manager.
   void call(Ts... args) {
+    const bool entered = callback_call_enter != nullptr && callback_call_enter();
     for (auto &cb : this->callbacks_)
       cb.call(args...);
     this->extra_.call(args...);
+    if (entered)
+      callback_call_leave();
   }
   size_t size() const { return this->callbacks_.size() + this->extra_.size(); }
 
@@ -2211,10 +2229,16 @@ template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
       this->extra_.add_(cb);
       return;
     }
+    if (callback_change_begin != nullptr)
+      callback_change_begin(true);
     this->callbacks_.push_back(cb);
+    if (callback_change_end != nullptr)
+      callback_change_end();
     note_registration(&StaticCallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
   }
   static void undo_(void *target, void *fn, void *ctx) {
+    if (callback_change_begin != nullptr && !callback_change_begin(false))
+      return;
     auto &callbacks = static_cast<StaticCallbackManager *>(target)->callbacks_;
     for (size_t i = 0; i < callbacks.size(); i++) {
       if (reinterpret_cast<void *>(callbacks[i].fn_) != fn || callbacks[i].ctx_ != ctx)
@@ -2222,8 +2246,10 @@ template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
       for (size_t j = i + 1; j < callbacks.size(); j++)
         callbacks[j - 1] = callbacks[j];
       callbacks.resize(callbacks.size() - 1);
-      return;
+      break;
     }
+    if (callback_change_end != nullptr)
+      callback_change_end();
   }
   StaticVector<Callback<void(Ts...)>, N> callbacks_;
   CallbackManager<void(Ts...)> extra_;
