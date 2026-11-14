@@ -76,7 +76,10 @@ class APIServer final : public Component
   void set_port(uint16_t port) { this->port_ = port; }
   using HiddenFn = bool (*)(const EntityBase *entity);
   void set_hidden_fn(HiddenFn hidden) { this->hidden_fn_ = hidden; }
-  bool is_hidden(const EntityBase *entity) const { return this->hidden_fn_ != nullptr && this->hidden_fn_(entity); }
+  bool is_hidden(const EntityBase *entity) const {
+    return (entity->get_publish_off() & ENTITY_API_OFF) != 0 ||
+           (this->hidden_fn_ != nullptr && this->hidden_fn_(entity));
+  }
   void relist_clients();
   void set_reboot_timeout(uint32_t reboot_timeout) { this->reboot_timeout_ = reboot_timeout; }
   void set_batch_delay(uint16_t batch_delay) { this->batch_delay_ = batch_delay; }
