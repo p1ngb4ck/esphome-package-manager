@@ -90,14 +90,63 @@ def _build_name(value):
     return value
 
 
+def _depend(value):
+    if isinstance(value, dict):
+        return cv.Schema({cv.Required(build.CONF_ANY): cv.All(cv.ensure_list(_build_name), cv.Length(min=2))})(value)
+    return _build_name(value)
+
+
+_FEATURE_ID = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
+
+
+def _feature_id(value):
+    value = cv.string_strict(value)
+    if not _FEATURE_ID.match(value):
+        raise cv.Invalid("a feature id starts with a-z and has only a-z, 0-9 and _ (at most 16 characters)")
+    return value
+
+
+def _feature_title(value):
+    value = cv.All(cv.string_strict, cv.Length(min=1, max=47))(value)
+    if not value.isascii() or any(char in value for char in ";=\n"):
+        raise cv.Invalid("a feature title is ASCII without ';', '=' and line breaks")
+    return value
+
+
+FEATURE_SCHEMA = cv.Schema(
+    {
+        cv.Optional(build.CONF_TITLE): _feature_title,
+        cv.Optional(build.CONF_DEPENDS, default=[]): cv.ensure_list(_depend),
+        cv.Optional(build.CONF_REQUIRES, default=[]): cv.ensure_list(_feature_id),
+        cv.Optional(build.CONF_DEFAULT, default=False): cv.boolean,
+    }
+)
+
+
+def _feature_loop(features, start, current, seen):
+    for other in features[current][build.CONF_REQUIRES]:
+        if other == start:
+            return True
+        if other in features and other not in seen:
+            seen.add(other)
+            if _feature_loop(features, start, other, seen):
+                return True
+    return False
+
+
 def _package_entry(value):
     if isinstance(value, dict):
         return cv.Schema(
             {
                 cv.Required(CONF_FILE): cv.file_,
-                cv.Optional(build.CONF_DEPENDS, default=[]): cv.ensure_list(_build_name),
+                cv.Optional(build.CONF_DEPENDS, default=[]): cv.ensure_list(_depend),
+                cv.Optional(build.CONF_FEATURES, default={}): cv.All(
+                    cv.Schema({_feature_id: FEATURE_SCHEMA}), cv.Length(max=12)
+                ),
                 cv.Optional(build.CONF_TITLE): cv.All(cv.string_strict, cv.Length(min=1, max=63)),
                 cv.Optional(build.CONF_SECTION): cv.one_of(*build.SECTIONS),
+                cv.Optional(build.CONF_ON_DEMAND, default=False): cv.boolean,
+                cv.Optional(build.CONF_ICON): cv.All(cv.string_strict, cv.Length(min=1, max=1)),
                 cv.Optional(CONF_REQUIRED, default=False): cv.boolean,
             }
         )(value)
@@ -106,12 +155,33 @@ def _package_entry(value):
 
 def _validate_packages(config):
     for name, entry in config[CONF_PACKAGES].items():
-        for dep in entry[build.CONF_DEPENDS]:
+        for dep in build.all_depends(entry):
             if dep not in config[CONF_PACKAGES] or dep == name:
                 raise cv.Invalid(
                     f"'{name}' depends on '{dep}', which is not another package",
                     path=[CONF_PACKAGES, name, build.CONF_DEPENDS],
                 )
+        features = entry.get(build.CONF_FEATURES, {})
+        for feature, conf in features.items():
+            path = [CONF_PACKAGES, name, build.CONF_FEATURES, feature, build.CONF_REQUIRES]
+            for other in conf[build.CONF_REQUIRES]:
+                if other not in features or other == feature:
+                    raise cv.Invalid(
+                        f"feature '{feature}' of '{name}' requires '{other}', which is not another feature of it",
+                        path=path,
+                    )
+                if conf[build.CONF_DEFAULT] and not features[other][build.CONF_DEFAULT]:
+                    raise cv.Invalid(
+                        f"feature '{feature}' of '{name}' is on by default, the feature '{other}' it requires is not",
+                        path=path,
+                    )
+            if _feature_loop(features, feature, feature, set()):
+                raise cv.Invalid(f"feature '{feature}' of '{name}' requires itself through other features", path=path)
+        if len(build.feature_text(entry)) > build.FEATURES_MAX:
+            raise cv.Invalid(
+                f"the features of '{name}' are too long for the package index (at most {build.FEATURES_MAX} characters)",
+                path=[CONF_PACKAGES, name, build.CONF_FEATURES],
+            )
     return config
 
 
