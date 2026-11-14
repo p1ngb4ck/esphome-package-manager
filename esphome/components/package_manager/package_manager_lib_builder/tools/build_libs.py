@@ -72,6 +72,9 @@ def expand_responses(args):
     return out
 
 
+sdkconfig_stamp = ""
+
+
 def up_to_date(cmd, obj: Path, cwd) -> bool:
     stamp = obj.with_suffix(".cmd")
     deps = obj.with_suffix(".d")
@@ -100,7 +103,7 @@ def compile_groups(groups):
     for obj_dir, jobs in groups:
         waiting = 0
         for cmd, cwd, source, obj in jobs:
-            full = [*cmd, "-MMD", "-MF", str(obj.with_suffix(".d"))]
+            full = [*cmd, f"-DCOMPONENT_AS_LIB_SDKCONFIG={sdkconfig_stamp}", "-MMD", "-MF", str(obj.with_suffix(".d"))]
             if not up_to_date(full, obj, cwd):
                 pending.append((full, cwd, source, obj, obj_dir))
                 waiting += 1
@@ -167,6 +170,8 @@ SHT_RELA = 4
 SHT_REL = 9
 SHT_DYNSYM = 11
 STT_TLS = 6
+STB_WEAK = 2
+STORE_DEPENDS_MAX = 91
 TPREL_RELOCATIONS = (29, 30, 31, 32)
 ELF_MAGIC = b"\x7fELF\x01\x01"
 AR_MAGIC = b"!<arch>\n"
@@ -251,13 +256,14 @@ def thread_local_symbols(elf: Path):
     return names
 
 
-def global_symbols(nm: str, elf: Path):
+def global_symbols(nm: str, elf: Path, absolute: bool = True):
     result = subprocess.run([nm, "-g", "--defined-only", str(elf)], capture_output=True, text=True)
     thread_local = thread_local_symbols(elf)
+    kinds = "TDBRWVGSA" if absolute else "TDBRWVGS"
     names = set()
     for line in result.stdout.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[1] in "TDBRWVGSA" and IDENT.match(parts[2]) and parts[2] not in thread_local:
+        if len(parts) == 3 and parts[1] in kinds and IDENT.match(parts[2]) and parts[2] not in thread_local:
             names.add(parts[2])
     return sorted(names)
 
@@ -333,8 +339,10 @@ def default_linker_script(cxx: str) -> str:
     return parts[1]
 
 
-def window_script(cxx: str, obj_dir: Path) -> Path:
+def window_script(cxx: str, obj_dir: Path, iram_as_code: bool = False) -> Path:
     script = default_linker_script(cxx)
+    if iram_as_code:
+        script = script.replace("*(.text.unlikely", "*(.iram1 .iram1.*)\n    *(.text.unlikely", 1)
     script = re.sub(r"\.\s*=\s*DATA_SEGMENT_ALIGN\s*\([^;]*\);", f". = {DATA_WINDOW:#x};", script)
     script = re.sub(r"\.\s*=\s*DATA_SEGMENT_RELRO_END\s*\([^;]*\);", "", script)
     script = re.sub(r"\.\s*=\s*DATA_SEGMENT_END\s*\(\s*\.\s*\);", "", script)
@@ -514,6 +522,8 @@ def source_roots(source_dir: Path):
 
 
 def lib_dir(item, source_dir: Path):
+    if item.get("override_path") and Path(item["override_path"]).is_dir():
+        return Path(item["override_path"]).resolve()
     name = item["lib"].replace("/", "__")
     for root in source_roots(source_dir):
         if (root / name).is_dir():
@@ -534,6 +544,23 @@ LIB_GLUE = "\n".join([
 
 def lib_glue(abi_header: Path) -> str:
     return f'#include "{abi_header.as_posix()}"\n' + LIB_GLUE
+
+
+CACHE_SAFE_OPTIONS = {
+    "espressif/esp_video": (
+        "CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE",
+        "CAM_CTLR_ISP_DVP_ISR_CACHE_SAFE",
+        "CAM_CTLR_DVP_CAM_ISR_CACHE_SAFE",
+    ),
+}
+
+
+def iram_as_code(item, binary_dir: Path) -> bool:
+    options = CACHE_SAFE_OPTIONS.get(item["lib"])
+    if options is None:
+        return False
+    config = json.loads((binary_dir / "config" / "sdkconfig.json").read_text(encoding="utf-8"))
+    return not any(config.get(option) for option in options)
 
 
 def prepare_lib(item, source_dir: Path, binary_dir: Path, cc):
@@ -575,13 +602,14 @@ def prepare_lib(item, source_dir: Path, binary_dir: Path, cc):
     objects.append(str(glue_obj))
     if cxx is None:
         cxx = tool(command(donor(cc, source_dir, ".cpp"))[0], "g++")
-    return {"item": item, "obj_dir": obj_dir, "jobs": jobs, "objects": objects, "cxx": cxx}
+    return {"item": item, "obj_dir": obj_dir, "jobs": jobs, "objects": objects, "cxx": cxx,
+            "iram_as_code": iram_as_code(item, binary_dir)}
 
 
 def lib_link(build, source_dir: Path):
     obj_dir, objects, cxx = build["obj_dir"], build["objects"], build["cxx"]
     so = source_dir / "component_libs" / f"{build['item']['package']}.so"
-    script = window_script(cxx, obj_dir)
+    script = window_script(cxx, obj_dir, build["iram_as_code"])
     link = [cxx, "-shared", "-fPIC", "-nostdlib", "-nostartfiles", f"-Wl,-T,{script}", "-o", str(so), *objects]
     return link, so, obj_dir, [*objects, script]
 
@@ -597,15 +625,96 @@ def version_script(obj_dir: Path, exports) -> Path:
     return path
 
 
+def managed_include_flags(source_dir: Path) -> list[str]:
+    path = source_dir / "build" / "project_description.json"
+    if not path.is_file():
+        return []
+    info = json.loads(path.read_text(encoding="utf-8")).get("build_component_info", {})
+    flags = []
+    for component in info.values():
+        directory = component.get("dir", "")
+        if "managed_components" in directory:
+            flags += ["-I" + str(Path(directory) / include) for include in component.get("include_dirs", [])]
+    return flags
+
+
+DEFINE_LINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+).*$", re.M)
+ABSOLUTE_INCLUDE = re.compile(r'^#include "(/[^"]+)"', re.M)
+
+
+def defines_chain(defines: Path, seen=None) -> list[Path]:
+    seen = [] if seen is None else seen
+    resolved = defines.resolve()
+    if resolved in seen or not resolved.is_file():
+        return seen
+    seen.append(resolved)
+    for included in ABSOLUTE_INCLUDE.findall(resolved.read_text(encoding="utf-8")):
+        defines_chain(Path(included), seen)
+    return seen
+
+
+@functools.lru_cache(maxsize=None)
+def core_header_tests(source_root: Path) -> dict:
+    tests = {}
+    for header in sorted(source_root.rglob("*")):
+        if header.suffix not in (".h", ".hpp", ".tcc") or not header.is_file():
+            continue
+        for line in header.read_text(encoding="utf-8", errors="replace").splitlines():
+            condition = line.lstrip()
+            if not condition.startswith("#"):
+                continue
+            condition = condition[1:].lstrip()
+            if condition.startswith(("if", "elif")):
+                for macro in re.findall(r"[A-Za-z_]\w*", condition):
+                    tests.setdefault(macro, set()).add(header)
+    return tests
+
+
+def core_first_header(item, defines: Path, source_dir: Path):
+    target = Path(item["include"]) / "package_core_first.h"
+    core_defines = (source_dir / "src" / "esphome" / "core" / "defines.h").resolve()
+    extra = {}
+    if core_defines.is_file():
+        core = set(DEFINE_LINE.findall(core_defines.read_text(encoding="utf-8")))
+        for path in defines_chain(defines):
+            if path == core_defines:
+                continue
+            for found in DEFINE_LINE.finditer(path.read_text(encoding="utf-8")):
+                if found.group(1) not in core:
+                    extra[found.group(1)] = found.group(0).strip()
+    tests = core_header_tests((source_dir / "src").resolve()) if extra else {}
+    tested = sorted(macro for macro in extra if macro in tests)
+    if not tested:
+        if target.is_file():
+            target.unlink()
+        return None
+    headers = sorted({header for macro in tested for header in tests[macro]})
+    write_if_changed(
+        target,
+        "\n".join(
+            [
+                "#pragma once",
+                f'#include "{defines.resolve().as_posix()}"',
+                *(f"#undef {macro}" for macro in tested),
+                *(f'#include "{header.as_posix()}"' for header in headers),
+                *(extra[macro] for macro in tested),
+                "",
+            ]
+        ),
+    )
+    return target
+
+
 def prepare_package(item, source_dir: Path, cc):
     cpp_entry = donor(cc, source_dir, ".cpp")
     if cpp_entry is None:
         raise SystemExit("component_as_lib: no C++ compile command to take the flags from")
     cxx_args = command(cpp_entry)
     cxx = cxx_args[0]
-    cxx_flags = ["-I" + item["include"], *strip_io(cxx_args[1:])]
+    managed = managed_include_flags(source_dir)
+    cxx_flags = ["-I" + item["include"], *strip_io(cxx_args[1:]), *managed]
     c_entry = donor(cc, source_dir, ".c")
-    c_flags = ["-I" + item["include"], *strip_io(command(c_entry)[1:])] if c_entry else None
+    c_flags = ["-I" + item["include"], *strip_io(command(c_entry)[1:]), *managed] if c_entry else None
     gcc = tool(cxx, "gcc")
     sources = []
     source_root = Path(item.get("sources", source_dir / "src"))
@@ -622,8 +731,24 @@ def prepare_package(item, source_dir: Path, cc):
     obj_dir.mkdir(parents=True, exist_ok=True)
     objects = []
     jobs = []
+    defines = Path(item["include"]) / "esphome" / "core" / "defines.h"
+    defines_time = 0.0
+    if defines.is_file():
+        core_first = core_first_header(item, defines, source_dir)
+        cxx_flags += ["-include", str(core_first or defines)]
+        if c_flags is not None:
+            c_flags += ["-include", str(defines)]
+        chain = [defines]
+        for included in re.findall(r'^#include "(/[^"]+)"', defines.read_text(encoding="utf-8"), re.M):
+            if Path(included).is_file():
+                chain.append(Path(included))
+        if core_first is not None:
+            chain.append(core_first)
+        defines_time = max(path.stat().st_mtime for path in chain)
     for index, source in enumerate(sources):
         obj = obj_dir / f"{index:03d}_{source.stem}.o"
+        if obj.is_file() and obj.stat().st_mtime < defines_time:
+            obj.unlink()
         if source.suffix == ".c":
             if c_flags is None:
                 raise SystemExit(f"component_as_lib: no C compile command for {source}")
@@ -677,6 +802,59 @@ def idf_target(binary_dir: Path) -> str:
     return json.loads(sdkconfig.read_text(encoding="utf-8"))["IDF_TARGET"]
 
 
+def check_depends(item) -> None:
+    tokens = [dep.replace("-", "_") for dep in item.get("depends", [])]
+    extra = []
+    for feature in filter(None, item.get("features", "").split(";")):
+        for token in filter(None, feature.split("=")[3].split(",")):
+            if token not in tokens and token not in extra:
+                extra.append(token)
+    used = len(",".join(tokens)) + (1 + len(",".join(extra)) if extra else 0)
+    if used > STORE_DEPENDS_MAX:
+        raise SystemExit(f"component_as_lib: package {item['package']}: its dependencies with all features need "
+                         f"{used} characters, the package store holds {STORE_DEPENDS_MAX}")
+
+
+def depend_closure(names, by_package, alternatives: bool):
+    seen, todo = set(), list(names)
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for token in by_package.get(name, {}).get("depends", []):
+            if "|" not in token or alternatives:
+                todo += token.replace("-", "_").split("|")
+    return seen
+
+
+def optional_symbols(item, needs, exported, by_package):
+    optional = set(item.get("optional", []))
+    if not optional:
+        return set()
+    certain = {token.replace("-", "_") for token in item.get("depends", []) if "|" not in token} - optional
+    hard = set().union(*(exported.get(name, set()) for name in depend_closure(certain, by_package, False)))
+    soft = set().union(*(exported.get(name, set()) for name in depend_closure(optional, by_package, True)))
+    return {name for name in needs if name in soft and name not in hard}
+
+
+def weaken_symbols(path: Path, names) -> None:
+    if not names:
+        return
+    data = bytearray(path.read_bytes())
+    sections = elf_sections(data, 0)
+    for _name, kind, offset, size, link in sections:
+        if kind != SHT_DYNSYM:
+            continue
+        strings = sections[link][2]
+        for at in range(offset, offset + size, 16):
+            name, _value, _size, info, _other, shndx = struct.unpack_from("<IIIBBH", data, at)
+            start = strings + name
+            if shndx == 0 and data[start : data.find(b"\0", start)].decode("latin-1") in names:
+                data[at + 12] = (STB_WEAK << 4) | (info & 0xF)
+    path.write_bytes(bytes(data))
+
+
 def write_ipk(item, so: Path, needs, arch: str, out_dir: Path, internal=None) -> Path:
     name = item["package"]
     package = name.replace("_", "-").lower()
@@ -697,14 +875,19 @@ def write_ipk(item, so: Path, needs, arch: str, out_dir: Path, internal=None) ->
         f"ESPHome-PSRAM: {psram}\n"
         f"ESPHome-IRAM: {iram}\n"
         + (f"Depends: {', '.join(item['depends'])}\n" if item.get("depends") else "")
+        + (f"ESPHome-Features: {item['features']}\n" if item.get("features") else "")
+        + ("ESPHome-Load: on-demand\n" if item.get("on_demand") else "")
+        + (f"ESPHome-Icon: {ord(item['icon']):X}\n" if item.get("icon") else "")
     ).encode("ascii")
     sums = f"{hashlib.sha256(data).hexdigest()}  ./{file_name}\n".encode("ascii")
+    optional_ids = set(item.get("optional_ids", []))
+    ids = [entry for entry in item["ids"] if entry.split(" ")[0] not in optional_ids]
     control_tar = tar_gz(
         [
             ("./control", control),
             ("./sha256sums", sums),
             ("./needs", ("\n".join(needs) + "\n").encode("ascii")),
-            ("./ids", ("\n".join(item["ids"]) + "\n").encode("ascii")),
+            ("./ids", ("\n".join(ids) + "\n").encode("ascii")),
             ("./options", ("\n".join(item.get("options", [])) + "\n").encode("utf-8")),
         ]
     )
@@ -1057,7 +1240,8 @@ def build_core_files(source_dir: Path, binary_dir: Path, cc, files, core: Path, 
         obj_dir.mkdir(parents=True, exist_ok=True)
         export = item["core"]["export"]
         glue = libs / f"{name}.window.c"
-        write_if_changed(glue, window_glue(headers / "module_abi.h", headers / "package_window.h", [export]))
+        write_if_changed(glue, window_glue(headers / "module_abi.h", headers / "package_window.h",
+                                           [export, *item["core"].get("hooks", [])]))
         glue_obj = obj_dir / "window.o"
         compile_all([([gcc, *c_flags, "-c", str(glue), "-o", str(glue_obj)], None, glue, glue_obj)], obj_dir)
         script = obj_dir / "window.ld"
@@ -1172,9 +1356,13 @@ def build_lib_packages(source_dir: Path, binary_dir: Path, cc, nm: str, items, p
     demanded = set()
     for names in missing_of.values():
         demanded |= set(names)
+    groups = list(merged_groups(archives, edges))
+    group_of = {(archive, member): index for index, group in enumerate(groups) for archive in group
+                for member in archives[archive]}
     for key in wanted:
-        demanded |= set(undefined.get(key, ()))
-    for group in merged_groups(archives, edges):
+        demanded |= {name for name in undefined.get(key, ()) if name in defs and key_of(name) in group_of
+                     and group_of[key_of(name)] != group_of[key]}
+    for group in groups:
         group_keys = {(archive, member) for archive in group for member in archives[archive]}
         lib_exports = {n for n in demanded if n in defs and key_of(n) in group_keys} | set(MODULE_SYMBOLS)
         stems = [Path(archive).stem.removeprefix("lib") for archive in group]
@@ -1322,18 +1510,37 @@ def prelink(source_dir: Path, binary_dir: Path, items):
                     others |= entry[2]
             final.append(package_link(build, source_dir, (defined & others) | (defined & set(MODULE_SYMBOLS))))
     link_all(final)
+    by_lib, by_package = set(), set()
     for build, *_rest in first.values():
         item = build["item"]
         so = libs / f"{item['package']}.so"
         needs = [name for name in undefined_symbols(nm, so) if IDENT.match(name)]
         write_if_changed(libs / f"{item['package']}.needs", "\n".join(needs) + "\n")
-        provided |= set(global_symbols(nm, so))
+        provided |= set(global_symbols(nm, so, absolute=False))
         thread_local |= thread_local_symbols(so)
         needed |= set(needs)
+        (by_lib if "lib" in item else by_package).update(needs)
     write_if_changed(libs / "libs_in_base.json", json.dumps(kept_in_base))
     names = sorted(needed - provided - thread_local)
     write_if_changed(libs / "table_names.json", json.dumps(names))
+    write_if_changed(libs / "lib_only_names.json", json.dumps(sorted(set(names) & (by_lib - by_package))))
     symbol_table(source_dir, names)
+
+
+def toolchain_symbols(compiler: str, nm: str, cc) -> set:
+    arch = [flag for flag in command(cc[0])[1:] if flag.startswith(("-march=", "-mabi="))]
+    found = set()
+    for library in ("libc.a", "libm.a", "libgcc.a", "libstdc++.a"):
+        located = subprocess.run([compiler, *arch, f"-print-file-name={library}"], capture_output=True, text=True)
+        path = located.stdout.strip()
+        if not Path(path).is_file():
+            continue
+        listed = subprocess.run([nm, "-g", "--defined-only", path], capture_output=True, text=True)
+        for line in listed.stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and len(fields[-2]) == 1:
+                found.add(fields[-1])
+    return found
 
 
 def table(source_dir: Path, binary_dir: Path):
@@ -1351,34 +1558,65 @@ def table(source_dir: Path, binary_dir: Path):
     probe = probe_core(binary_dir, libs)
     core_syms = set(global_symbols(nm, probe)) if probe is not None else set()
     in_core = core_members(defs, core_syms)
-    todo = [n for n in names if n not in core_syms and packageable(defs.get(n))
-            and (defs[n][0], defs[n][1]) not in in_core]
-    seen, extra = set(), set()
-    while todo:
-        found = defs[todo.pop()]
-        key = (found[0], found[1])
-        if key in seen:
-            continue
-        seen.add(key)
-        for name in undefined.get(key, ()):
-            other = defs.get(name)
-            if other is None:
+    requested = set(names)
+    thread_local = {}
+    while True:
+        todo = [n for n in requested if n not in core_syms and packageable(defs.get(n))
+                and (defs[n][0], defs[n][1]) not in in_core]
+        seen, extra = set(), set()
+        while todo:
+            found = defs[todo.pop()]
+            key = (found[0], found[1])
+            if key in seen:
                 continue
-            if (other[0], other[1]) in in_core:
-                extra.add(name)
-            elif packageable(other):
-                todo.append(name)
-    for archive in sorted({defs[name][0] for name in extra}):
-        extra -= thread_local_symbols(Path(archive))
-    names = sorted(set(names) | extra)
-    weak = {
-        name
-        for name in names
-        if name in core_syms
-        or (packageable(defs.get(name)) and (defs[name][0], defs[name][1]) not in in_core
-            and flash_only(defs, undefined, pinned, name, core_syms))
-    }
-    replace_table(source_dir, binary_dir, cc, compiler, names, weak)
+            seen.add(key)
+            for name in undefined.get(key, ()):
+                other = defs.get(name)
+                if other is None:
+                    if name in core_syms:
+                        extra.add(name)
+                    continue
+                if (other[0], other[1]) in in_core:
+                    extra.add(name)
+                elif packageable(other):
+                    todo.append(name)
+        for archive in sorted({defs[name][0] for name in extra if name in defs}):
+            if archive not in thread_local:
+                thread_local[archive] = thread_local_symbols(Path(archive))
+            extra -= thread_local[archive]
+        names = sorted(requested | extra)
+        weak = {
+            name
+            for name in names
+            if name in core_syms
+            or (packageable(defs.get(name)) and (defs[name][0], defs[name][1]) not in in_core
+                and flash_only(defs, undefined, pinned, name, core_syms))
+        }
+        linked = set()
+        pulled = [(defs[name][0], defs[name][1]) for name in names if name not in weak and name in defs]
+        while pulled:
+            key = pulled.pop()
+            if key in linked or key in in_core:
+                continue
+            linked.add(key)
+            for name in undefined.get(key, ()):
+                other = defs.get(name)
+                if other is not None:
+                    pulled.append((other[0], other[1]))
+        if not linked:
+            break
+        in_core |= linked
+    lib_only_file = libs / "lib_only_names.json"
+    lib_only = set(json.loads(lib_only_file.read_text(encoding="utf-8"))) if lib_only_file.is_file() else set()
+    dangling = {name for name in lib_only if name not in defs and name not in core_syms}
+    if dangling:
+        dangling -= toolchain_symbols(compiler, nm, cc)
+    dangling = sorted(dangling)
+    write_if_changed(libs / "lib_dangling.json", json.dumps(dangling))
+    if dangling:
+        print(f"component_as_lib: {len(dangling)} symbols of a library's unused code are defined nowhere, bound to 0: "
+              + ", ".join(dangling))
+    replace_table(source_dir, binary_dir, cc, compiler, names, weak | set(dangling))
 
 
 def probe_core(binary_dir: Path, libs: Path):
@@ -1451,6 +1689,8 @@ def main():
     args = sys.argv[2:] if prelink_mode else sys.argv[1:]
     source_dir = Path(args[0]).resolve()
     binary_dir = Path(args[1]).resolve()
+    global sdkconfig_stamp
+    sdkconfig_stamp = hashlib.sha256((binary_dir / "config" / "sdkconfig.h").read_bytes()).hexdigest()[:16]
     libs = source_dir / "component_libs"
     manifest = libs / "manifest.json"
     items = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else []
@@ -1469,26 +1709,67 @@ def main():
     files = [item for item in items if item.get("kind") == "file"]
     items = [item for item in items if item.get("kind") != "file"]
     provided = set()
+    exported = {}
     for item in items:
         so = libs / f"{item['package']}.so"
         if so.is_file():
-            provided |= set(global_symbols(nm, so))
-    build_core_files(source_dir, binary_dir, cc, files, core_elf(binary_dir), arch, out_dir)
-    packages = [item for item in items if "lib" not in item]
-    if items:
-        items = [*build_lib_packages(source_dir, binary_dir, cc, nm, packages, provided, items[0]["abi"]), *items]
+            exported[item["package"]] = set(global_symbols(nm, so, absolute=False))
+            provided |= exported[item["package"]]
+    used = set()
     for item in items:
-        if item["package"].replace("_", "-") in base_libs:
-            continue
+        needs_file = libs / f"{item['package']}.needs"
+        if needs_file.is_file():
+            used |= set(needs_file.read_text(encoding="utf-8").split()) - exported.get(item["package"], set())
+    for item in items:
+        if "lib" in item and item["package"] in exported and not exported[item["package"]] & used:
+            print(f"component_as_lib: lib {item['lib']}: no package uses it, not packaged")
+            base_libs.add(item["package"].replace("_", "-"))
+    build_core_files(source_dir, binary_dir, cc, files, core_elf(binary_dir), arch, out_dir)
+    users = [item for item in items if "lib" not in item or item["package"].replace("_", "-") not in base_libs]
+    if items:
+        built = build_lib_packages(source_dir, binary_dir, cc, nm, users, provided, items[0]["abi"])
+        for item in built:
+            so = libs / f"{item['package']}.so"
+            if so.is_file():
+                exported[item["package"]] = set(global_symbols(nm, so, absolute=False))
+        items = [*built, *items]
+    library_packages = {item["package"] for item in items if "lib" in item}
+    by_package = {item["package"]: item for item in items}
+    items = [item for item in items if item["package"].replace("_", "-") not in base_libs]
+    for item in items:
         item["depends"] = [dep for dep in item.get("depends", []) if dep not in base_libs]
+        wanted = set((libs / f"{item['package']}.needs").read_text(encoding="utf-8").split())
+        optional = set(item.get("optional", []))
+        item["depends"] += sorted(
+            other.replace("_", "-")
+            for other, symbols in exported.items()
+            if other != item["package"] and other in library_packages and other not in optional
+            and other.replace("_", "-") not in base_libs and other.replace("_", "-") not in item["depends"]
+            and wanted & symbols
+        )
+        check_depends(item)
+    verified = {}
+    for item in items:
         so = libs / f"{item['package']}.so"
         needs = (libs / f"{item['package']}.needs").read_text(encoding="utf-8").split()
+        soft_needs = optional_symbols(item, needs, exported, by_package)
+        if "lib" in item and (libs / "lib_dangling.json").is_file():
+            soft_needs |= set(needs) & set(json.loads((libs / "lib_dangling.json").read_text(encoding="utf-8")))
+        needs = [name for name in needs if name not in soft_needs]
+        verified[item["package"]] = {
+            "version": item["version"],
+            "depends": item["depends"],
+            "needs": needs,
+            "soft_needs": len(soft_needs),
+            "ids": len(item["ids"]),
+        }
         (out_dir / so.name).write_bytes(so.read_bytes())
         stripped = libs / f"{item['package']}.stripped.so"
         result = subprocess.run([strip, "--strip-all", "-o", str(stripped), str(so)], capture_output=True, text=True)
         if result.returncode != 0:
             raise SystemExit(f"component_as_lib: strip {so.name} failed:\n{result.stderr[-2000:]}")
         _flash, _psram, internal = layout(stripped)
+        weaken_symbols(stripped, soft_needs)
         image = libs / f"{item['package']}.image.so"
         compact_image(stripped, image)
         ipk = write_ipk(item, image, needs, arch, out_dir, internal)
@@ -1496,6 +1777,17 @@ def main():
         iram = internal
         print(f"component_as_lib: package {item['package']} {item['version']} ({len(needs)} core symbols, "
               f"{len(item['ids'])} core ids, flash {flash}, PSRAM {psram}, IRAM {iram}) -> {ipk}")
+    elf = core_elf(binary_dir)
+    if verified and elf.is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import package_verify
+
+        result = package_verify.check(libs, global_symbols(nm, elf), verified, exported)
+        package_verify.write(libs, result)
+        for line in package_verify.lines(result):
+            print(f"component_as_lib: verify: {line}")
+        print(f"component_as_lib: verify: {'PASS' if result['ok'] else 'FAIL'}, {len(verified)} packages, "
+              f"{len(result['findings'])} findings -> {libs / package_verify.RESULT}")
 
 
 if __name__ == "__main__":

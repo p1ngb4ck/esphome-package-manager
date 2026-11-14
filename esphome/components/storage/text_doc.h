@@ -65,6 +65,7 @@ struct Doc {
   size_t step{0};
   Read read_done;
   Done save_done;
+  st::FileStat info{};
 #endif
 };
 
@@ -166,6 +167,64 @@ inline void read_step_(Doc &d) {
   if (err != st::StorageError::STORAGE_ERROR_OK)
     read_close_(d, err);
 }
+
+inline void load_fail_(Doc &d, st::StorageError err) {
+  d.busy = false;
+  Read done = std::move(d.read_done);
+  d.read_done = nullptr;
+  if (done)
+    done(err, "", 0);
+}
+
+inline void load_open_(Doc &d, st::StorageError e) {
+  if (e != st::StorageError::STORAGE_ERROR_OK) {
+    load_fail_(d, e);
+    return;
+  }
+  if (d.info.is_dir) {
+    load_fail_(d, st::StorageError::STORAGE_ERROR_INVALID_ARGS);
+    return;
+  }
+  const bool whole = d.info.size <= EDIT_MAX;
+  const size_t want = whole ? static_cast<size_t>(d.info.size) : WINDOW_MAX;
+  uint8_t *buf = borrow(want + 1);
+  if (buf == nullptr) {
+    load_fail_(d, st::StorageError::STORAGE_ERROR_NOT_READY);
+    return;
+  }
+  d.file_size = d.info.size;
+  d.offset = whole ? 0 : d.info.size - WINDOW_MAX;
+  d.editable = whole;
+  d.binary = false;
+  d.buf = buf;
+  d.len = 0;
+  d.want = want;
+  const uint64_t from = d.offset;
+  Doc *p = &d;
+  const st::StorageError err =
+      st::global_storage_worker->begin_read(d.ps, d.rel.c_str(), &d.stream, [p, from](st::StorageError e) {
+        if (e != st::StorageError::STORAGE_ERROR_OK) {
+          read_finish_(*p, e);
+          return;
+        }
+        if (from == 0) {
+          read_step_(*p);
+          return;
+        }
+        const st::StorageError s = st::global_storage_worker->seek(
+            p->stream, static_cast<int64_t>(from), st::SeekMode::SEEK_MODE_SET, [p](st::StorageError e2) {
+              if (e2 != st::StorageError::STORAGE_ERROR_OK) {
+                read_close_(*p, e2);
+                return;
+              }
+              read_step_(*p);
+            });
+        if (s != st::StorageError::STORAGE_ERROR_OK)
+          read_close_(*p, s);
+      });
+  if (err != st::StorageError::STORAGE_ERROR_OK)
+    read_finish_(d, err);
+}
 #endif
 
 // Reads `path`: whole when it is up to EDIT_MAX, else its last WINDOW_MAX bytes (read only). `done` gets the
@@ -179,58 +238,18 @@ inline st::StorageError load(Doc &d, const std::string &path, Read done) {
   st::PathStorage *ps = resolve_(path, &rel);
   if (ps == nullptr)
     return st::StorageError::STORAGE_ERROR_NOT_FOUND;
-  if (task_busy_(ps))
-    return st::StorageError::STORAGE_ERROR_NOT_READY;
-  st::FileStat info{};
-  st::StorageError err = ps->stat(rel.c_str(), &info);
-  if (err != st::StorageError::STORAGE_ERROR_OK)
-    return err;
-  if (info.is_dir)
-    return st::StorageError::STORAGE_ERROR_INVALID_ARGS;
-  const bool whole = info.size <= EDIT_MAX;
-  const size_t want = whole ? static_cast<size_t>(info.size) : WINDOW_MAX;
-  uint8_t *buf = borrow(want + 1);
-  if (buf == nullptr)
-    return st::StorageError::STORAGE_ERROR_NOT_READY;
   d.path = path;
   d.ps = ps;
   d.rel = rel;
-  d.file_size = info.size;
-  d.offset = whole ? 0 : info.size - WINDOW_MAX;
-  d.editable = whole;
-  d.binary = false;
-  d.buf = buf;
-  d.len = 0;
-  d.want = want;
+  d.info = st::FileStat{};
   d.read_done = std::move(done);
   d.busy = true;
-  const uint64_t from = d.offset;
   Doc *p = &d;
-  err = st::global_storage_worker->begin_read(ps, rel.c_str(), &d.stream, [p, from](st::StorageError e) {
-    if (e != st::StorageError::STORAGE_ERROR_OK) {
-      read_finish_(*p, e);
-      return;
-    }
-    if (from == 0) {
-      read_step_(*p);
-      return;
-    }
-    const st::StorageError s = st::global_storage_worker->seek(p->stream, static_cast<int64_t>(from),
-                                                              st::SeekMode::SEEK_MODE_SET, [p](st::StorageError e2) {
-                                                                if (e2 != st::StorageError::STORAGE_ERROR_OK) {
-                                                                  read_close_(*p, e2);
-                                                                  return;
-                                                                }
-                                                                read_step_(*p);
-                                                              });
-    if (s != st::StorageError::STORAGE_ERROR_OK)
-      read_close_(*p, s);
-  });
+  const st::StorageError err = st::global_storage_worker->async_stat(
+      ps, d.rel.c_str(), &d.info, [p](st::StorageError e) { load_open_(*p, e); });
   if (err != st::StorageError::STORAGE_ERROR_OK) {
     d.busy = false;
     d.read_done = nullptr;
-    d.buf = nullptr;
-    give_back();
   }
   return err;
 #else
@@ -258,10 +277,29 @@ inline void save_fail_(Doc &d, st::StorageError err) {
   Doc *p = &d;
   st::global_storage_worker->end_write(d.stream, [p, err](st::StorageError) {
     Doc &d = *p;
-    if (!task_busy_(d.ps))
-      d.ps->remove(d.tmp_rel.c_str());
-    save_finish_(d, err);
+    if (st::global_storage_worker->async_remove(
+            d.ps, d.tmp_rel.c_str(), [p, err](st::StorageError) { save_finish_(*p, err); }, nullptr, false) !=
+        st::StorageError::STORAGE_ERROR_OK)
+      save_finish_(d, err);
   });
+}
+
+inline void save_publish_(Doc &d) {
+  Doc *p = &d;
+  const st::StorageError err = st::global_storage_worker->async_rename(
+      d.ps, d.tmp_rel.c_str(), d.rel.c_str(), [p](st::StorageError r) {
+        Doc &d = *p;
+        if (r == st::StorageError::STORAGE_ERROR_OK) {
+          d.file_size = d.len;
+          d.offset = 0;
+#ifdef USE_STORAGE_CHANGE_FEED
+          st::global_storage_registry->note_parent_changed(d.path);
+#endif
+        }
+        save_finish_(d, r);
+      });
+  if (err != st::StorageError::STORAGE_ERROR_OK)
+    save_finish_(d, err);
 }
 
 inline void save_step_(Doc &d) {
@@ -273,28 +311,18 @@ inline void save_step_(Doc &d) {
         save_finish_(d, e);
         return;
       }
-      // Written whole: the old file goes, the new one takes its name (FAT's rename does not replace)
-      if (task_busy_(d.ps)) {
-        save_finish_(d, st::StorageError::STORAGE_ERROR_NOT_READY);
-        return;
-      }
-      st::FileStat old{};
-      if (d.ps->stat(d.rel.c_str(), &old) == st::StorageError::STORAGE_ERROR_OK) {
-        const st::StorageError r = d.ps->remove(d.rel.c_str());
-        if (r != st::StorageError::STORAGE_ERROR_OK) {
-          save_finish_(d, r);
-          return;
-        }
-      }
-      const st::StorageError r = d.ps->rename(d.tmp_rel.c_str(), d.rel.c_str());
-      if (r == st::StorageError::STORAGE_ERROR_OK) {
-        d.file_size = d.len;
-        d.offset = 0;
-#ifdef USE_STORAGE_CHANGE_FEED
-        st::global_storage_registry->note_parent_changed(d.path);
-#endif
-      }
-      save_finish_(d, r);
+      const st::StorageError q = st::global_storage_worker->async_remove(
+          d.ps, d.rel.c_str(),
+          [p](st::StorageError r) {
+            if (r != st::StorageError::STORAGE_ERROR_OK && r != st::StorageError::STORAGE_ERROR_NOT_FOUND) {
+              save_finish_(*p, r);
+              return;
+            }
+            save_publish_(*p);
+          },
+          nullptr, false);
+      if (q != st::StorageError::STORAGE_ERROR_OK)
+        save_finish_(d, q);
     });
     return;
   }
