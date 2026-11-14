@@ -14,7 +14,7 @@ endfunction()
 
 if(NOT CMAKE_SCRIPT_MODE_FILE AND EXISTS "${cal_libs}/manifest.json")
     idf_build_get_property(python PYTHON)
-    file(GLOB_RECURSE cal_inputs
+    file(GLOB_RECURSE cal_inputs CONFIGURE_DEPENDS
         "${cal_libs}/*.cpp" "${cal_libs}/*.c" "${cal_libs}/*.h" "${cal_libs}/*.hpp")
     list(REMOVE_ITEM cal_inputs "${cal_symbols}" "${cal_abi}")
     add_custom_command(
