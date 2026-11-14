@@ -24,6 +24,7 @@ class LoadedPackage {
   void *symbol(const char *name) const;
   uint32_t data_bytes() const { return this->data_end_ - this->data_start_; }
   bool owns(const void *address) const;
+  bool runs(const void *address) const;
 
  protected:
   friend class PackageLoader;
@@ -47,6 +48,8 @@ class LoadedPackage {
   const package_window_t *window_{nullptr};
   void *code_mapped_{nullptr};
   void *code_block_{nullptr};
+  uint32_t code_pages_{0};
+  uint32_t code_bytes_{0};
   uintptr_t init_{0};
   uintptr_t init_array_{0};
   uint32_t init_bytes_{0};
@@ -73,7 +76,9 @@ class PackageLoader {
   bool fail_(const char *error);
   bool load_window_(const uint8_t *image, size_t size, LoadedPackage &pkg, uint8_t *own = nullptr,
                     size_t capacity = 0);
-  bool map_pages_(uintptr_t start, uintptr_t end);
+  bool map_pages_(uintptr_t start, uintptr_t end, uint32_t caps);
+  bool write_code_(uintptr_t base, const uint8_t *image, uint32_t bytes, uint32_t mapped);
+  void release_(LoadedPackage &pkg);
   void unmap_pages_(uintptr_t start, uintptr_t end);
   DataPage *page_(uintptr_t vaddr);
   bool relocate_(LoadedPackage &pkg, const uint8_t *table, uint32_t bytes, SymbolLookup lookup, void *ctx);
