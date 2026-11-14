@@ -229,6 +229,10 @@ static bool touches(const Storage *side, const Storage *s) {
   return side != nullptr && s != nullptr && (side == s || side->get_backing_storage() == s);
 }
 
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+void notify_direct(StreamRequest &req);
+#endif
+
 bool StorageWorker::overlaps_active_(const TransferRequest &candidate) const {
   for (const auto &req : this->pool_) {
     if (&req == &candidate)
@@ -236,7 +240,8 @@ bool StorageWorker::overlaps_active_(const TransferRequest &candidate) const {
     RequestState state = req.state.load();
     if (state != RequestState::RUNNING && state != RequestState::CANCELLED)
       continue;
-    if (req.op == RequestOp::KV_BATCH || candidate.op == RequestOp::KV_BATCH) {
+    if (req.op == RequestOp::KV_BATCH || candidate.op == RequestOp::KV_BATCH || req.op == RequestOp::KV_READ ||
+        candidate.op == RequestOp::KV_READ) {
       if ((req.op == RequestOp::FORMAT || candidate.op == RequestOp::FORMAT) &&
           req.format_target == candidate.format_target)
         return true;
@@ -635,6 +640,14 @@ StorageError StorageWorker::async_kv_batch(KeyValueStorage *target, const char *
   if (target == nullptr || ns == nullptr || items == nullptr || count == 0)
     return StorageError::STORAGE_ERROR_INVALID_ARGS;
   return this->submit_control_op_(RequestOp::KV_BATCH, target, std::move(on_done), job_out, "", nullptr, nullptr, ns,
+                                  reinterpret_cast<const uint8_t *>(items), count);
+}
+
+StorageError StorageWorker::async_kv_read(KeyValueStorage *target, const char *ns, KvRead *items, size_t count,
+                                          CompletionCallback &&on_done, TransferJob *job_out) {
+  if (target == nullptr || ns == nullptr || items == nullptr || count == 0)
+    return StorageError::STORAGE_ERROR_INVALID_ARGS;
+  return this->submit_control_op_(RequestOp::KV_READ, target, std::move(on_done), job_out, "", nullptr, nullptr, ns,
                                   reinterpret_cast<const uint8_t *>(items), count);
 }
 
@@ -1203,6 +1216,10 @@ void StorageWorker::update() {
     }
 
     StreamState state = req.state.load();
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+    if (req.direct_waiter.load() != nullptr && state != StreamState::READING && state != StreamState::WRITING)
+      notify_direct(req);
+#endif
     bool step_done = (state == StreamState::IDLE && req.callback) || state == StreamState::DONE;
     if (!step_done)
       continue;
@@ -1256,7 +1273,12 @@ void StorageWorker::task_loop_() {
       // STREAM: single step per queue entry, unlike TransferRequest above -- the caller submits
       // exactly one queue entry per write_chunk()/read_chunk()/begin_*()/end_*() call, so there
       // is no "loop until DONE" here; DONE only happens on end_write()/end_read()'s step.
-      this->run_stream_step_(this->stream_pool_[entry.index]);
+      StreamRequest &sreq = this->stream_pool_[entry.index];
+      this->run_stream_step_(sreq);
+      if (sreq.direct_waiter.load() != nullptr) {
+        notify_direct(sreq);
+        continue;
+      }
     }
     // DONE (or IDLE, for streams) reached, and this task is the producer: loop() delivers the
     // completion, but its component phase is gated (loop_interval_, high-frequency request, or an
@@ -2165,6 +2187,12 @@ void StorageWorker::run_chunk_(TransferRequest &req, bool on_task) {
                                         static_cast<size_t>(req.raw_address)));
     return;
   }
+  if (req.op == RequestOp::KV_READ) {
+    finish_request(req, static_cast<KeyValueStorage *>(req.format_target)
+                            ->get_batch(req.src_path, const_cast<KvRead *>(reinterpret_cast<const KvRead *>(req.raw_data)),
+                                        static_cast<size_t>(req.raw_address)));
+    return;
+  }
   if (req.op == RequestOp::RAW_WRITE_BUFFER) {
     this->run_raw_buffer_chunk_(req);
     return;
@@ -2844,6 +2872,63 @@ StorageError StorageWorker::read_chunk(const StreamHandle &handle, uint8_t *buf,
   this->dispatch_stream_step_(req, handle.index);
   return StorageError::STORAGE_ERROR_OK;
 }
+
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+void notify_direct(StreamRequest &req) {
+  TaskHandle_t waiter = req.direct_waiter.exchange(nullptr);
+  if (waiter == nullptr)
+    return;
+  if (req.direct_result != nullptr)
+    *req.direct_result = req.result;
+  req.direct_result = nullptr;
+  xTaskNotifyGive(waiter);
+}
+
+StorageError StorageWorker::chunk_direct_(StreamRequest &req, size_t index, StreamState step, uint8_t *read_buf,
+                                          const uint8_t *write_data, size_t len, size_t *bytes_read,
+                                          storage::StorageError *result, TaskHandle_t waiter) {
+  if (req.callback || req.direct_waiter.load() != nullptr)
+    return StorageError::STORAGE_ERROR_NOT_READY;
+  if (this->task_queue_ == nullptr || !this->is_task_safe_(req) || this->stream_overlaps_active_(req, false))
+    return StorageError::STORAGE_ERROR_NOT_SUPPORTED;
+  StreamState expected = StreamState::IDLE;
+  if (!req.state.compare_exchange_strong(expected, step))
+    return StorageError::STORAGE_ERROR_NOT_READY;
+  req.pending_read_buf = read_buf;
+  req.pending_write_data = write_data;
+  req.pending_len = len;
+  req.bytes_transferred_out = bytes_read;
+  req.direct_result = result;
+  req.step_started_.store(false);
+  req.direct_waiter.store(waiter);
+  QueueEntry entry{QueueEntryKind::STREAM, index};
+  if (xQueueSend(this->task_queue_, &entry, 0) == pdTRUE)
+    return StorageError::STORAGE_ERROR_OK;
+  req.direct_waiter.store(nullptr);
+  req.direct_result = nullptr;
+  req.pending_write_data = nullptr;
+  req.pending_read_buf = nullptr;
+  req.pending_len = 0;
+  req.state = StreamState::IDLE;
+  return StorageError::STORAGE_ERROR_NOT_READY;
+}
+
+StorageError StorageWorker::read_chunk_direct(const StreamHandle &handle, uint8_t *buf, size_t len, size_t *bytes_read,
+                                              storage::StorageError *result, TaskHandle_t waiter) {
+  StreamRequest *slot = this->stream_for_handle_(handle);
+  if (slot == nullptr || result == nullptr || waiter == nullptr)
+    return StorageError::STORAGE_ERROR_INVALID_ARGS;
+  return this->chunk_direct_(*slot, handle.index, StreamState::READING, buf, nullptr, len, bytes_read, result, waiter);
+}
+
+StorageError StorageWorker::write_chunk_direct(const StreamHandle &handle, const uint8_t *data, size_t len,
+                                               storage::StorageError *result, TaskHandle_t waiter) {
+  StreamRequest *slot = this->stream_for_handle_(handle);
+  if (slot == nullptr || result == nullptr || waiter == nullptr)
+    return StorageError::STORAGE_ERROR_INVALID_ARGS;
+  return this->chunk_direct_(*slot, handle.index, StreamState::WRITING, nullptr, data, len, nullptr, result, waiter);
+}
+#endif
 
 StorageError StorageWorker::end_write(const StreamHandle &handle, CompletionCallback &&on_closed) {
   StreamRequest *slot = this->stream_for_handle_(handle);
