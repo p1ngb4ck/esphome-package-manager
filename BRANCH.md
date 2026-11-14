@@ -6,5 +6,4 @@ Change of this branch: Firmware runs from PSRAM; partition tables with one app
 
 Based on these branches, whose changes it holds and builds on:
 
-- `pr/build-packages`: Build changes around the package build
-- `pr/storage-packages`: Installs and package disks through the storage worker
+- `pr/package-manager`: `package_manager`: build, install, run, stop, remove; repositories, signatures, stores
