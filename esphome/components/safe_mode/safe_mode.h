@@ -70,11 +70,17 @@ class SafeModeComponent final : public Component
 #endif
 
 #ifdef USE_SAFE_MODE_SPLIT
-  void switch_to_safe_mode();
+  bool switch_to_safe_mode();
   void go_normal();
   void enter_recovery();
   uint8_t get_level() const { return global_safe_level; }
   uint8_t get_target_level() const { return this->target_level_; }
+  bool is_safe_ready() const { return global_safe_level < LEVEL_NORMAL && !this->stopping_; }
+  const char *get_refusal() const { return this->refusal_ != nullptr ? this->refusal_ : ""; }
+  void packages_stopped();
+  template<typename F> void add_on_safe_ready_callback(F &&callback) {
+    this->safe_ready_callback_.add(std::forward<F>(callback));
+  }
   bool tiers_ready() const { return global_safe_level >= this->target_level_; }
 #ifdef USE_SAFE_MODE_WAIT_USB
   void set_wait_timeout(uint32_t ms) { this->wait_timeout_ms_ = ms; }
@@ -90,16 +96,24 @@ class SafeModeComponent final : public Component
  protected:
 #ifdef USE_SAFE_MODE_SPLIT
   void bring_up_(uint8_t level);
+  bool suspend_pass_();
+  void finish_stop_();
 #ifdef USE_SAFE_MODE_WAIT_USB
   void wait_arm_();
   void wait_check_();
   uint32_t wait_timeout_ms_{30000};
+  uint8_t wait_percent_{50};
   bool wait_armed_{false};
   bool wait_done_{false};
 #endif
   FixedVector<Component *> normal_only_;
+  LazyCallbackManager<void()> safe_ready_callback_{};
+  const char *refusal_{nullptr};
   uint8_t target_level_{LEVEL_NORMAL};
   bool paused_{false};
+  bool stopping_{false};
+  bool packages_left_{false};
+  bool suspending_{false};
   bool rescue_up_{false};
   bool bringing_up_{false};
   bool safe_requested_{false};

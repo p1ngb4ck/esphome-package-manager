@@ -192,7 +192,7 @@ def _closure(safe: SafeSet, seeds: set[Any], references: dict[Any, set[str]]) ->
 
 
 def compute(config: dict[str, Any], core_components: list[str], keep_components: list[str], keep_ids: list[str],
-            includes: set[str]) -> SafeSet:
+            includes: set[str], core_ids: list[str] | tuple[str, ...] = ()) -> SafeSet:
     safe = SafeSet(includes)
     units = safe.units
     for domain, value in config.items():
@@ -220,7 +220,12 @@ def compute(config: dict[str, Any], core_components: list[str], keep_components:
         references[unit] = referenced - declared
 
     core_wanted = CORE_COMPONENTS | set(core_components)
-    safe.core = _closure(safe, {u for u in units if u[0] in core_wanted and not isinstance(u[1], str)}, references)
+    core_seeds = {u for u in units if u[0] in core_wanted and not isinstance(u[1], str)}
+    for name in core_ids:
+        if name not in declares:
+            raise ValueError(name)
+        core_seeds.add(declares[name])
+    safe.core = _closure(safe, core_seeds, references)
     wanted = RECOVERY_COMPONENTS | core_wanted | set(keep_components)
     seeds = {u for u in units if (u[0] in wanted and not isinstance(u[1], str)) or safe.in_include(units[u])}
     for name in keep_ids:
