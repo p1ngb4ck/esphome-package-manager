@@ -222,7 +222,7 @@ Each `pr/` branch holds one part of this topic on top of upstream and says in it
 | `pr/core-undoable-registrations` | upstream only |
 | `pr/esp32-camera-packages` | `pr/package-manager` |
 | `pr/esp32-hosted-packages` | `pr/package-manager` |
-| `pr/esp32-packages` | `pr/build-packages`, `pr/storage-packages` |
+| `pr/esp32-packages` | `pr/package-manager` |
 | `pr/esphome-packages` | `pr/package-manager` |
 | `pr/ethernet-packages` | `pr/package-manager` |
 | `pr/firmware-update-packages` | `pr/package-manager` |
@@ -236,7 +236,7 @@ Each `pr/` branch holds one part of this topic on top of upstream and says in it
 | `pr/nfs-client-packages` | `pr/package-manager` |
 | `pr/ota-packages` | `pr/package-manager` |
 | `pr/package-handler-packages` | `pr/package-manager` |
-| `pr/package-manager` | `pr/build-packages`, `pr/storage-packages` |
+| `pr/package-manager` | `pr/build-packages`, `pr/core-runtime-entities`, `pr/core-safe-mode-tiers`, `pr/core-undoable-registrations`, `pr/storage-packages` |
 | `pr/package-manager-web` | `pr/package-manager` |
 | `pr/preferences-packages` | `pr/package-manager` |
 | `pr/runtime-language-packages` | `pr/package-manager` |
