@@ -289,22 +289,31 @@ bool FileStore::create(const char *path, uint32_t size, Done &&done) {
           }
           this->write_at_(0, reinterpret_cast<const uint8_t *>(&this->heads_[0]), sizeof(StoreHead), [this](bool ok1) {
             static const uint8_t ZERO = 0;
+            static const StoreHead NO_HEAD{};
             if (!ok1) {
               this->finish_closed_(false);
               return;
             }
-            this->write_at_(this->size_ - 1, &ZERO, 1, [this](bool ok2) {
-              this->stream_open_ = false;
-              storage::global_storage_worker->end_write(this->stream_, [this, ok2](storage::StorageError e2) {
-                this->busy_ = false;
-                Done done = std::move(this->done_);
-                this->done_ = nullptr;
-                const bool created = ok2 && e2 == storage::StorageError::STORAGE_ERROR_OK;
-                if (created)
-                  ESP_LOGI(TAG, "Package disk %s created: %" PRIu32 " KB", this->path_, this->size_ / 1024);
-                if (!created || !this->open(this->path_, std::move(done)))
-                  if (done)
-                    done(false);
+            this->heads_[1] = NO_HEAD;
+            this->write_at_(STORE_SECTOR, reinterpret_cast<const uint8_t *>(&NO_HEAD), sizeof(StoreHead),
+                            [this](bool ok_head) {
+              if (!ok_head) {
+                this->finish_closed_(false);
+                return;
+              }
+              this->write_at_(this->size_ - 1, &ZERO, 1, [this](bool ok2) {
+                this->stream_open_ = false;
+                storage::global_storage_worker->end_write(this->stream_, [this, ok2](storage::StorageError e2) {
+                  this->busy_ = false;
+                  Done done = std::move(this->done_);
+                  this->done_ = nullptr;
+                  const bool created = ok2 && e2 == storage::StorageError::STORAGE_ERROR_OK;
+                  if (created)
+                    ESP_LOGI(TAG, "Package disk %s created: %" PRIu32 " KB", this->path_, this->size_ / 1024);
+                  if (!created || !this->open(this->path_, std::move(done)))
+                    if (done)
+                      done(false);
+                });
               });
             });
           });
