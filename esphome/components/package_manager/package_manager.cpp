@@ -19,6 +19,7 @@
 #include <esp_heap_caps.h>
 #include <esp_idf_version.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #ifdef USE_PACKAGE_MANAGER_HTTP
 #include <miniz.h>
@@ -27,6 +28,7 @@
 #include <sdkconfig.h>
 #include <strings.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cctype>
 #include <cinttypes>
@@ -183,12 +185,97 @@ static Package *recording = nullptr;
 static PackageManager *registration_owner{nullptr};
 static TaskHandle_t registration_task{nullptr};
 
+static Mutex call_gate;
+static SemaphoreHandle_t calls_idle{nullptr};
+static std::atomic<uint32_t> calls_running{0};
+static std::atomic<bool> calls_held{false};
+static std::atomic<bool> calls_waiting{false};
+
+static void call_leave() {
+  if (calls_running.fetch_sub(1) == 1 && calls_waiting.load())
+    xSemaphoreGive(calls_idle);
+}
+
+static bool call_enter() {
+  if (xPortInIsrContext() || xTaskGetCurrentTaskHandle() == registration_task)
+    return false;
+  for (;;) {
+    calls_running.fetch_add(1);
+    if (!calls_held.load())
+      return true;
+    call_leave();
+    call_gate.lock();
+    call_gate.unlock();
+  }
+}
+
+static bool calls_hold() {
+  if (!call_gate.try_lock())
+    return false;
+  calls_held.store(true);
+  if (calls_running.load() == 0)
+    return true;
+  calls_held.store(false);
+  call_gate.unlock();
+  return false;
+}
+
+static void calls_hold_wait() {
+  calls_waiting.store(true);
+  for (;;) {
+    call_gate.lock();
+    calls_held.store(true);
+    if (calls_running.load() == 0)
+      break;
+    calls_held.store(false);
+    call_gate.unlock();
+    xSemaphoreTake(calls_idle, portMAX_DELAY);
+  }
+  calls_waiting.store(false);
+}
+
+static void calls_release() {
+  calls_held.store(false);
+  call_gate.unlock();
+}
+
+static bool undo_retries{false};
+static bool undo_refused{false};
+static uint8_t change_depth{0};
+
+static bool change_begin(bool wait) {
+  if (xTaskGetCurrentTaskHandle() != registration_task)
+    return true;
+  if (change_depth == 0 && !calls_hold()) {
+    if (!wait && undo_retries) {
+      undo_refused = true;
+      return false;
+    }
+    calls_hold_wait();
+  }
+  change_depth++;
+  return true;
+}
+
+static void change_end() {
+  if (xTaskGetCurrentTaskHandle() != registration_task)
+    return;
+  if (--change_depth == 0)
+    calls_release();
+}
+
 static void record_registration(RegistrationUndo undo, void *target, void *first, void *second) {
   Package *pkg = nullptr;
-  if (registration_owner != nullptr && xTaskGetCurrentTaskHandle() == registration_task)
-    pkg = registration_owner->code_owner(first);
+  const bool on_loop = registration_owner != nullptr && xTaskGetCurrentTaskHandle() == registration_task;
+  if (on_loop) {
+    pkg = registration_owner->data_owner(second);
+    if (pkg == nullptr)
+      pkg = registration_owner->data_owner(first);
+  }
   if (pkg == nullptr)
     pkg = recording;
+  if (pkg == nullptr && on_loop)
+    pkg = registration_owner->code_owner(first);
   if (pkg == nullptr)
     return;
   if (pkg->registration_count == pkg->registration_capacity) {
@@ -241,6 +328,17 @@ Package *PackageManager::code_owner(const void *address) {
   return nullptr;
 }
 
+Package *PackageManager::data_owner(const void *address) {
+  if (this->packages_ == nullptr || address == nullptr)
+    return nullptr;
+  for (size_t i = 0; i < this->package_count_; i++) {
+    Package *pkg = this->packages_[i];
+    if (pkg != nullptr && !pkg->stopping && pkg->module.owns(address))
+      return pkg;
+  }
+  return nullptr;
+}
+
 static void copy_field(char *dst, size_t len, const char *src) {
   std::strncpy(dst, src, len - 1);
   dst[len - 1] = '\0';
@@ -258,6 +356,13 @@ void PackageManager::setup() {
   registration_task = xTaskGetCurrentTaskHandle();
   registration_hook = record_registration;
   registration_target_gone = forget_registration_target;
+  calls_idle = xSemaphoreCreateBinary();
+  if (calls_idle != nullptr) {
+    callback_call_enter = call_enter;
+    callback_call_leave = call_leave;
+    callback_change_begin = change_begin;
+    callback_change_end = change_end;
+  }
   this->restore_load_();
   this->folder_pref_ = global_preferences->make_preference<SavedFolder>(fnv1_hash("package_manager.download_folder"), true);
   SavedFolder saved{};
@@ -291,7 +396,8 @@ void PackageManager::loop() {
         pkg.stop_done = pkg.stop() != 0;
         record_into(nullptr);
       }
-      if (pkg.stop_done && (package_stop_blocked == nullptr || !package_stop_blocked())) {
+      if (pkg.stop_done && (package_stop_blocked == nullptr || !package_stop_blocked()) &&
+          this->undo_registrations_(pkg, true)) {
         pkg.stop_done = false;
         this->finish_stop_(pkg);
       }
@@ -312,11 +418,19 @@ void PackageManager::loop() {
     this->disable_loop();
 }
 
-void PackageManager::undo_registrations_(Package &pkg) {
-  for (uint16_t i = pkg.registration_count; i > 0; i--) {
-    const PackageRegistration &entry = pkg.registrations[i - 1];
+bool PackageManager::undo_registrations_(Package &pkg, bool retry) {
+  undo_retries = retry;
+  while (pkg.registration_count > 0) {
+    const PackageRegistration entry = pkg.registrations[--pkg.registration_count];
+    undo_refused = false;
     entry.undo(entry.target, entry.first, entry.second);
+    if (undo_refused) {
+      pkg.registration_count++;
+      undo_retries = false;
+      return false;
+    }
   }
+  undo_retries = false;
   if (pkg.registrations != nullptr) {
     RAMAllocator<PackageRegistration>(RAMAllocator<PackageRegistration>::ALLOC_EXTERNAL)
         .deallocate(pkg.registrations, pkg.registration_capacity);
@@ -324,6 +438,7 @@ void PackageManager::undo_registrations_(Package &pkg) {
   pkg.registrations = nullptr;
   pkg.registration_count = 0;
   pkg.registration_capacity = 0;
+  return true;
 }
 
 void PackageManager::dump_config() {
@@ -712,7 +827,7 @@ bool PackageManager::start_(Package &pkg) {
   }
   mark_starting(nullptr);
   if (!ok) {
-    this->undo_registrations_(pkg);
+    this->undo_registrations_(pkg, false);
     this->loader_.unload(pkg.module);
     pkg.stop = nullptr;
     pkg.deinit = nullptr;
@@ -837,7 +952,6 @@ void PackageManager::safe_stop_pass_() {
 void PackageManager::finish_stop_(Package &pkg) {
   pkg.stopping = false;
   this->stopping_--;
-  this->undo_registrations_(pkg);
   pkg.deinit();
   if (pkg.loop != nullptr)
     this->running_--;
