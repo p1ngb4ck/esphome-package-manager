@@ -7,4 +7,7 @@ Change of this branch: `package_manager`: build, install, run, stop, remove; rep
 Based on these branches, whose changes it holds and builds on:
 
 - `pr/build-packages`: Build changes around the package build
+- `pr/core-runtime-entities`: Entities, device classes, units, icons added and removed at runtime
+- `pr/core-safe-mode-tiers`: Code generation and startup for one firmware in tiers
+- `pr/core-undoable-registrations`: Everything a package registers can be taken back
 - `pr/storage-packages`: Installs and package disks through the storage worker
