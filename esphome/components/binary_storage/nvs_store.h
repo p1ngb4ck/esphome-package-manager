@@ -47,6 +47,7 @@ class NVSStore : public storage::KeyValueStorage {
   storage::StorageError get(uint32_t key, uint8_t *buf, size_t len, size_t *got) override;
   storage::StorageError set(uint32_t key, const uint8_t *data, size_t len) override;
   storage::StorageError set_batch(const char *ns, const storage::KvItem *items, size_t count) override;
+  storage::StorageError get_batch(const char *ns, storage::KvRead *items, size_t count) override;
   storage::StorageError erase(uint32_t key) override;
   bool has(uint32_t key) override;
   storage::StorageError get_size(uint32_t key, size_t *out) override;

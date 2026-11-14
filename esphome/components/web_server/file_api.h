@@ -76,6 +76,14 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
   void set_enable_list(bool enable) { this->enable_list_ = enable; }
   void set_enable_read(bool enable) { this->enable_read_ = enable; }
   void set_enable_write(bool enable) { this->enable_write_ = enable; }
+  static void set_transfer_chunk(uint32_t bytes) {
+    if (bytes < 4096)
+      bytes = 4096;
+    if (bytes > 1024 * 1024)
+      bytes = 1024 * 1024;
+    transfer_chunk_ = bytes & ~static_cast<uint32_t>(511);
+  }
+  static uint32_t transfer_chunk() { return transfer_chunk_; }
   void set_enable_delete(bool enable) { this->enable_delete_ = enable; }
   void set_enable_mount(bool enable) { this->enable_mount_ = enable; }
   void set_enable_format(bool enable) { this->enable_format_ = enable; }
@@ -210,9 +218,9 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     bool gzip{false};
   };
   static constexpr size_t DL_QUEUE_DEPTH = 4;
-  static constexpr size_t DL_CHUNK = 64 * 1024;
+  static inline uint32_t transfer_chunk_{64 * 1024};
   void pump_download_(DownloadJob *job);
-  void dl_read_start_(storage::StreamHandle stream, uint8_t *buf, size_t *got, storage::StorageError *err);
+  void dl_read_start_(storage::StreamHandle stream, uint8_t *buf, size_t len, size_t *got, storage::StorageError *err);
   // Issues one worker stream call (begin_read/read_chunk/end_read) on the main loop and blocks the
   // transfer task until its completion callback fires. All download file I/O goes through the
   // worker this way -- never a direct storage call.
@@ -251,6 +259,8 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     size_t window_fill{0};
     uint8_t window_index{0};
     bool window_inflight{false};
+    bool window_own{false};
+    size_t window_size{0};
     TaskHandle_t window_task{nullptr};
     storage::StorageError window_result{storage::StorageError::STORAGE_ERROR_OK};
 #endif
@@ -278,8 +288,13 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
     size_t total{0};
     size_t done{0};
     size_t chunk_max{0};
+    uint8_t *own{nullptr};
+    size_t own_size{0};
+    bool on_task{false};
     storage::StorageError result{storage::StorageError::STORAGE_ERROR_OK};
   } flush_{};
+  void pump_flush_();
+  void buffer_release_(uint8_t *own, size_t size);
   uint32_t flush_job_counter_{0};
   // A finished staged-upload flush lives only in the single flush_ slot, which the next upload
   // overwrites. Keep the last few results here so a late /files/job poll still resolves a

@@ -294,6 +294,7 @@ class LvglComponent final : public PollingComponent {
 #ifdef USE_LVGL_HID
   // Keypads whose keys still run their actions while the display is paused.
   void add_hid_keypad(LVHIDKeypadListener *keypad) { this->hid_keypads_.push_back(keypad); }
+  void remove_hid_keypad(LVHIDKeypadListener *keypad) { std::erase(this->hid_keypads_, keypad); }
   /// Takes keys, typed characters and pointer motion while the display is paused, for what shows on
   /// it instead. Keys and characters come from the main loop, pointer motion from wherever its source
   /// reports it. Each returns whether it was taken: navigation keys taken run no action here.

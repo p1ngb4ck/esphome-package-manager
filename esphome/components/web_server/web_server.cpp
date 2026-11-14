@@ -199,6 +199,8 @@ EntityMatchResult UrlMatch::match_entity(EntityBase *entity) const {
   // Internal entities are unreachable by URL unless include_internal is set, as with the native API and MQTT.
   if (!this->include_internal && entity->is_internal())
     return result;
+  if ((global_entity_settings.off(entity) & ENTITY_WEB_OFF) != 0)
+    return result;
 
 #ifdef USE_DEVICES
   Device *entity_device = entity->get_device();
@@ -363,6 +365,14 @@ void DeferredUpdateEventSourceList::on_client_connect_(DeferredUpdateEventSource
       source->try_send_nodefer(group_msg.c_str(), group_msg.size(), "sorting_group");
     }
 #endif
+    for (uint8_t i = 0; i < global_entity_settings.group_count(); i++) {
+      json::JsonBuilder builder;
+      JsonObject root = builder.root();
+      root[ESPHOME_F("name")] = global_entity_settings.group_name(i);
+      root[ESPHOME_F("sorting_weight")] = i;
+      auto group_msg = builder.serialize();
+      source->try_send_nodefer(group_msg.c_str(), group_msg.size(), "sorting_group");
+    }
 
     source->entities_iterator_.begin(ws->include_internal_);
   });
@@ -417,6 +427,7 @@ json::SerializationBuffer<> WebServer::get_config_json() {
 }
 
 void WebServer::setup() {
+  global_entity_settings.load();
   this->base_->init();
 #ifdef USE_ESP32
   App.add_on_entities_changed_callback([this]() { this->defer("relist", [this]() { this->events_.relist(); }); });
@@ -677,7 +688,8 @@ static void set_json_icon_state_value(JsonObject root, EntityBase *obj, ProgmemS
 }
 
 void WebServer::send_state_event_(void *source, const EntityBase *entity, message_generator_t *generator) {
-  if (!entity->is_internal() || this->include_internal_)
+  if ((!entity->is_internal() || this->include_internal_) &&
+      (global_entity_settings.off(entity) & ENTITY_WEB_OFF) == 0)
     this->events_.deferrable_send_state(source, false, generator);
 }
 
@@ -2576,6 +2588,12 @@ void WebServer::handleRequest(AsyncWebServerRequest *request) {
 bool WebServer::isRequestHandlerTrivial() const { return false; }
 
 void WebServer::add_sorting_info_(JsonObject &root, EntityBase *entity) {
+  const uint8_t group = global_entity_settings.web_group(entity);
+  const int index = group != EntitySettings::GROUP_DEFAULT ? global_entity_settings.group_index(group) : -1;
+  if (index >= 0) {
+    root[ESPHOME_F("sorting_group")] = global_entity_settings.group_name(index);
+    return;
+  }
 #ifdef USE_WEBSERVER_SORTING
   if (this->sorting_entities_.contains(entity)) {
     root[ESPHOME_F("sorting_weight")] = this->sorting_entities_[entity].weight;

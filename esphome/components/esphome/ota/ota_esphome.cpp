@@ -21,6 +21,9 @@
 #ifdef USE_LWIP_FAST_SELECT
 #include "esphome/core/lwip_fast_select.h"
 #endif
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+#include "esphome/components/safe_mode/safe_mode.h"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -121,10 +124,6 @@ void ESPHomeOTAComponent::setup() {
   // no wakes fire and loop() falls back to the self-disable safety net.
   esphome_fast_select_set_ota_listener_sock(esphome_lwip_get_sock(this->server_->get_fd()));
 #endif
-
-#ifdef USE_OTA_PARTITIONS
-  ota::get_running_app_position(this->running_app_offset_, this->running_app_size_);
-#endif
 }
 
 void ESPHomeOTAComponent::dump_config() {
@@ -157,14 +156,16 @@ void ESPHomeOTAComponent::dump_config() {
   }
 #endif
 #ifdef USE_OTA_PARTITIONS
-  ESP_LOGCONFIG(TAG,
-                "  Partition access allowed\n"
-                "  Running app:\n"
-                "    Partition address: 0x%" PRIX32 "\n"
-                "    Used size: %zu bytes (0x%zX)",
-                this->running_app_offset_, this->running_app_size_, this->running_app_size_);
-
+  ESP_LOGCONFIG(TAG, "  Partition access allowed");
 #ifdef USE_ESP32
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  if (running != nullptr) {
+    ESP_LOGCONFIG(TAG,
+                  "  Running app:\n"
+                  "    Partition address: 0x%" PRIX32 "\n"
+                  "    Partition size: %" PRIu32 " bytes (0x%" PRIX32 ")",
+                  running->address, running->size, running->size);
+  }
   ESP_LOGCONFIG(TAG,
                 "  Partition table:\n"
                 "    %-12s %-4s %-8s %-10s %-10s",
@@ -426,6 +427,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
         // No password, move directly to data phase. Not a fallthrough: the next
         // case is AUTH_SEND, which would demand a password that is not set.
         this->transition_ota_state_(OTAState::DATA);
+        if (!this->safe_mode_ready_())
+          return;
         this->handle_data_();
         return;
       }
@@ -455,6 +458,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
 #endif
 
     case OTAState::DATA:
+      if (!this->safe_mode_ready_())
+        return;
       this->handle_data_();
       return;
 
@@ -464,6 +469,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
         return;
       }
       this->transition_ota_state_(OTAState::DATA);
+      if (!this->safe_mode_ready_())
+        return;
       this->handle_data_();
       return;
 #endif
@@ -471,6 +478,22 @@ void ESPHomeOTAComponent::handle_handshake_() {
     default:
       break;
   }
+}
+
+bool ESPHomeOTAComponent::safe_mode_ready_() {
+#ifdef USE_SAFE_MODE_OTA_SWITCH
+  auto *safe = safe_mode::global_safe_mode_component;
+  if (safe == nullptr)
+    return true;
+  if (safe->get_level() == safe_mode::LEVEL_NORMAL && !safe->switch_to_safe_mode()) {
+    ESP_LOGW(TAG, "Update refused: %s", safe->get_refusal());
+    this->send_error_and_cleanup_(ota::OTA_RESPONSE_ERROR_UPDATE_BUSY);
+    return false;
+  }
+  return safe->is_safe_ready();
+#else
+  return true;
+#endif
 }
 
 void ESPHomeOTAComponent::handle_data_() {

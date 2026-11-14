@@ -15,6 +15,11 @@
 
 namespace esphome::network {
 
+#ifdef USE_ESP32
+const AddOnInterface *addon_usb_ethernet = nullptr;
+const AddOnInterface *addon_usb_wifi = nullptr;
+#endif
+
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
 ESPHOME_LOG_TAG(TAG, "network");
 
@@ -116,10 +121,14 @@ network::IPAddresses get_ip_addresses() {
       case NetworkInterface::NETWORK_INTERFACE_WIFI:
         return wifi::global_wifi_component->get_ip_addresses();
 #endif
-#ifdef USE_USB_ETHERNET
       case NetworkInterface::NETWORK_INTERFACE_USB_ETHERNET:
-        return usb_ethernet::global_usb_ethernet->get_ip_addresses();
-#endif
+        if (addon_usb_ethernet != nullptr)
+          return addon_usb_ethernet->addresses();
+        break;
+      case NetworkInterface::NETWORK_INTERFACE_USB_WIFI:
+        if (addon_usb_wifi != nullptr)
+          return addon_usb_wifi->addresses();
+        break;
       default:
         break;
     }

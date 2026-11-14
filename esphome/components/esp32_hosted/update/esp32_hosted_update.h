@@ -58,6 +58,10 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   void perform(bool force) override;
   void check() override;
   bool is_busy() const { return this->busy_; }
+#if defined(USE_ESP32_HOSTED_SERIAL) && \
+    (defined(USE_ESP32_HOSTED_HTTP_UPDATE) || defined(USE_ESP32_HOSTED_STORAGE_UPDATE))
+  void perform_serial();
+#endif
 
   void set_method(UpdateMethod method) { this->method_ = method; }
   void set_firmware_sha256(const std::array<uint8_t, 32> &sha256) { this->firmware_sha256_ = sha256; }
@@ -95,6 +99,12 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
     uint8_t boot_subtype;
     uint8_t minimal;
     uint8_t other_valid;
+    uint8_t commands;
+    uint8_t table;
+    uint8_t first;
+    uint8_t error_low;
+    uint8_t error_high;
+    uint8_t revision;
   };
   void read_version_();
   void update_announce_();
@@ -107,20 +117,29 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   void slot_query_(bool install);
   void slot_no_answer_();
   void slot_answered_();
-  bool slot_command_(uint8_t command);
+  bool slot_command_(uint8_t command, uint8_t arg = 0, uint32_t wait_ms = 0);
   bool hosted_restart_();
   bool slot_switch_(bool minimal);
   bool slot_write_();
+  bool offload_offered_() const;
+  bool stock_offered_() const;
+  bool install_with_minimal_();
+  void switch_reset_();
+  void fetch_minimal_();
   static void slot_task_(void *arg);
   bool app_image_ok_() const;
   Trigger<float> progress_trigger_;
 #ifdef USE_ESP32_HOSTED_UPDATE_SAFE_MODE
   safe_mode::SafeModeComponent *safe_mode_{nullptr};
   bool normal_after_flash_{false};
+  bool await_safe_{false};
 #endif
   StaticTask flash_task_;
   SlotState slot_{};
   TaskHandle_t slot_waiter_{nullptr};
+  uint8_t *main_image_{nullptr};
+  uint64_t main_total_{0};
+  bool minimal_first_{false};
   bool slot_install_{false};
   bool slot_return_{false};
   bool hosted_up_{true};
@@ -136,6 +155,7 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   void serial_settings_load_();
   bool serial_log_start_();
   void serial_log_stop_();
+  void serial_log_parked_();
   static void serial_flash_task_(void *arg);
   static void serial_log_task_(void *arg);
   C6Serial serial_;
@@ -144,9 +164,15 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   std::atomic<bool> log_stop_{false};
   std::atomic<bool> log_parked_{false};
   bool serial_enabled_{false};
+  bool serial_route_{false};
+  bool serial_wanted_{false};
   bool log_on_{false};
   bool log_after_flash_{false};
+  bool log_restart_{false};
 #endif
+  void enter_safe_();
+  void safe_install_();
+  void install_failed_(const LogString *what);
   void begin_install_();
   void start_ota_();
   void next_chunk_();
@@ -164,6 +190,16 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   bool parse_manifest_(const std::string &json_str);
   void finish_check_();
   std::string firmware_url_;
+  std::string factory_url_;
+  std::array<uint8_t, 32> factory_sha256_{};
+  bool factory_known_{false};
+  std::string minimal_url_;
+  std::string main_url_;
+  std::array<uint8_t, 32> minimal_sha256_{};
+  std::array<uint8_t, 32> main_sha256_{};
+  bool minimal_known_{false};
+  uint8_t minimal_revision_{0};
+  bool fallback_{false};
 #endif
 #ifdef USE_ESP32_HOSTED_HTTP_UPDATE
   void fetch_manifest_();
@@ -186,12 +222,13 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   storage::PathStorage *open_storage_(const std::string &path, const char **rel, uint64_t *size);
   void close_stream_();
   void storage_check_();
-  void storage_check_done_(bool ok);
+  void storage_check_done_(bool ok, const char *why);
   bool open_storage_read_();
   void read_storage_();
   std::string storage_path_;
   storage::StreamHandle stream_{};
   bool stream_open_{false};
+  bool install_after_check_{false};
 #endif
 #ifdef USE_ESP32_HOSTED_EMBEDDED_UPDATE
   const uint8_t *firmware_data_{nullptr};
@@ -209,6 +246,7 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
   uint32_t last_progress_{0};
   update::UpdateState prev_state_{update::UPDATE_STATE_UNKNOWN};
   bool busy_{false};
+  bool force_{false};
 };
 
 }  // namespace esphome::esp32_hosted

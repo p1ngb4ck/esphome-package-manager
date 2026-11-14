@@ -37,6 +37,9 @@ class C6Serial {
   int rx_pin_{-1};
   int boot_pin_{-1};
   uint32_t baud_rate_{460800};
+  uint8_t open_uart_{0};
+  int open_tx_{-1};
+  int open_rx_{-1};
 };
 
 }

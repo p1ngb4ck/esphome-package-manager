@@ -189,6 +189,7 @@ WebServerFileApi = web_server_ns.class_("WebServerFileApi", cg.Component)
 WebServerRawApi = web_server_ns.class_("WebServerRawApi", cg.Component)
 FileExplorerAssets = web_server_ns.class_("FileExplorerAssets", cg.Component)
 WebServerPackageApi = web_server_ns.class_("WebServerPackageApi", cg.Component)
+WebServerPublishingApi = web_server_ns.class_("WebServerPublishingApi", cg.Component)
 
 sorting_groups = {}
 
@@ -761,6 +762,8 @@ def build_index_html(config: ConfigType) -> str:
             html += "<script src=/file_browser.js></script>"
     if _package_card(config):
         html += "<script src=/packages/card.js></script>"
+    if _publishing_card(config):
+        html += "<script src=/publishing/card.js></script>"
     if config[CONF_JS_URL]:
         html += f'<script src="{config[CONF_JS_URL]}"></script>'
     html += "</body></html>"
@@ -769,6 +772,10 @@ def build_index_html(config: ConfigType) -> str:
 
 def _package_card(config: ConfigType) -> bool:
     return config[CONF_VERSION] == 3 and "package_manager" in CORE.config
+
+
+def _publishing_card(config: ConfigType) -> bool:
+    return config[CONF_VERSION] == 3 and CORE.is_esp32
 
 
 def add_resource_as_progmem(
@@ -1105,6 +1112,17 @@ async def to_code(config: ConfigType) -> None:
         js_path = Path(__file__).parent / "packages_card.js"
         with js_path.open(encoding="utf-8") as js_file:
             add_resource_as_progmem("PACKAGES_JS", js_file.read())
+
+    if _publishing_card(config):
+        cg.add_define("USE_WEBSERVER_PUBLISHING_API")
+        pub_id = ID(f"{var}_publishing_api", is_declaration=True, type=WebServerPublishingApi)
+        CORE.component_ids.add(str(pub_id))
+        pub_var = cg.new_Pvariable(pub_id)
+        await cg.register_component(pub_var, {})
+        cg.add(pub_var.set_web_server_base(paren))
+        js_path = Path(__file__).parent / "publishing_card.js"
+        with js_path.open(encoding="utf-8") as js_file:
+            add_resource_as_progmem("PUBLISHING_JS", js_file.read())
 
 
 def FILTER_SOURCE_FILES() -> list[str]:

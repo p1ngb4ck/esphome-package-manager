@@ -147,7 +147,7 @@ enum MQTTClientState {
 
 class MQTTComponent;
 
-enum PublishWay : uint8_t { PUBLISH_BOTH = 0, PUBLISH_API = 1, PUBLISH_MQTT = 2 };
+enum PublishWay : uint8_t { PUBLISH_BOTH = 0, PUBLISH_API = 1, PUBLISH_MQTT = 2, PUBLISH_NONE = 3 };
 
 class MQTTClientComponent final : public Component {
  public:
@@ -189,7 +189,7 @@ class MQTTClientComponent final : public Component {
   uint16_t publish_count() const { return this->publish_count_; }
   const EntityBase *publish_entity(uint16_t index) const { return this->publish_[index].entity; }
   const char *publish_kind(uint16_t index) const;
-  PublishWay publish_way(uint16_t index) const { return static_cast<PublishWay>(this->publish_[index].way); }
+  PublishWay publish_way(uint16_t index) const { return this->publish_way_of(this->publish_[index].entity); }
   PublishWay publish_way_of(const EntityBase *entity) const;
   bool is_mqtt_only(const EntityBase *entity) const { return this->publish_way_of(entity) == PUBLISH_MQTT; }
   void set_publish_way(uint16_t index, PublishWay way);
@@ -379,17 +379,14 @@ class MQTTClientComponent final : public Component {
   struct PublishEntry {
     const EntityBase *entity;
     MQTTComponent *component;
-    uint8_t way;
-    uint8_t yaml_way;
   };
   void publish_setup_();
-  bool publish_apply_(uint16_t index, PublishWay way);
-  void publish_save_();
+  void publish_changed_(EntityBase *entity);
+  int publish_index_(const EntityBase *entity) const;
   PublishEntry *publish_{nullptr};
   uint16_t *publish_order_{nullptr};
   uint16_t publish_count_{0};
   uint16_t publish_capacity_{0};
-  ESPPreferenceObject publish_pref_;
 
   /// Reconnect to the MQTT broker if not already connected.
   void start_connect_();

@@ -115,13 +115,16 @@ bool C6Serial::open() {
     uart_driver_delete(port);
     return false;
   }
+  this->open_uart_ = this->uart_num_;
+  this->open_tx_ = this->tx_pin_;
+  this->open_rx_ = this->rx_pin_;
   return true;
 }
 
 void C6Serial::close() {
-  uart_driver_delete(static_cast<uart_port_t>(this->uart_num_));
-  gpio_reset_pin(static_cast<gpio_num_t>(this->tx_pin_));
-  gpio_reset_pin(static_cast<gpio_num_t>(this->rx_pin_));
+  uart_driver_delete(static_cast<uart_port_t>(this->open_uart_));
+  gpio_reset_pin(static_cast<gpio_num_t>(this->open_tx_));
+  gpio_reset_pin(static_cast<gpio_num_t>(this->open_rx_));
 }
 
 void C6Serial::enter_bootloader() {

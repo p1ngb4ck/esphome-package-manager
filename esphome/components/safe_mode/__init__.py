@@ -30,6 +30,7 @@ CONF_ON_NORMAL_MODE = "on_normal_mode"
 CONF_KEEP_COMPONENTS = "keep_components"
 CONF_KEEP_IDS = "keep_ids"
 CONF_CORE_COMPONENTS = "core_components"
+CONF_CORE_IDS = "core_ids"
 CONF_WAIT_FOR_USB = "wait_for_usb"
 SAFE_LEVEL = "esphome::safe_mode::global_safe_level"
 KEY_SAFE_SET = "safe_mode_safe_set"
@@ -61,6 +62,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ON_SAFE_MODE): automation.validate_automation({}),
             cv.Optional(CONF_ON_NORMAL_MODE): automation.validate_automation({}),
             cv.Optional(CONF_CORE_COMPONENTS, default=[]): cv.ensure_list(cv.string_strict),
+            cv.Optional(CONF_CORE_IDS, default=[]): cv.ensure_list(cv.string_strict),
             cv.Optional(CONF_KEEP_COMPONENTS, default=[]): cv.ensure_list(cv.string_strict),
             cv.Optional(CONF_KEEP_IDS, default=[]): cv.ensure_list(cv.string_strict),
             cv.Optional(CONF_INCLUDES, default=[]): cv.ensure_list(cv.file_),
@@ -92,9 +94,10 @@ def _compute(full_config, config: ConfigType) -> None:
             config[CONF_KEEP_COMPONENTS],
             config[CONF_KEEP_IDS],
             {str(path.resolve()) for path in config[CONF_INCLUDES]},
+            config[CONF_CORE_IDS],
         )
     except ValueError as err:
-        raise cv.Invalid(f"{CONF_KEEP_IDS}: '{err}' is not declared in this configuration") from err
+        raise cv.Invalid(f"{CONF_KEEP_IDS} / {CONF_CORE_IDS}: '{err}' is not declared in this configuration") from err
     CORE.data[KEY_SAFE_SET] = safe
     CORE.data[KEY_CODEGEN_SPLIT] = (
         functools.partial(safe_set.classify, safe),

@@ -60,12 +60,12 @@ template<typename F> static void each_name(const char *list, F &&fn) {
   const char *p = list;
   while (*p != '\0') {
     size_t n = 0;
-    for (; *p != '\0' && *p != ','; p++) {
+    for (; *p != '\0' && *p != ',' && *p != ';' && *p != '|'; p++) {
       if (n + 1 < sizeof(name))
         name[n++] = *p;
     }
     name[n] = '\0';
-    if (*p == ',')
+    if (*p != '\0')
       p++;
     if (n > 0)
       fn(static_cast<const char *>(name));
@@ -115,9 +115,56 @@ void PackageManager::dump_info(const std::string &name, JsonObject root) {
     e["depends"] = p.depends;
     e["description"] = p.description;
     e["sha256"] = p.has_sha256 != 0;
+    if (p.features != nullptr)
+      e["features"] = p.features;
   });
 #endif
   root["known"] = known;
+}
+
+void PackageManager::dump_features(const std::string &name, JsonObject root) {
+  root["name"] = name;
+  std::string definition;
+  std::string selection;
+  root["known"] = this->features_text(name, definition, selection);
+  root["selection"] = selection;
+  const char *selected = selection.empty() ? nullptr : selection.c_str();
+  const std::string prefer = selection_prefer(selected);
+  JsonArray list = root["features"].to<JsonArray>();
+  each_feature(definition.c_str(), [&](const PackageFeature &feature) {
+    JsonObject e = list.add<JsonObject>();
+    e["id"] = std::string(feature.id, feature.id_len);
+    e["title"] = std::string(feature.title, feature.title_len);
+    e["default"] = feature.on;
+    e["selected"] = feature_active(definition.c_str(), feature, selected);
+    const std::string depends(feature.depends, feature.depends_len);
+    e["depends"] = depends;
+    e["requires"] = std::string(feature.needs, feature.needs_len);
+#ifdef USE_PACKAGE_MANAGER_HTTP
+    bool unavailable = false;
+    e["install"] = this->plan_install(depends, prefer, &unavailable);
+    e["unavailable"] = unavailable;
+#endif
+    return true;
+  });
+#ifdef USE_PACKAGE_MANAGER_HTTP
+  JsonArray any = root["any"].to<JsonArray>();
+  this->for_each_available([&](const AvailablePackage &p, const Repository &) {
+    if (name != p.name)
+      return;
+    each_group(p.depends, std::strlen(p.depends), [&](const char *group, size_t len, bool) {
+      if (std::memchr(group, '|', len) == nullptr)
+        return true;
+      const std::string choices(group, len);
+      JsonObject e = any.add<JsonObject>();
+      e["choices"] = choices;
+      bool unavailable = false;
+      e["install"] = this->plan_install(choices, prefer, &unavailable);
+      e["unavailable"] = unavailable;
+      return true;
+    });
+  });
+#endif
 }
 
 void PackageManager::dump_find(const std::string &query, JsonObject root) {
@@ -237,6 +284,7 @@ void PackageManager::dump_available(JsonObject root) {
     e["abi"] = p.abi;
     e["depends"] = p.depends;
     e["description"] = p.description;
+    e["features"] = p.features != nullptr;
     const char *installed = "";
     this->for_each([&installed, &p](const Package &i) {
       if (std::strncmp(i.name, p.name, sizeof(i.name)) == 0)

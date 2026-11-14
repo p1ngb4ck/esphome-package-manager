@@ -486,7 +486,11 @@ storage::StorageError SdStorageBase::open(const char *path, storage::FileHandle 
 
   FILE *f = fopen(h->path_buf, fmode);
   if (f == nullptr) {
-    ESP_LOGE(TAG_BASE, "fopen %s: errno %d", h->path_buf, errno);
+    if (errno == ENOENT) {
+      ESP_LOGD(TAG_BASE, "fopen %s: not there", h->path_buf);
+    } else {
+      ESP_LOGE(TAG_BASE, "fopen %s: errno %d", h->path_buf, errno);
+    }
     return storage::error_from_errno(errno, mode != storage::OpenMode::OPEN_MODE_READ);
   }
 
