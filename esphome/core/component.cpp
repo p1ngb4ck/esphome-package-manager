@@ -421,6 +421,19 @@ void PollingComponent::stop_poller() {
   this->cancel_interval(InternalSchedulerID::POLLING_UPDATE);
 }
 
+bool PollingComponent::safe_mode_suspend() {
+  if (this->cancel_interval(InternalSchedulerID::POLLING_UPDATE))
+    this->component_state_ |= COMPONENT_POLLER_SUSPENDED;
+  return true;
+}
+
+void PollingComponent::safe_mode_resume() {
+  if ((this->component_state_ & COMPONENT_POLLER_SUSPENDED) == 0)
+    return;
+  this->component_state_ &= ~COMPONENT_POLLER_SUSPENDED;
+  this->start_poller();
+}
+
 uint32_t PollingComponent::get_update_interval() const { return this->update_interval_; }
 
 #ifdef USE_RUNTIME_STATS

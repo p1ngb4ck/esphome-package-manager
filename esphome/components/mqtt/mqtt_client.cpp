@@ -9,6 +9,7 @@
 #include "esphome/components/network/util.h"
 #include "esphome/core/application.h"
 #include "esphome/core/entity_base.h"
+#include "esphome/core/entity_settings.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/core/progmem.h"
@@ -527,6 +528,8 @@ bool MQTTClientComponent::publish_grow_() {
   return true;
 }
 
+static constexpr uint8_t PUBLISH_OFF[] = {0, ENTITY_MQTT_OFF, ENTITY_API_OFF, ENTITY_API_OFF | ENTITY_MQTT_OFF};
+
 void MQTTClientComponent::publish_sort_() {
   const std::less<const EntityBase *> less;
   std::sort(this->publish_order_, this->publish_order_ + this->publish_count_, [this, &less](uint16_t a, uint16_t b) {
@@ -537,10 +540,11 @@ void MQTTClientComponent::publish_sort_() {
 void MQTTClientComponent::add_publish_entry(const EntityBase *entity, MQTTComponent *component, PublishWay way) {
   if (this->publish_count_ >= this->publish_capacity_ && !this->publish_grow_())
     return;
-  this->publish_[this->publish_count_] = {entity, component, way, way};
+  this->publish_[this->publish_count_] = {entity, component};
   this->publish_order_[this->publish_count_] = this->publish_count_;
   this->publish_count_++;
-  component->set_publish_off(way == PUBLISH_API);
+  global_entity_settings.set_default(const_cast<EntityBase *>(entity), PUBLISH_OFF[way]);
+  component->set_publish_off((entity->get_publish_off() & ENTITY_MQTT_OFF) != 0);
   if (App.is_setup_complete())
     this->publish_sort_();
   note_registration(&MQTTClientComponent::remove_publish_entry_, this, const_cast<EntityBase *>(entity), nullptr);
@@ -564,7 +568,7 @@ const char *MQTTClientComponent::publish_kind(uint16_t index) const {
   return this->publish_[index].component->component_type();
 }
 
-PublishWay MQTTClientComponent::publish_way_of(const EntityBase *entity) const {
+int MQTTClientComponent::publish_index_(const EntityBase *entity) const {
   const std::less<const EntityBase *> less;
   uint16_t low = 0;
   uint16_t high = this->publish_count_;
@@ -577,14 +581,25 @@ PublishWay MQTTClientComponent::publish_way_of(const EntityBase *entity) const {
     }
   }
   if (low < this->publish_count_ && this->publish_[this->publish_order_[low]].entity == entity)
-    return static_cast<PublishWay>(this->publish_[this->publish_order_[low]].way);
-  return PUBLISH_BOTH;
+    return this->publish_order_[low];
+  return -1;
 }
 
-struct __attribute__((packed)) PublishSaved {
-  uint32_t key;
-  uint8_t way;
-};
+PublishWay MQTTClientComponent::publish_way_of(const EntityBase *entity) const {
+  return static_cast<PublishWay>(PUBLISH_OFF[entity->get_publish_off()]);
+}
+
+void MQTTClientComponent::publish_changed_(EntityBase *entity) {
+  int index = this->publish_index_(entity);
+  if (index < 0) {
+    for (uint16_t i = 0; i < this->publish_count_ && index < 0; i++) {
+      if (this->publish_[i].entity == entity)
+        index = i;
+    }
+  }
+  if (index >= 0)
+    this->publish_[index].component->set_publish_off((entity->get_publish_off() & ENTITY_MQTT_OFF) != 0);
+}
 
 static uint32_t publish_key(const EntityBase *entity) {
 #ifdef USE_DEVICES
@@ -594,77 +609,65 @@ static uint32_t publish_key(const EntityBase *entity) {
 #endif
 }
 
+struct __attribute__((packed)) PublishSavedOld {
+  uint32_t key;
+  uint8_t way;
+};
+
 void MQTTClientComponent::publish_setup_() {
-  if (this->publish_count_ == 0)
-    return;
-  this->publish_sort_();
-  this->publish_pref_ = global_preferences->make_preference(this->publish_count_ * sizeof(PublishSaved),
-                                                            fnv1_hash("mqtt_publish_ways"));
-  RAMAllocator<PublishSaved> allocator(RAMAllocator<PublishSaved>::ALLOC_EXTERNAL);
-  PublishSaved *saved = allocator.allocate(this->publish_count_);
-  if (saved == nullptr)
-    return;
-  if (this->publish_pref_.load(reinterpret_cast<uint8_t *>(saved), this->publish_count_ * sizeof(PublishSaved))) {
-    for (uint16_t s = 0; s < this->publish_count_; s++) {
-      if (saved[s].key == 0 || saved[s].way > PUBLISH_MQTT)
-        continue;
-      for (uint16_t i = 0; i < this->publish_count_; i++) {
-        if (publish_key(this->publish_[i].entity) == saved[s].key) {
-          this->publish_apply_(i, static_cast<PublishWay>(saved[s].way));
-          break;
+  if (this->publish_count_ != 0)
+    this->publish_sort_();
+  global_entity_settings.load();
+  if (!global_entity_settings.has_saved() && this->publish_count_ != 0) {
+    RAMAllocator<PublishSavedOld> allocator(RAMAllocator<PublishSavedOld>::ALLOC_EXTERNAL);
+    PublishSavedOld *old = allocator.allocate(this->publish_count_);
+    if (old != nullptr) {
+      const size_t size = this->publish_count_ * sizeof(PublishSavedOld);
+      bool migrated = false;
+      if (global_preferences->make_preference(size, fnv1_hash("mqtt_publish_ways"))
+              .load(reinterpret_cast<uint8_t *>(old), size)) {
+        for (uint16_t s = 0; s < this->publish_count_; s++) {
+          if (old[s].key == 0 || old[s].way > PUBLISH_MQTT)
+            continue;
+          for (uint16_t i = 0; i < this->publish_count_; i++) {
+            if (publish_key(this->publish_[i].entity) == old[s].key) {
+              global_entity_settings.set_off(const_cast<EntityBase *>(this->publish_[i].entity),
+                                             PUBLISH_OFF[old[s].way], false);
+              migrated = true;
+              break;
+            }
+          }
         }
       }
+      allocator.deallocate(old, this->publish_count_);
+      if (migrated)
+        global_entity_settings.save();
     }
   }
-  allocator.deallocate(saved, this->publish_count_);
-}
-
-bool MQTTClientComponent::publish_apply_(uint16_t index, PublishWay way) {
-  PublishEntry &entry = this->publish_[index];
-  const bool api_changed = (entry.way == PUBLISH_MQTT) != (way == PUBLISH_MQTT);
-  entry.way = way;
-  entry.component->set_publish_off(way == PUBLISH_API);
-  return api_changed;
-}
-
-void MQTTClientComponent::publish_save_() {
-  RAMAllocator<PublishSaved> allocator(RAMAllocator<PublishSaved>::ALLOC_EXTERNAL);
-  PublishSaved *saved = allocator.allocate(this->publish_count_);
-  if (saved == nullptr)
-    return;
   for (uint16_t i = 0; i < this->publish_count_; i++) {
     const PublishEntry &entry = this->publish_[i];
-    saved[i].key = entry.way != entry.yaml_way ? publish_key(entry.entity) : 0;
-    saved[i].way = entry.way;
+    entry.component->set_publish_off((entry.entity->get_publish_off() & ENTITY_MQTT_OFF) != 0);
   }
-  this->publish_pref_.save(reinterpret_cast<const uint8_t *>(saved), this->publish_count_ * sizeof(PublishSaved));
-  allocator.deallocate(saved, this->publish_count_);
+  global_entity_settings.add_on_change_callback([this](EntityBase *entity) { this->publish_changed_(entity); });
 }
 
 void MQTTClientComponent::set_publish_way(uint16_t index, PublishWay way) {
-  if (index >= this->publish_count_ || way > PUBLISH_MQTT || this->publish_[index].way == way)
+  if (index >= this->publish_count_ || way > PUBLISH_NONE)
     return;
-  const bool api_changed = this->publish_apply_(index, way);
-  this->publish_save_();
-#ifdef USE_API
-  if (api_changed && api::global_api_server != nullptr)
-    api::global_api_server->relist_clients();
-#endif
+  auto *entity = const_cast<EntityBase *>(this->publish_[index].entity);
+  const uint8_t web = global_entity_settings.off(entity) & ENTITY_WEB_OFF;
+  global_entity_settings.set_off(entity, PUBLISH_OFF[way] | web);
 }
 
 void MQTTClientComponent::set_publish_way_all(PublishWay way) {
-  if (way > PUBLISH_MQTT)
+  if (way > PUBLISH_NONE)
     return;
-  bool api_changed = false;
   for (uint16_t i = 0; i < this->publish_count_; i++) {
-    if (this->publish_[i].way != way)
-      api_changed |= this->publish_apply_(i, way);
+    auto *entity = const_cast<EntityBase *>(this->publish_[i].entity);
+    const uint8_t web = global_entity_settings.off(entity) & ENTITY_WEB_OFF;
+    global_entity_settings.set_off(entity, PUBLISH_OFF[way] | web, false);
   }
-  this->publish_save_();
-#ifdef USE_API
-  if (api_changed && api::global_api_server != nullptr)
-    api::global_api_server->relist_clients();
-#endif
+  global_entity_settings.save();
 }
 
 void MQTTClientComponent::loop() {

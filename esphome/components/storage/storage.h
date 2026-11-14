@@ -285,6 +285,13 @@ struct KvItem {
   const char *value;
 };
 
+struct KvRead {
+  const char *key;
+  char *out;
+  size_t cap;
+  size_t len;
+};
+
 // Opaque blobs addressed by a 32-bit key, NOT by offset or path. A sibling of RawStorage, not a
 // subclass -- byte-addressed read()/write() do not apply, and modelling it as RawStorage would be an
 // is-a lie. Boot-guaranteed like RawStorage: no MountableStorage, registers once for the node's
@@ -306,6 +313,10 @@ class KeyValueStorage : public Storage {
   virtual StorageError set(uint32_t key, const uint8_t *data, size_t len) = 0;
 
   virtual StorageError set_batch(const char *ns, const KvItem *items, size_t count) {
+    return StorageError::STORAGE_ERROR_NOT_SUPPORTED;
+  }
+
+  virtual StorageError get_batch(const char *ns, KvRead *items, size_t count) {
     return StorageError::STORAGE_ERROR_NOT_SUPPORTED;
   }
 
