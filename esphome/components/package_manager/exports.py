@@ -42,6 +42,9 @@ def define_lines() -> list[str]:
     return sorted(define.as_macro for define in CORE.defines)
 
 
+PACKAGE_DISABLED_OPTIONS = ("CONFIG_CAM_CTLR_", "CONFIG_ESP_VIDEO_")
+
+
 def sdkconfig_raw() -> dict[str, Any]:
     return dict(sorted(CORE.data[KEY_ESP32][KEY_SDKCONFIG_OPTIONS].items()))
 
@@ -75,7 +78,11 @@ def mbedtls_requirements() -> list[str]:
 
 def properties() -> dict[str, Any]:
     return {
-        "sdkconfig": {key: value for key, value in sdkconfig_raw().items() if value is not False},
+        "sdkconfig": {
+            key: value
+            for key, value in sdkconfig_raw().items()
+            if value is not False or key.startswith(PACKAGE_DISABLED_OPTIONS)
+        },
         "idf_components": idf_component_entries(),
         "mbedtls": mbedtls_requirements(),
     }

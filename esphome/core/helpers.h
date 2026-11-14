@@ -2086,6 +2086,11 @@ inline void note_registration(RegistrationUndo undo, void *target, void *first, 
   if (registration_hook != nullptr)
     registration_hook(undo, target, first, second);
 }
+extern void (*registration_target_gone)(void *target);
+inline void note_registration_target_gone(void *target) {
+  if (registration_target_gone != nullptr)
+    registration_target_gone(target);
+}
 
 /// Grow a CallbackManager's backing array to exactly size+1. Defined in helpers.cpp.
 void *callback_manager_grow(void *data, uint16_t size, uint16_t &capacity, size_t elem_size);
@@ -2109,7 +2114,10 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
 
  public:
   CallbackManager() = default;
-  ~CallbackManager() { ::operator delete(this->data_); }
+  ~CallbackManager() {
+    note_registration_target_gone(this);
+    ::operator delete(this->data_);
+  }
 
   // Non-copyable (would alias data_), movable (for std::map support)
   CallbackManager(const CallbackManager &) = delete;
@@ -2189,6 +2197,7 @@ template<size_t N, typename... X> class StaticCallbackManager;
 
 template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
  public:
+  ~StaticCallbackManager() { note_registration_target_gone(this); }
   /// Add any callable. Small trivially-copyable callables (like [this] lambdas)
   /// are stored inline without heap allocation.
   template<typename F> void add(F &&callback) { this->add_(Callback<void(Ts...)>::create(std::forward<F>(callback))); }

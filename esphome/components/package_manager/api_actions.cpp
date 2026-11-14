@@ -22,6 +22,8 @@ static constexpr ApiActionStrings<1> FILES_STRINGS("package_files", {"name"});
 static constexpr ApiActionStrings<1> OPTIONS_STRINGS("package_options", {"name"});
 static constexpr ApiActionStrings<1> FOLDER_STRINGS("package_download_folder", {"folder"});
 static constexpr ApiActionStrings<3> OPTION_SET_STRINGS("package_option_set", {"name", "path", "value"});
+static constexpr ApiActionStrings<1> FEATURES_STRINGS("package_features", {"name"});
+static constexpr ApiActionStrings<3> FEATURES_SET_STRINGS("package_features_set", {"name", "features", "prefer"});
 static constexpr ApiActionStrings<1> DEPENDS_STRINGS("package_depends", {"name"});
 static constexpr ApiActionStrings<1> WHATDEPENDS_STRINGS("package_whatdepends", {"name"});
 static constexpr ApiActionStrings<1> WHATDEPENDSREC_STRINGS("package_whatdependsrec", {"name"});
@@ -40,6 +42,9 @@ static constexpr ApiActionStrings<3> REPO_ADD_STRINGS("package_repo_add", {"name
 static constexpr ApiActionStrings<1> REPO_DELETE_STRINGS("package_repo_delete", {"name"});
 static constexpr ApiActionStrings<2> REPO_ENABLE_STRINGS("package_repo_enable", {"name", "enabled"});
 static constexpr ApiActionStrings<2> DOWNLOAD_STRINGS("package_download", {"name", "folder"});
+static constexpr ApiActionStrings<3> INSTALL_FEATURES_STRINGS("package_install_features",
+                                                              {"name", "features", "prefer"});
+static constexpr ApiActionStrings<1> RESTORE_STRINGS("package_restore", {"names"});
 #endif
 
 void PackageManager::register_api_actions() {
@@ -94,6 +99,14 @@ void PackageManager::register_api_actions() {
       OPTION_SET_STRINGS.table.data(), fnv1_hash("package_option_set"), this,
       +[](PackageManager &pm, std::string name, std::string path, std::string value) {
         return pm.set_option(name, path, value);
+      }));
+  server->register_user_service(new PackageQueryAction(
+      FEATURES_STRINGS.table.data(), fnv1_hash("package_features"), this,
+      +[](PackageManager &pm, const std::string &name, JsonObject root) { pm.dump_features(name, root); }));
+  server->register_user_service(new PackageStatusAction<std::string, std::string, std::string>(
+      FEATURES_SET_STRINGS.table.data(), fnv1_hash("package_features_set"), this,
+      +[](PackageManager &pm, std::string name, std::string features, std::string prefer) {
+        return pm.set_features(name, features, prefer);
       }));
   server->register_user_service(new PackageQueryAction(
       FIND_STRINGS.table.data(), fnv1_hash("package_find"), this,
@@ -152,6 +165,22 @@ void PackageManager::register_api_actions() {
   server->register_user_service(new PackageStatusAction<std::string, std::string>(
       DOWNLOAD_STRINGS.table.data(), fnv1_hash("package_download"), this,
       +[](PackageManager &pm, std::string name, std::string folder) { return pm.download(name, folder); }));
+  server->register_user_service(new PackageStatusAction<std::string, std::string, std::string>(
+      INSTALL_FEATURES_STRINGS.table.data(), fnv1_hash("package_install_features"), this,
+      +[](PackageManager &pm, std::string name, std::string features, std::string prefer) {
+        return pm.install_selected(name, features, prefer);
+      }));
+  server->register_user_service(new PackageStatusAction<std::string>(
+      RESTORE_STRINGS.table.data(), fnv1_hash("package_restore"), this, +[](PackageManager &pm, std::string names) {
+        if (names.empty()) {
+          for (size_t i = 0; i < pm.restore_count(); i++) {
+            if (i > 0)
+              names += ',';
+            names += pm.restore_name(i);
+          }
+        }
+        return pm.restore(names);
+      }));
 #endif
 }
 
