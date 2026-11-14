@@ -296,7 +296,10 @@ void EthernetComponent::setup() {
 #endif
   if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
     // Delay here to allow power to stabilise before Ethernet is initialized.
-    delay(300);  // NOLINT
+    static constexpr uint32_t POWER_STABLE_MS = 300;
+    const uint32_t uptime = millis();
+    if (uptime < POWER_STABLE_MS)
+      delay(POWER_STABLE_MS - uptime);
   }
 
   if (this->enable_on_boot_) {
