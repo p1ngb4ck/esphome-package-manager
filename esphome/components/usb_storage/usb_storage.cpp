@@ -553,7 +553,7 @@ bool USBStorageDevice::scsi_write_(uint32_t lba, const uint8_t *buf, uint32_t co
 
 static constexpr uint32_t SCAN_TIMER_ID = 1;
 static constexpr uint32_t SCAN_STEP_MS = 1000;
-static constexpr uint8_t SCAN_QUIET_STEPS = 15;
+static constexpr uint8_t SCAN_QUIET_STEPS = 3;
 
 void USBStorageClient::setup() {
   usb_host::USBClient::setup();
