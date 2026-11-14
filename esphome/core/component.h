@@ -93,6 +93,7 @@ inline constexpr uint8_t STATUS_LED_WARNING = 0x08;
 inline constexpr uint8_t STATUS_LED_ERROR = 0x10;
 // Component loop override flag uses bit 5 (set at registration time)
 inline constexpr uint8_t COMPONENT_HAS_LOOP = 0x20;
+inline constexpr uint8_t COMPONENT_POLLER_SUSPENDED = 0x80;
 // Bit 6 on Application::app_state_ (ONLY) — set at the end of
 // Application::setup(). Component::status_clear_*_slow_path_() uses this to
 // decide whether to propagate clears to App.app_state_. Never set on a
@@ -195,6 +196,9 @@ class Component {
    */
   virtual void on_powerdown() {}
 
+  virtual bool safe_mode_suspend() { return true; }
+  virtual void safe_mode_resume() {}
+
   uint8_t get_component_state() const { return this->component_state_; }
 
   /** Reset this component back to the construction state to allow setup to run again.
@@ -284,6 +288,13 @@ class Component {
    *       will need to carefully consider all possible race conditions.
    */
   void enable_loop_soon_any_context();
+
+  void enable_pending_loop() {
+    if (this->pending_enable_loop_ && (this->component_state_ & COMPONENT_STATE_MASK) == COMPONENT_STATE_LOOP_DONE) {
+      this->pending_enable_loop_ = false;
+      this->set_component_state_(COMPONENT_STATE_LOOP);
+    }
+  }
 
   bool is_failed() const { return (this->component_state_ & COMPONENT_STATE_MASK) == COMPONENT_STATE_FAILED; }
 
@@ -573,6 +584,9 @@ class PollingComponent : public Component {
 
   // Stop the poller, used for component.suspend
   void stop_poller();
+
+  bool safe_mode_suspend() override;
+  void safe_mode_resume() override;
 
  protected:
   uint32_t update_interval_;

@@ -104,6 +104,8 @@ def _enum_map(validator: Any) -> dict[str, str] | None:
 
 def _walk(schema: Any, conf: dict, prefix: str, var: str | None, pin_list: list[str], options: list[dict],
           outer: str | None = None, parent: str | None = None) -> None:
+    if isinstance(schema, vol.All):
+        schema = next((item for item in schema.validators if isinstance(item, vol.Schema)), None)
     if not isinstance(schema, vol.Schema) or not isinstance(schema.schema, dict):
         return
     if isinstance(conf.get("id"), ID):
