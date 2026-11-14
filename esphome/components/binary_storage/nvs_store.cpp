@@ -136,6 +136,36 @@ storage::StorageError NVSStore::set_batch(const char *ns, const storage::KvItem 
   return err == ESP_OK ? storage::StorageError::STORAGE_ERROR_OK : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
 }
 
+storage::StorageError NVSStore::get_batch(const char *ns, storage::KvRead *items, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    items[i].len = 0;
+    if (items[i].out != nullptr && items[i].cap > 0)
+      items[i].out[0] = '\0';
+  }
+  if (!this->initialized_ && this->ensure_initialized() != storage::StorageError::STORAGE_ERROR_OK)
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
+  nvs_handle_t handle = 0;
+  esp_err_t err = this->partition_label_ != nullptr
+                      ? nvs_open_from_partition(this->partition_label_, ns, NVS_READONLY, &handle)
+                      : nvs_open(ns, NVS_READONLY, &handle);
+  if (err == ESP_ERR_NVS_NOT_FOUND)
+    return storage::StorageError::STORAGE_ERROR_OK;
+  if (err != ESP_OK)
+    return storage::StorageError::STORAGE_ERROR_NOT_READY;
+  for (size_t i = 0; i < count; i++) {
+    if (items[i].key == nullptr || items[i].out == nullptr || items[i].cap == 0)
+      continue;
+    size_t len = items[i].cap;
+    if (nvs_get_str(handle, items[i].key, items[i].out, &len) == ESP_OK && len > 0) {
+      items[i].len = len - 1;
+    } else {
+      items[i].out[0] = '\0';
+    }
+  }
+  nvs_close(handle);
+  return storage::StorageError::STORAGE_ERROR_OK;
+}
+
 storage::StorageError NVSStore::erase(uint32_t key) {
   if (!this->open_())
     return storage::StorageError::STORAGE_ERROR_NOT_READY;
