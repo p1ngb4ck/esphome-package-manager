@@ -19,14 +19,22 @@
 #ifdef USE_OPENTHREAD
 #include "esphome/components/openthread/openthread.h"
 #endif
-#ifdef USE_USB_ETHERNET
-#include "esphome/components/usb_ethernet/usb_ethernet.h"
-#endif
 #ifdef USE_ESP32
 #include "esp_netif.h"
 #endif
 
 namespace esphome::network {
+
+#ifdef USE_ESP32
+struct AddOnInterface {
+  bool (*connected)();
+  bool (*link_up)();
+  esp_netif_t *(*netif)();
+  IPAddresses (*addresses)();
+};
+extern const AddOnInterface *addon_usb_ethernet;
+extern const AddOnInterface *addon_usb_wifi;
+#endif
 
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
 /// Copies the IPv6 addresses of an esp_netif into `addresses[1..]`, warning once when some do not fit.
@@ -56,8 +64,10 @@ ESPHOME_ALWAYS_INLINE inline bool is_connected() {
     return true;
 #endif
 
-#ifdef USE_USB_ETHERNET
-  if (usb_ethernet::global_usb_ethernet != nullptr && usb_ethernet::global_usb_ethernet->is_connected())
+#ifdef USE_ESP32
+  if (addon_usb_ethernet != nullptr && addon_usb_ethernet->connected())
+    return true;
+  if (addon_usb_wifi != nullptr && addon_usb_wifi->connected())
     return true;
 #endif
 

@@ -37,6 +37,7 @@
 #endif
 #include "esphome/core/wake.h"
 #include "esphome/core/entity_includes.h"
+#include "esphome/core/entity_settings.h"
 #include "esphome/core/entity_list.h"
 
 #ifdef USE_RUNTIME_STATS
@@ -121,16 +122,21 @@ class Application {
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
   void register_##singular(type *obj) { \
-    if (this->plural##_.push_back(obj) && this->is_setup_complete()) \
+    if (this->plural##_.push_back(obj) && this->is_setup_complete()) { \
       this->entities_changed_callbacks_.call(); \
+      this->entity_event_callbacks_.call(#singular, obj, true); \
+    } \
   } \
   void register_##singular(type *obj, const char *name, uint32_t object_id_hash, uint32_t entity_fields) { \
     obj->configure_entity_(name, object_id_hash, entity_fields); \
+    entity_settings_registered(obj); \
     this->register_##singular(obj); \
   } \
   void unregister_##singular(type *obj) { \
-    if (this->plural##_.remove(obj)) \
+    if (this->plural##_.remove(obj)) { \
       this->entities_changed_callbacks_.call(); \
+      this->entity_event_callbacks_.call(#singular, obj, false); \
+    } \
   }
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
@@ -228,6 +234,14 @@ class Application {
   uint32_t get_loop_interval() const { return static_cast<uint32_t>(this->loop_interval_); }
 
   void schedule_dump_config() { this->dump_config_at_ = 0; }
+  void hold_boot_dump() { this->boot_dump_held_ = true; }
+  void release_boot_dump() {
+    this->boot_dump_held_ = false;
+    if (this->boot_dump_pending_) {
+      this->boot_dump_pending_ = false;
+      this->schedule_dump_config();
+    }
+  }
   size_t component_count() const { return this->components_.size(); }
   uint32_t setup_done() const { return this->setup_done_; }
   uint32_t setup_done_{0};
@@ -244,7 +258,12 @@ class Application {
   void stop_setup() { this->stop_setup_ = true; }
   void set_setup_skip(int32_t index) { this->setup_skip_ = index; }
   static int32_t last_setup_index();
+  void set_setup_skippable(bool skippable) { this->setup_skippable_ = skippable; }
+  static void adopt_setup_crash();
+  static void clear_setup_skips();
+  bool setup_left_out_(Component *component);
   bool stop_setup_{false};
+  bool setup_skippable_{true};
   int32_t setup_skip_{-1};
 
   /// Minimum interval between real arch_feed_wdt() calls. Sized so the outer
@@ -360,6 +379,9 @@ class Application {
   }
   template<typename F> void add_on_entities_changed_callback(F &&callback) {
     this->entities_changed_callbacks_.add(std::forward<F>(callback));
+  }
+  template<typename F> void add_on_entity_event_callback(F &&callback) {
+    this->entity_event_callbacks_.add(std::forward<F>(callback));
   }
 
 // Helper macro for entity getter method declarations
@@ -565,12 +587,15 @@ class Application {
   uint16_t current_loop_index_{0};             // For safe reentrant modifications during iteration
 
   // 1-byte members (grouped together to minimize padding)
+  bool boot_dump_held_{false};
+  bool boot_dump_pending_{false};
   uint8_t app_state_{0};
   bool name_add_mac_suffix_{false};
   bool in_loop_{false};
   volatile bool has_pending_enable_loop_requests_{false};
 
   LazyCallbackManager<void()> entities_changed_callbacks_;
+  LazyCallbackManager<void(const char *, EntityBase *, bool)> entity_event_callbacks_;
 
   // StaticVectors (largest members - contain actual array data inline)
   StaticVector<Component *, ESPHOME_COMPONENT_COUNT> components_{};
