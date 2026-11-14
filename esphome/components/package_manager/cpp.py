@@ -78,6 +78,23 @@ def replace_identifiers(text: str, replace: Callable[[str], str | None]) -> str:
     return "".join(out)
 
 
+def outside_braces(text: str) -> str:
+    out: list[str] = []
+    depth = 0
+    for part, code in segments(text):
+        if not code:
+            out.append(" ")
+            continue
+        for char in part:
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                out.append(char)
+    return "".join(out)
+
+
 def declaration(text: str) -> re.Match | None:
     if "\n" in text.strip() and "{" in text:
         return None
@@ -98,3 +115,13 @@ def pointer_declaration(text: str, name: str, pointer: str) -> str | None:
         return None
     kind = decl.group("type").replace("PROGMEM", "").strip()
     return f"static {kind} (*{pointer}){decl.group('array')};"
+
+
+def null_declaration(text: str, name: str, target: str) -> str | None:
+    decl = declaration(text)
+    if decl is None or decl.group("name") != name or decl.group("array"):
+        return None
+    kind = decl.group("type").replace("PROGMEM", "").strip()
+    if not kind.replace("const", "").strip().endswith("*"):
+        return None
+    return f"static {kind} {target} = nullptr;"
