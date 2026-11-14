@@ -74,6 +74,7 @@ enum class RequestOp : uint8_t {
   LIST_DIR,
   RAW_WRITE_BUFFER,
   KV_BATCH,
+  KV_READ,
   REMOVE,
   MKDIR,
   RENAME,
@@ -440,6 +441,10 @@ struct StreamRequest {
   // step still sitting in the worker-task queue so a long transfer ahead of it is not mistaken for a
   // vanished client.
   std::atomic<bool> step_started_{false};
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+  std::atomic<TaskHandle_t> direct_waiter{nullptr};
+  storage::StorageError *direct_result{nullptr};
+#endif
 };
 
 // Tags a background-task queue entry so the single shared task can dispatch to either engine's
@@ -568,6 +573,8 @@ class StorageWorker : public PollingComponent {
                                                TransferJob *job_out = nullptr);
   storage::StorageError async_kv_batch(storage::KeyValueStorage *target, const char *ns, const storage::KvItem *items,
                                        size_t count, CompletionCallback &&on_done, TransferJob *job_out = nullptr);
+  storage::StorageError async_kv_read(storage::KeyValueStorage *target, const char *ns, storage::KvRead *items,
+                                      size_t count, CompletionCallback &&on_done, TransferJob *job_out = nullptr);
   storage::StorageError async_remove(storage::PathStorage *target, const char *path, CompletionCallback &&on_done,
                                      TransferJob *job_out = nullptr, bool recursive = true);
   storage::StorageError async_mkdir(storage::PathStorage *target, const char *path, CompletionCallback &&on_done,
@@ -645,6 +652,12 @@ class StorageWorker : public PollingComponent {
   storage::StorageError read_chunk(const StreamHandle &handle, uint8_t *buf, size_t len, size_t *bytes_read,
                                    CompletionCallback &&on_read);
   storage::StorageError end_read(const StreamHandle &handle, CompletionCallback &&on_closed);
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+  storage::StorageError read_chunk_direct(const StreamHandle &handle, uint8_t *buf, size_t len, size_t *bytes_read,
+                                          storage::StorageError *result, TaskHandle_t waiter);
+  storage::StorageError write_chunk_direct(const StreamHandle &handle, const uint8_t *data, size_t len,
+                                           storage::StorageError *result, TaskHandle_t waiter);
+#endif
   storage::StorageError begin_update(storage::PathStorage *storage, const char *path, StreamHandle *out_handle,
                                      CompletionCallback &&on_open);
   storage::StorageError end_update(const StreamHandle &handle, CompletionCallback &&on_closed) {
@@ -704,7 +717,9 @@ class StorageWorker : public PollingComponent {
   // is only taken on the worker task.
   void run_raw_chunk_(TransferRequest &req, bool on_task);
   void run_raw_buffer_chunk_(TransferRequest &req);
-  static bool uses_target_(RequestOp op) { return op == RequestOp::FORMAT || op == RequestOp::KV_BATCH; }
+  static bool uses_target_(RequestOp op) {
+    return op == RequestOp::FORMAT || op == RequestOp::KV_BATCH || op == RequestOp::KV_READ;
+  }
   static bool path_control_(RequestOp op) {
     return op == RequestOp::MOUNT || op == RequestOp::LIST_DIR || op == RequestOp::REMOVE || op == RequestOp::MKDIR ||
            op == RequestOp::RENAME || op == RequestOp::STAT || op == RequestOp::GET_INFO;
@@ -712,6 +727,11 @@ class StorageWorker : public PollingComponent {
   // This engine's streaming buffer, allocated on first use. Returns nullptr (and leaves
   // *size_out untouched) if it cannot be had.
   uint8_t *chunk_buffer_(bool on_task, size_t *size_out);
+#if defined(USE_ESP32) && defined(USE_STORAGE_WORKER_TASK)
+  storage::StorageError chunk_direct_(StreamRequest &req, size_t index, StreamState step, uint8_t *read_buf,
+                                      const uint8_t *write_data, size_t len, size_t *bytes_read,
+                                      storage::StorageError *result, TaskHandle_t waiter);
+#endif
   void check_stalled_();
   uint32_t last_stall_check_ms_{0};
   ProgressListener progress_cb_{nullptr};

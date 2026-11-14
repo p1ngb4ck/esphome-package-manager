@@ -17,13 +17,13 @@ namespace esphome::package_manager {
 enum class SettingsTarget : uint8_t { PREFERENCES };
 
 static constexpr size_t STORE_SECTOR = 0x1000;
-static constexpr uint32_t STORE_MAGIC = 0x50534b32;
+static constexpr uint32_t STORE_MAGIC = 0x50534b33;
 static constexpr uint32_t FIRST_REGION_SECTOR = 2;
 
 struct StoreEntry {
   char name[24];
   char version[16];
-  char depends[60];
+  char depends[92];
   uint32_t abi;
   uint32_t offset;
   uint32_t size;
@@ -36,7 +36,7 @@ struct StoreEntry {
   SettingsTarget settings;
 };
 
-static_assert(sizeof(StoreEntry) == 128, "StoreEntry is the flash index layout");
+static_assert(sizeof(StoreEntry) == 160, "StoreEntry is the flash index layout");
 
 struct StoreHead {
   uint32_t magic;
