@@ -1,5 +1,0 @@
-packages:
-  espectre: !include common.yaml
-
-espectre:
-  csi_capture_profile: lltf
