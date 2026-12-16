@@ -47,11 +47,11 @@ Every option, action and interface: [ALL-OPTIONS.md](ALL-OPTIONS.md).
 
 ## Catalog
 - Components: `package_manager`
-  ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/esphome/components/package_manager)),
+  ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_manager)),
   `package_handler`
-  ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/esphome/components/package_handler));
+  ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_handler));
   package-system hooks in `esphome`, `ota`, `safe_mode`, `http_request`, `script`, `interval`, `esp32_camera`
-  (fork core; options in [ALL-OPTIONS.md](ALL-OPTIONS.md)).
+  (in `components/` beside them; they need the fork's core; options in [ALL-OPTIONS.md](ALL-OPTIONS.md)).
 - Branches: [main][main], [pr/core-runtime-entities][core-runtime-entities],
   [pr/core-undoable-registrations][core-undoable-registrations], [pr/core-safe-mode-tiers][core-safe-mode-tiers],
   [pr/build-packages][build-packages], [pr/storage-packages][storage-packages], [pr/package-manager][pm],
@@ -252,7 +252,7 @@ safe_mode:
 ## Branches
 
 One branch per change, each with a detailed README: open a branch to read what it brings. `main` contains every branch.
-Base: ESPHome `dev` at `a5a75738ad`.
+Base: ESPHome `dev` at `994a87176f`.
 
 ### Foundations
 
@@ -338,8 +338,16 @@ Everyone this project builds on: [ATTRIBUTIONS.md](https://github.com/p1ngb4ck/e
 
 ## Branch structure
 
-Each `pr/` branch holds one part of this topic on top of upstream and says in its `BRANCH.md` what it is based on.
-`main` holds all of them.
+Every branch holds only this topic's components in `components/` (`package_manager`, `package_handler` and the
+package-system hooks named above); the ESPHome core and every other component come from the installed ESPHome or
+from the topic repos named above. Each `pr/` branch holds one part of this topic and says in its `BRANCH.md` what it
+is based on. `main` holds all of them.
+
+The foundations `pr/core-runtime-entities`, `pr/core-undoable-registrations`, `pr/core-safe-mode-tiers`,
+`pr/build-packages` and `pr/storage-packages` change the ESPHome core, the build and `storage`, no component of this
+topic: these branches hold no `components/`; their change is part of the whole install `github://p1ngb4ck/esphome@dev`.
+The same holds for what the `*-packages` branches change in `api`, `mqtt`, `lvgl`, `web_server`, `wifi`, `esp32` and
+the other extended components.
 
 | Branch | Based on |
 |---|---|
