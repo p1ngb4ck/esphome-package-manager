@@ -338,16 +338,20 @@ Everyone this project builds on: [ATTRIBUTIONS.md](https://github.com/p1ngb4ck/e
 
 ## Branch structure
 
-Every branch holds only this topic's components in `components/` (`package_manager`, `package_handler` and the
-package-system hooks named above); the ESPHome core and every other component come from the installed ESPHome or
+Every branch holds only this topic's components in `components/` (`package_manager`, `package_handler`, the
+package-system hooks named above and the components with the package system's parts named below); the ESPHome core and every other component come from the installed ESPHome or
 from the topic repos named above. Each `pr/` branch holds one part of this topic and says in its `BRANCH.md` what it
 is based on. `main` holds all of them.
 
 The foundations `pr/core-runtime-entities`, `pr/core-undoable-registrations`, `pr/core-safe-mode-tiers`,
 `pr/build-packages` and `pr/storage-packages` change the ESPHome core, the build and `storage`, no component of this
 topic: these branches hold no `components/`; their change is part of the whole install `github://p1ngb4ck/esphome@dev`.
-The same holds for what the `*-packages` branches change in `api`, `mqtt`, `lvgl`, `web_server`, `wifi`, `esp32` and
-the other extended components.
+
+The package system's parts in other topics' components (unload registrations and hooks) belong to this topic, so this
+repository carries those components whole: `api`, `camera`, `esp32_camera`, `ethernet`, `lvgl`, `mipi_csi`, `mqtt`,
+`network`, `usb_uvc`, `web_server` and `wifi`, each in the state of `github://p1ngb4ck/esphome@dev` plus the package
+system's part. Take these components from this repository (not from their owner topics) when the package system is
+used; `main` holds all of them, each `*-packages` branch the component it names.
 
 | Branch | Based on |
 |---|---|
