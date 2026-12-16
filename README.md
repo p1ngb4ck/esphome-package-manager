@@ -16,6 +16,13 @@ no longer exists.
   remove and the restart after an update are refused with an INFO line, and the package index changes only after a
   stop has succeeded.
 
+## Files
+
+This branch changes the ESPHome core, not a component of the topic. It holds the changed core files on upstream
+`dev` 994a87176f: `esphome/core/helpers.h`, `esphome/core/helpers.cpp`, `esphome/core/scheduler.h`,
+`esphome/core/scheduler.cpp`. `external_components` loads components only, so these files replace the installed
+core's files of the same paths.
+
 ## Options
 
 None. Outside package code the hook is a null pointer and nothing is noted.
