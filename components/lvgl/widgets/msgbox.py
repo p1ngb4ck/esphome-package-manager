@@ -36,6 +36,7 @@ from . import (
     add_widgets,
     lvgl_unit,
     set_obj_properties,
+    widget_depth,
     widget_to_code,
 )
 from .button import button_spec, lv_button_t
@@ -63,6 +64,10 @@ class FooterButtonType(WidgetType):
             CONF_BUTTON, lv_button_t, (CONF_MAIN,), TEXT_SCHEMA, is_mock=True
         )
 
+    def internal_depth(self, config: dict) -> int:
+        # LVGL adds a label for the text
+        return 1
+
     async def obj_creator(self, parent: MockObjClass, config: dict):
         return lv_expr.msgbox_add_footer_button(parent, config[CONF_TEXT])
 
@@ -83,6 +88,10 @@ class HeaderButtonType(WidgetType):
             ),
             is_mock=True,
         )
+
+    def internal_depth(self, config: dict) -> int:
+        # LVGL adds an image for the source
+        return 1
 
     async def obj_creator(self, parent: MockObjClass, config: dict):
         return lv_expr.msgbox_add_header_button(
@@ -175,6 +184,24 @@ async def msgbox_to_code(top_layer, conf):
         lv_obj.add_event_cb(
             outer, await close_action.get_lambda(), LV_EVENT.CLICKED, nullptr
         )
+
+
+def msgbox_depth(config: dict) -> int:
+    """Return the number of LVGL objects on the longest path down from the top layer to a message box's content."""
+    # The message box holds a header with the title label and a content object with the body label
+    depth = max(widget_depth(obj_spec, config), 3)
+    if config[CONF_CLOSE_BUTTON]:
+        # The close button in the header holds an image
+        depth = max(depth, 4)
+    for key, spec in (
+        (CONF_BUTTONS, footer_button_spec),
+        (CONF_HEADER_BUTTONS, header_button_spec),
+    ):
+        for button in config.get(key, ()):
+            # Buttons are in the message box's footer or header object
+            depth = max(depth, 2 + widget_depth(spec, button))
+    # The top layer holds the full screen outer object, which holds the message box
+    return 2 + depth
 
 
 async def msgboxes_to_code(lv_component, config):
