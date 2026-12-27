@@ -1,8 +1,8 @@
 diff --git a/esphome/components/usb_uart/__init__.py b/esphome/components/usb_uart/__init__.py
-index 8aaac9e7d34a5d270dda2011f01f80ad484a11d9..c78eed833de345a239dc0585c05edb0abaea239a 100644
+index 96680a63218412d0a5b527a2b3875985037518ff..c2ff70bf88bf8e47eec6311c8006839643097c6d 100644
 --- a/esphome/components/usb_uart/__init__.py
 +++ b/esphome/components/usb_uart/__init__.py
-@@ -13,6 +13,7 @@ from esphome.components.uart import (
+@@ -18,6 +18,7 @@ from esphome.components.uart import (
      UARTComponent,
      UARTParityOptions,
      mark_unclocked,
@@ -10,7 +10,7 @@ index 8aaac9e7d34a5d270dda2011f01f80ad484a11d9..c78eed833de345a239dc0585c05edb0a
      restore_line_settings,
  )
  from esphome.components.usb_host import (
-@@ -428,6 +429,7 @@ FINAL_VALIDATE_SCHEMA = _final_validate
+@@ -445,6 +446,7 @@ FINAL_VALIDATE_SCHEMA = _final_validate
  
  
  async def to_code(config: ConfigType) -> None:
@@ -19,7 +19,7 @@ index 8aaac9e7d34a5d270dda2011f01f80ad484a11d9..c78eed833de345a239dc0585c05edb0a
      # The output chunk pool/queue are compile-time-sized templates shared by all channel
      # instances. Add one extra slot because LockFreeQueue<T,N> is a ring buffer that wastes
 diff --git a/esphome/components/usb_uart/usb_uart.cpp b/esphome/components/usb_uart/usb_uart.cpp
-index 614c21da7710c406c807dba88b44710527b5960b..0e0589ccbf0a3160cfd76175d5be744cbdcf92c1 100644
+index 15ff97900a19c956cd4f53282f91fbe2a070211a..2e4cd5048d0095702dc72df5695962df2ae87793 100644
 --- a/esphome/components/usb_uart/usb_uart.cpp
 +++ b/esphome/components/usb_uart/usb_uart.cpp
 @@ -1032,6 +1032,40 @@ USBUartClient::USBUartClient(uint16_t vid, uint16_t pid) : usb_host::USBClient(v
@@ -63,7 +63,7 @@ index 614c21da7710c406c807dba88b44710527b5960b..0e0589ccbf0a3160cfd76175d5be744c
  }
  
  void USBUartClient::loop() {
-@@ -1116,6 +1150,7 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
+@@ -1127,6 +1161,7 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
      return;
    }
    USBUartComponent *adapter = factory(this, &dev);
@@ -71,18 +71,41 @@ index 614c21da7710c406c807dba88b44710527b5960b..0e0589ccbf0a3160cfd76175d5be744c
    if (entry != nullptr) {
      for (auto *channel : entry->channels) {
        channel->set_parent(adapter);
-@@ -1138,6 +1173,18 @@ void USBUartClient::report_channel_(USBUartChannelBase *channel) {
+@@ -1143,12 +1178,41 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
+   this->read_next_interface_string_();
+ }
+ 
++#ifdef USE_PACKAGE_MANAGER
++static constexpr size_t PORT_NAME_SERIAL_LENGTH = 32;
++#endif
++
+ void USBUartClient::report_channel_(USBUartChannelBase *channel) {
+   const bool string_pending =
+       channel == this->string_channel_ || (!channel->description_read_ && channel->cdc_dev_.in_ep != nullptr);
    if (channel->device_reported_ || !channel->init_done_ || !channel->is_connected() || string_pending)
      return;
    channel->device_reported_ = true;
 +#ifdef USE_PACKAGE_MANAGER
 +  const USBUartComponent *adapter = channel->get_parent();
 +  if (adapter->own_channels_) {
-+    const int length = snprintf(channel->port_name_, sizeof(channel->port_name_), "usb_%04x_%04x_%u", adapter->vid_,
-+                                adapter->pid_, channel->get_interface_number());
++    char *name = channel->port_name_;
++    constexpr size_t size = sizeof(channel->port_name_);
++    size_t length = snprintf(name, size, "usb_%04x_%04x_", adapter->vid_, adapter->pid_);
++    usb_host::UsbDeviceInfo info{};
++    channel->get_device_info(info);
++    const size_t serial_length = strlen(info.serial_number);
++    if (serial_length != 0) {
++      // The end of a long one, where the devices differ
++      const size_t skip = serial_length > PORT_NAME_SERIAL_LENGTH ? serial_length - PORT_NAME_SERIAL_LENGTH : 0;
++      length += snprintf(name + length, size - length, "%s_", info.serial_number + skip);
++    }
++    length += snprintf(name + length, size - length, "%u", channel->get_interface_number());
 +    // All ports of a multiplexed adapter are on one interface
 +    if (adapter->type_ == UartType::CH934X)
-+      snprintf(channel->port_name_ + length, sizeof(channel->port_name_) - length, "_%u", channel->get_port_number());
++      length += snprintf(name + length, size - length, "_%u", channel->get_port_number());
++    // Two of a type without a serial number
++    for (uint8_t n = 2; n < 10 && package_manager::query(name, UART_PORT_ID_TYPE) != nullptr; n++)
++      snprintf(name + length, size - length, "-%u", n);
 +    channel->port_id_ = package_manager::IdEntry{channel->port_name_, channel, UART_PORT_ID_TYPE};
 +    package_manager::register_ids(channel, &channel->port_id_, 1);
 +  }
@@ -90,7 +113,7 @@ index 614c21da7710c406c807dba88b44710527b5960b..0e0589ccbf0a3160cfd76175d5be744c
    channel->device_callback_.call(true);
  }
  
-@@ -1175,6 +1222,10 @@ void USBUartClient::on_device_disconnected(usb_host::UsbDevice &dev) {
+@@ -1186,6 +1250,10 @@ void USBUartClient::on_device_disconnected(usb_host::UsbDevice &dev) {
    if (adapter == nullptr)
      return;
    adapter->connected_ = false;
@@ -102,7 +125,7 @@ index 614c21da7710c406c807dba88b44710527b5960b..0e0589ccbf0a3160cfd76175d5be744c
    for (auto *channel : adapter->channels_) {
      if (channel == this->string_channel_)
 diff --git a/esphome/components/usb_uart/usb_uart.h b/esphome/components/usb_uart/usb_uart.h
-index ae74d9948fbf64e5f00160d3e7a9c52332e7c048..be2129e2e3f85cd3cdd2ba5835952840d0b79392 100644
+index f96527d35c4dc6e3ba34120e753c32cca964053e..82d8c45b564647ea0f5f14a24eddac4190b88c0e 100644
 --- a/esphome/components/usb_uart/usb_uart.h
 +++ b/esphome/components/usb_uart/usb_uart.h
 @@ -8,6 +8,9 @@
@@ -139,11 +162,11 @@ index ae74d9948fbf64e5f00160d3e7a9c52332e7c048..be2129e2e3f85cd3cdd2ba5835952840
 +#endif
 +#ifdef USE_PACKAGE_MANAGER
 +  package_manager::IdEntry port_id_{};
-+  char port_name_[24]{};
++  char port_name_[60]{};
  #endif
    // 4-byte fields
    uint32_t flush_timeout_ms_{100};
-@@ -544,6 +558,7 @@ class USBUartComponent {
+@@ -546,6 +560,7 @@ class USBUartComponent {
    uint16_t pid_;
    bool connected_{true};
    bool own_channels_{false};  // made by add_default_channels_(), deleted with the adapter
@@ -151,7 +174,7 @@ index ae74d9948fbf64e5f00160d3e7a9c52332e7c048..be2129e2e3f85cd3cdd2ba5835952840
  
    std::vector<USBUartChannelBase *> channels_{};
  
-@@ -602,8 +617,10 @@ class USBUartClient : public usb_host::USBClient {
+@@ -605,8 +620,10 @@ class USBUartClient : public usb_host::USBClient {
      this->entries_.back().channels.push_back(channel);
    }
    void register_driver(UartType type, USBUartDriverFactory factory);
@@ -162,7 +185,7 @@ index ae74d9948fbf64e5f00160d3e7a9c52332e7c048..be2129e2e3f85cd3cdd2ba5835952840
    bool accepts_more_devices_() const override { return true; }
    uint32_t skipped_endpoints_(const usb_device_desc_t *desc, const usb_config_desc_t *config,
                                const usb_intf_desc_t *alt) const override;
-@@ -629,6 +646,7 @@ class USBUartClient : public usb_host::USBClient {
+@@ -632,6 +649,7 @@ class USBUartClient : public usb_host::USBClient {
  class USBUartDriverLink : public Component {
   public:
    USBUartDriverLink(USBUartClient *client, UartType type) : client_(client), type_(type) {}
