@@ -1,0 +1,248 @@
+diff --git a/esphome/components/a2dp_source/BluetoothA2DPCommon.cpp b/esphome/components/a2dp_source/BluetoothA2DPCommon.cpp
+index 14fa9cde40b159806be3020f50718d3b564d6ade..2eb365972b55c8a869cf926bfe6f046f7e16dd7d 100644
+--- a/esphome/components/a2dp_source/BluetoothA2DPCommon.cpp
++++ b/esphome/components/a2dp_source/BluetoothA2DPCommon.cpp
+@@ -32,6 +32,7 @@
+ #if IS_VALID_PLATFORM
+ 
+ BluetoothA2DPCommon* actual_bluetooth_a2dp_common = nullptr;
++std::atomic<uint32_t> a2dp_calls_inside{0};
+ 
+ extern "C" void ccall_bt_app_task_handler(void* arg) {
+   if (actual_bluetooth_a2dp_common)
+@@ -40,6 +41,7 @@ extern "C" void ccall_bt_app_task_handler(void* arg) {
+ 
+ extern "C" void ccall_app_gap_callback(esp_bt_gap_cb_event_t event,
+                                        esp_bt_gap_cb_param_t* param) {
++  A2DPCallGuard guard;
+   ESP_LOGVV(BT_AV_TAG, "%s", __func__);
+   if (actual_bluetooth_a2dp_common)
+     actual_bluetooth_a2dp_common->app_gap_callback(event, param);
+@@ -47,12 +49,14 @@ extern "C" void ccall_app_gap_callback(esp_bt_gap_cb_event_t event,
+ 
+ extern "C" void ccall_app_rc_ct_callback(esp_avrc_ct_cb_event_t event,
+                                          esp_avrc_ct_cb_param_t* param) {
++  A2DPCallGuard guard;
+   if (actual_bluetooth_a2dp_common)
+     actual_bluetooth_a2dp_common->app_rc_ct_callback(event, param);
+ }
+ 
+ extern "C" void ccall_app_a2d_callback(esp_a2d_cb_event_t event,
+                                        esp_a2d_cb_param_t* param) {
++  A2DPCallGuard guard;
+   if (actual_bluetooth_a2dp_common)
+     actual_bluetooth_a2dp_common->app_a2d_callback(event, param);
+ }
+@@ -66,6 +70,7 @@ extern "C" void ccall_av_hdl_stack_evt(uint16_t event, void* p_param) {
+ 
+ void ccall_app_rc_tg_callback(esp_avrc_tg_cb_event_t event,
+                               esp_avrc_tg_cb_param_t* param) {
++  A2DPCallGuard guard;
+   ESP_LOGVV(BT_AV_TAG, "%s", __func__);
+   if (actual_bluetooth_a2dp_common)
+     actual_bluetooth_a2dp_common->app_rc_tg_callback(event, param);
+@@ -518,6 +523,17 @@ void BluetoothA2DPCommon::app_task_start_up() {
+   }
+ }
+ 
++bool BluetoothA2DPCommon::shut_down_app_task_when_idle() {
++  if (a2dp_calls_inside.load() != 0 || app_task_busy.load())
++    return false;
++  if (app_task_queue != nullptr && uxQueueMessagesWaiting(app_task_queue) != 0)
++    return false;
++  if (app_task_handle != nullptr && eTaskGetState(app_task_handle) != eBlocked)
++    return false;
++  app_task_shut_down();
++  return true;
++}
++
+ void BluetoothA2DPCommon::app_task_shut_down(void) {
+   ESP_LOGVV(BT_AV_TAG, "%s", __func__);
+   if (app_task_handle != nullptr) {
+@@ -545,6 +561,7 @@ void BluetoothA2DPCommon::app_task_handler(void* arg) {
+     /* receive message from work queue and handle it */
+     if (pdTRUE ==
+         xQueueReceive(app_task_queue, &msg, (TickType_t)portMAX_DELAY)) {
++      app_task_busy.store(true);
+       ESP_LOGVV(BT_APP_TAG, "%s, signal: 0x%x, event: 0x%x", __func__, msg.sig,
+                msg.event);
+ 
+@@ -560,6 +577,7 @@ void BluetoothA2DPCommon::app_task_handler(void* arg) {
+       if (msg.param) {
+         free(msg.param);
+       }
++      app_task_busy.store(false);
+     }
+   }
+ }
+diff --git a/esphome/components/a2dp_source/BluetoothA2DPCommon.h b/esphome/components/a2dp_source/BluetoothA2DPCommon.h
+index 4879a08fb81bcbc4aeaee0acfee96443ebfc1b84..1cb4abcd8e9bd2bd502d772a8535e04cd3e1c494 100644
+--- a/esphome/components/a2dp_source/BluetoothA2DPCommon.h
++++ b/esphome/components/a2dp_source/BluetoothA2DPCommon.h
+@@ -53,6 +53,7 @@ using namespace esp_i2s;
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include <atomic>
+ #include <vector>
+ 
+ #include "esp_idf_version.h"
+@@ -186,6 +187,12 @@ extern "C" void ccall_app_rc_tg_callback(esp_avrc_tg_cb_event_t event,
+ extern "C" void ccall_av_hdl_avrc_tg_evt(uint16_t event, void *p_param);
+ #endif
+ 
++extern std::atomic<uint32_t> a2dp_calls_inside;
++struct A2DPCallGuard {
++  A2DPCallGuard() { a2dp_calls_inside.fetch_add(1); }
++  ~A2DPCallGuard() { a2dp_calls_inside.fetch_sub(1); }
++};
++
+ /**
+  * @brief Buetooth A2DP Reconnect Status
+  * @ingroup a2dp
+@@ -222,6 +229,8 @@ class BluetoothA2DPCommon {
+   /// Destructor
+   virtual ~BluetoothA2DPCommon() = default;
+ 
++  bool shut_down_app_task_when_idle();
++
+   /// activate / deactivate the automatic reconnection to the last address (per
+   /// default this is on)
+   void set_auto_reconnect(bool active);
+@@ -474,6 +483,7 @@ class BluetoothA2DPCommon {
+ 
+   QueueHandle_t app_task_queue = nullptr;
+   TaskHandle_t app_task_handle = nullptr;
++  std::atomic<bool> app_task_busy{false};
+   std::map<int, void*> references;
+ 
+ #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 1)
+diff --git a/esphome/components/a2dp_source/BluetoothA2DPSource.cpp b/esphome/components/a2dp_source/BluetoothA2DPSource.cpp
+index 645c6c7ffa9cd3c16163aff39f16659096117b85..208ea7abcb573b3d85b64ad264f2aaba52a2c59e 100644
+--- a/esphome/components/a2dp_source/BluetoothA2DPSource.cpp
++++ b/esphome/components/a2dp_source/BluetoothA2DPSource.cpp
+@@ -49,6 +49,7 @@ enum {
+ BluetoothA2DPSource *actual_bluetooth_a2dp_source;
+ 
+ extern "C" void ccall_a2d_app_heart_beat(TIMER_ARG_TYPE arg) {
++  A2DPCallGuard guard;
+   if (actual_bluetooth_a2dp_source)
+     actual_bluetooth_a2dp_source->a2d_app_heart_beat(arg);
+ }
+@@ -64,6 +65,7 @@ extern "C" void ccall_bt_av_hdl_avrc_ct_evt(uint16_t event, void *param) {
+ }
+ 
+ extern "C" int32_t ccall_bt_app_a2d_data_cb(uint8_t *data, int32_t len) {
++  A2DPCallGuard guard;
+   // ESP_LOGD(BT_APP_TAG, "x%x - len: %d", __func__, len);
+   if (actual_bluetooth_a2dp_source) 
+     return actual_bluetooth_a2dp_source->get_audio_data_volume(data, len);
+@@ -184,12 +186,16 @@ void BluetoothA2DPSource::stack_down(bool deinit) {
+     s_tmr = nullptr;
+   }
+   if (deinit) {
++    a2d_deinit_done.store(false);
+ #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 0, 0)
+     if (is_passthru_active)
+       esp_avrc_tg_deinit();
+ #endif
+     esp_avrc_ct_deinit();
+-    esp_a2d_source_deinit();
++    if (esp_a2d_source_deinit() != ESP_OK)
++      a2d_deinit_done.store(true);
++  } else {
++    a2d_deinit_done.store(true);
+   }
+   discovery_active = false;
+   s_a2d_state = APP_AV_STATE_IDLE;
+@@ -702,6 +708,8 @@ void BluetoothA2DPSource::av_hdl_stack_evt(uint16_t event, void *p_param) {
+ 
+ void BluetoothA2DPSource::app_a2d_callback(esp_a2d_cb_event_t event,
+                                         esp_a2d_cb_param_t *param) {
++  if (event == ESP_A2D_PROF_STATE_EVT && param->a2d_prof_stat.init_state == ESP_A2D_DEINIT_SUCCESS)
++    a2d_deinit_done.store(true);
+   bt_app_work_dispatch(ccall_bt_app_av_sm_hdlr, event, param,
+                        sizeof(esp_a2d_cb_param_t), nullptr);
+ }
+diff --git a/esphome/components/a2dp_source/BluetoothA2DPSource.h b/esphome/components/a2dp_source/BluetoothA2DPSource.h
+index b194b31a29249076a3c7302b7f5153945e4fcd2b..6153e5e51b275bda399eb57b19f75bfff1f76b1f 100644
+--- a/esphome/components/a2dp_source/BluetoothA2DPSource.h
++++ b/esphome/components/a2dp_source/BluetoothA2DPSource.h
+@@ -284,6 +284,7 @@ class BluetoothA2DPSource : public BluetoothA2DPCommon {
+   /// ESPHome: Bluetooth Classic went away. The timer goes, and the profiles with deinit (only
+   /// while Bluedroid still runs); start() brings everything back.
+   void stack_down(bool deinit);
++  bool stack_down_done() const { return a2d_deinit_done.load(); }
+   /// ESPHome: makes this paired device the stored one (kept in NVS) and connects to it.
+   bool connect_to_device(esp_bd_addr_t addr) {
+     set_last_connection(addr);
+@@ -350,6 +351,7 @@ class BluetoothA2DPSource : public BluetoothA2DPCommon {
+   uint32_t s_pkt_cnt;
+   TimerHandle_t s_tmr = nullptr;
+   std::atomic<uint32_t> stack_generation{0};  // stack_down() count: a stale STACK_UP stops
++  std::atomic<bool> a2d_deinit_done{true};
+ 
+   // initialization
+   bool reset_ble = false;
+diff --git a/esphome/components/a2dp_source/a2dp_source.cpp b/esphome/components/a2dp_source/a2dp_source.cpp
+index 345de688d361d7667d3f806e9882dd638d86949e..bd27cd7b86afdd7720f6be98a99db17930693e63 100644
+--- a/esphome/components/a2dp_source/a2dp_source.cpp
++++ b/esphome/components/a2dp_source/a2dp_source.cpp
+@@ -221,6 +221,37 @@ void A2DPSource::setup() {
+ #endif
+ }
+ 
++bool A2DPSource::teardown() {
++  if (!package_stopping)
++    return true;
++  if (!this->stopping_) {
++    this->stopping_ = true;
++#ifdef USE_MICROPHONE
++    if (this->mic_source_ != nullptr)
++      this->mic_source_->stop();
++#endif
++    if (this->started_.load()) {
++      this->source_.stack_down(esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED);
++      this->started_.store(false);
++    }
++  }
++  if (!this->source_.stack_down_done() && esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED)
++    return false;
++  if (!this->source_.shut_down_app_task_when_idle())
++    return false;
++  if (RingbufHandle_t ring = this->ring_.exchange(nullptr); ring != nullptr)
++    this->retired_ring_ = ring;
++  if (this->ring_users_.load() != 0)
++    return false;
++  if (this->retired_ring_ != nullptr) {
++    vRingbufferDeleteWithCaps(this->retired_ring_);
++    this->retired_ring_ = nullptr;
++  }
++  if (global_a2dp_source == this)
++    global_a2dp_source = nullptr;
++  return true;
++}
++
+ bool A2DPSource::make_ring_() {
+   if (this->ring_.load() != nullptr)
+     return true;
+diff --git a/esphome/components/a2dp_source/a2dp_source.h b/esphome/components/a2dp_source/a2dp_source.h
+index 76460b933c5ac20e90edd6da692a61887c25195d..fe1a85b74629ae6f8b4161f896ac7952d2c946d1 100644
+--- a/esphome/components/a2dp_source/a2dp_source.h
++++ b/esphome/components/a2dp_source/a2dp_source.h
+@@ -78,6 +78,7 @@ class A2DPSource : public Component,
+   void setup() override;
+   void loop() override;
+   void dump_config() override;
++  bool teardown() override;
+ 
+ #ifdef USE_MICROPHONE
+   void set_microphone_source(microphone::MicrophoneSource *mic_source) { this->mic_source_ = mic_source; }
+@@ -293,6 +294,7 @@ class A2DPSource : public Component,
+   void update_ring_();
+   std::atomic<bool> streaming_{false};
+   std::atomic<bool> started_{false};
++  bool stopping_{false};
+   std::atomic<bool> paired_pending_{false};
+   std::atomic<bool> connect_pending_{false};
+   std::atomic<bool> disconnect_pending_{false};

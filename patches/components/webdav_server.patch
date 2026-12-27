@@ -1,0 +1,52 @@
+diff --git a/esphome/components/webdav_server/webdav_server.cpp b/esphome/components/webdav_server/webdav_server.cpp
+index 25efa72cf19ea871833537971634a9b1962d3c97..ccc672d2692c5fec5817f4c7ab99f8d443f8427d 100644
+--- a/esphome/components/webdav_server/webdav_server.cpp
++++ b/esphome/components/webdav_server/webdav_server.cpp
+@@ -31,9 +31,24 @@ void WebDavHandler::setup() {
+   }
+   for (http_method method : METHODS)
+     this->base_->get_server()->add_method(method);
++  this->methods_added_ = true;
+   this->base_->add_handler(this);
+ }
+ 
++bool WebDavHandler::teardown() {
++  if (this->base_ == nullptr)
++    return true;
++  this->base_->remove_handler(this);
++  if (package_stopping && this->base_->handler_busy(this))
++    return false;
++  if (this->methods_added_ && this->base_->get_server() != nullptr) {
++    for (http_method method : METHODS)
++      this->base_->get_server()->remove_method(method);
++    this->methods_added_ = false;
++  }
++  return true;
++}
++
+ void WebDavHandler::dump_config() { ESP_LOGCONFIG(TAG, "WebDAV:\n  URL: %s\n  Root: %s", this->prefix_, this->root_); }
+ 
+ bool WebDavHandler::canHandle(AsyncWebServerRequest *request) const {
+diff --git a/esphome/components/webdav_server/webdav_server.h b/esphome/components/webdav_server/webdav_server.h
+index dddfb78cc5723136107692232d415ab0f48271cb..fd67959a7e1b69188527f20119e829881a3f40f4 100644
+--- a/esphome/components/webdav_server/webdav_server.h
++++ b/esphome/components/webdav_server/webdav_server.h
+@@ -19,8 +19,9 @@ class WebDavHandler : public Component, public AsyncWebHandler {
+   using Text = std::basic_string<char, std::char_traits<char>, RAMAllocator<char>>;
+ 
+   void setup() override;
++  bool teardown() override;
+   void dump_config() override;
+-  // After web_server, which creates the server
++  // After web_server (LATE - 1), which creates the server
+   float get_setup_priority() const override { return setup_priority::LATE - 2.0f; }
+ 
+   void set_web_server_base(web_server_base::WebServerBase *base) { this->base_ = base; }
+@@ -69,6 +70,7 @@ class WebDavHandler : public Component, public AsyncWebHandler {
+   web_file_api::WebServerFileApi *api_{nullptr};
+   const char *prefix_{"/webdav"};
+   const char *root_{"/"};
++  bool methods_added_{false};
+ };
+ 
+ }

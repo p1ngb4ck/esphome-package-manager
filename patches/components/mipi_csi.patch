@@ -1,0 +1,117 @@
+diff --git a/esphome/components/mipi_csi/__init__.py b/esphome/components/mipi_csi/__init__.py
+index ab273da58cfffec939872b2576d6a7bb6b432181..82550606a1276791cf438bfa81278dcdffc272a6 100644
+--- a/esphome/components/mipi_csi/__init__.py
++++ b/esphome/components/mipi_csi/__init__.py
+@@ -80,6 +80,7 @@ CODEOWNERS = ["@Horstexplorer"]
+ DEPENDENCIES = ["esp32", "i2c", "psram"]
+ AUTO_LOAD = ["camera"]
+ MULTI_CONF = False
++PACKAGE_CORE_REQUIRES = (esp32.require_hw_jpeg,)
+ 
+ mipi_csi_ns = cg.esphome_ns.namespace("mipi_csi")
+ MipiCsiCamera = mipi_csi_ns.class_("MipiCsiCamera", cg.Component, cg.EntityBase)
+@@ -646,6 +647,29 @@ def _cam_sensor_stamp() -> str:
+     return digest.hexdigest()
+ 
+ 
++def PACKAGE_LIBS() -> list[dict]:
++    stamp = _cam_sensor_stamp()
++    folders = {sensor.lower(): f"sensors/{sensor.lower()}" for sensor in sorted(SENSOR_FORMATS)}
++    return [
++        {
++            "lib": "espressif/esp_cam_sensor",
++            "exclude": list(folders.values()),
++            "unforce": True,
++            "stamp": stamp,
++        },
++        *(
++            {
++                "lib": "espressif/esp_cam_sensor",
++                "package": f"cam_{name}",
++                "sources": [folder],
++                "may_be_empty": True,
++                "stamp": stamp,
++            }
++            for name, folder in folders.items()
++        ),
++    ]
++
++
+ def _split_tuning(dest: Path) -> None:
+     """Each sensor's tuning as a source of its own driver instead of one table with every sensor's in esp_ipa."""
+     import io
+diff --git a/esphome/components/mipi_csi/mipi_csi.cpp b/esphome/components/mipi_csi/mipi_csi.cpp
+index 021e803143d01f23dac621900c0e292198b1f657..18651404b41e89e59a7b29526c2b59354d7fd59c 100644
+--- a/esphome/components/mipi_csi/mipi_csi.cpp
++++ b/esphome/components/mipi_csi/mipi_csi.cpp
+@@ -200,6 +200,26 @@ void MipiCsiCamera::set_sensor(const char *name, SensorDetect detect, uint16_t s
+   this->detect_entry_.port = ESP_CAM_SENSOR_MIPI_CSI;
+   this->detect_entry_.sccb_addr = sccb_addr;
+   this->fit_resolution_();
++  note_registration(&MipiCsiCamera::undo_sensor_, this, reinterpret_cast<void *>(detect), nullptr);
++}
++
++void MipiCsiCamera::undo_sensor_(void *target, void *detect, void *unused) {
++  auto *self = static_cast<MipiCsiCamera *>(target);
++  if (reinterpret_cast<void *>(self->detect_entry_.detect) != detect)
++    return;
++  if (self->state_ == State::RUNNING) {
++    self->stop_capture_();
++    self->enable_loop();
++  }
++  if (self->state_ != State::IDLE && retry_registration_undo())
++    return;
++  self->detect_entry_ = {};
++  self->tuning_ = nullptr;
++  self->sensor_name_ = "";
++  self->resolution_count_ = 0;
++  self->auto_resolution_ = true;
++  self->width_ = 0;
++  self->height_ = 0;
+ }
+ 
+ bool MipiCsiCamera::init_video_() {
+@@ -979,6 +999,22 @@ bool MipiCsiCamera::teardown() {
+     this->set_preview_buffer(nullptr, 0);
+   if (this->state_ == State::RUNNING)
+     this->stop_capture_();
++  if (!package_stopping)
++    return true;
++#ifdef USE_CSI_VIDEO_OUTPUT
++  if (this->holds_()) {
++    this->canvas_->close();
++    if (this->holds_())
++      return false;
++  }
++  this->canvas_ = nullptr;
++#endif
++  this->loop();
++  if (this->state_ != State::IDLE || this->current_image_ != nullptr || !this->h264_free_.load())
++    return false;
++  note_registration_target_gone(&this->listeners_);
++  note_registration_target_gone(this);
++  std::vector<camera::CameraListener *>().swap(this->listeners_);
+   return true;
+ }
+ 
+diff --git a/esphome/components/mipi_csi/mipi_csi.h b/esphome/components/mipi_csi/mipi_csi.h
+index 5e1c03a47e9246a5956c3f509e70941c6c8c0519..a8fbdb377a633f50f647630196fdb80bc652b8f4 100644
+--- a/esphome/components/mipi_csi/mipi_csi.h
++++ b/esphome/components/mipi_csi/mipi_csi.h
+@@ -198,6 +198,7 @@ class MipiCsiCamera final : public camera::Camera {
+     if (camera::has_listener(this->listeners_, listener))
+       return;
+     this->listeners_.push_back(listener);
++    camera::note_listener(this->listeners_, listener);
+   }
+   camera::CameraImageReader *create_image_reader() override { return new MipiCsiImageReader(this); }  // NOLINT
+   void request_image(camera::CameraRequester requester) override;
+@@ -304,6 +305,8 @@ class MipiCsiCamera final : public camera::Camera {
+ 
+   static void capture_task(void *param);
+ 
++  static void undo_sensor_(void *target, void *detect, void *unused);
++
+   const char *sensor_name_{""};
+   esp_cam_sensor_detect_fn_t detect_entry_{};
+   const void *tuning_{nullptr};

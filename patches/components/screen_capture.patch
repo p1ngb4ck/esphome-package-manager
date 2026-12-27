@@ -1,0 +1,20 @@
+diff --git a/esphome/components/screen_capture/__init__.py b/esphome/components/screen_capture/__init__.py
+index 8a7f61cdadb61814aac04d9fe5cb48d3bfd6d20d..b520879f760f488800b34018ef0e0155cc1002bb 100644
+--- a/esphome/components/screen_capture/__init__.py
++++ b/esphome/components/screen_capture/__init__.py
+@@ -118,7 +118,14 @@ async def capture_to_code(var, capture):
+ 
+ async def to_code(config):
+     cg.add_define("USE_SCREEN_CAPTURE_COMPONENT")
+-    var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(ScreenCaptureComponent), "::").create())
++    try:
++        from esphome.components.package_manager.build import package_pass
++    except ImportError:
++        package_pass = None
++    if package_pass is not None and package_pass():
++        var = cg.new_Pvariable(config[CONF_ID])
++    else:
++        var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(ScreenCaptureComponent), "::").create())
+     await cg.register_component(var, config)
+     cg.add(var.set_lvgl(await cg.get_variable(CORE.config["lvgl"][0][CONF_ID])))
+     if config[CONF_RELAY]:

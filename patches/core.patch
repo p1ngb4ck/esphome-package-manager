@@ -1,0 +1,3646 @@
+diff --git a/esphome/__main__.py b/esphome/__main__.py
+index c9337e7b09b11c0b38fedde4fc70ce2902be745c..12946fc7b8df8c4df47b0658484252ddc0d9926a 100644
+--- a/esphome/__main__.py
++++ b/esphome/__main__.py
+@@ -767,13 +767,16 @@ def run_miniterm(config: ConfigType, port: str, args) -> int:
+     return 0
+ 
+ 
+-def _wrap_to_code(name, comp, yaml_util):
++def _wrap_to_code(name, comp, yaml_util, unit=None):
+     import esphome.codegen as cg
++    from esphome.core import CODEGEN_UNIT
+ 
+     coro = coroutine(comp.to_code)
+ 
+     @functools.wraps(comp.to_code)
+     async def wrapped(conf):
++        if unit is not None:
++            CODEGEN_UNIT.set(unit)
+         cg.add(cg.LineComment(f"{name}:"))
+         if comp.config_schema is not None:
+             # sort_keys: voluptuous fills defaults in set order, so an
+@@ -813,9 +816,17 @@ def generate_cpp_contents(config: ConfigType) -> None:
+ 
+     _LOGGER.info("Generating C++ source...")
+ 
++    counts: dict[str, int] = {}
+     for name, component, conf in iter_component_configs(CORE.config):
++        domain = name.split(".", 1)[0]
++        if "." in name or component.multi_conf:
++            index = counts.get(name if component.multi_conf else domain, 0)
++            counts[name if component.multi_conf else domain] = index + 1
++            unit = (domain, index)
++        else:
++            unit = (domain, None)
+         if component.to_code is not None:
+-            coro = _wrap_to_code(name, component, yaml_util)
++            coro = _wrap_to_code(name, component, yaml_util, unit)
+             CORE.add_job(coro, conf)
+     # after every to_code, so it sees each slot request
+     CORE.add_job(emit_empty_slot_lists)
+diff --git a/esphome/automation.py b/esphome/automation.py
+index 60a134498654f8683a5430b7181e0890b04b0748..4bc09f7d1819bb0980f1b392af525cc128fd0e86 100644
+--- a/esphome/automation.py
++++ b/esphome/automation.py
+@@ -31,7 +31,7 @@ from esphome.const import (
+     CONF_TYPE_ID,
+     CONF_UPDATE_INTERVAL,
+ )
+-from esphome.core import CORE, ID, EsphomeError, HexInt, Lambda
++from esphome.core import CODEGEN_UNIT, CORE, KEY_CODEGEN_SPLIT, ID, EsphomeError, HexInt, Lambda
+ from esphome.cpp_generator import (
+     CallExpression,
+     Expression,
+@@ -2232,12 +2232,13 @@ def _direct_function(
+     plan: list[MockObj | list[_InlineAction]],
+     args: TemplateArgsType,
+     config: ConfigType,
++    guard: Sequence[str] = (),
+ ) -> MockObj | None:
+     """The function that runs ``plan`` if it is direct, named after its first action."""
+     if (statements := _direct_statements(plan, config)) is None:
+         return None
+     return apply_static_function(
+-        plan[0][0].id_, cg.void, _apply_params(args), statements
++        plan[0][0].id_, cg.void, _apply_params(args), [*guard, *statements]
+     )
+ 
+ 
+@@ -2271,10 +2272,30 @@ def _when_call(
+     return call
+ 
+ 
++def automation_unit(config: ConfigType) -> Any:
++    current = CODEGEN_UNIT.get()
++    if current is not None and current[0] == "automation":
++        return current
++    return ("automation", str(config[CONF_AUTOMATION_ID]))
++
++
++def _unit_guard() -> str | None:
++    split = CORE.data.get(KEY_CODEGEN_SPLIT)
++    unit = CODEGEN_UNIT.get()
++    if split is None or unit is None:
++        return None
++    return split[1][split[0](unit)]
++
++
++def _guard_statements(guard: str | None) -> list[str]:
++    return [] if guard is None else [f"if (!({guard}))\n  return;"]
++
++
+ async def build_automation(
+     trigger: MockObj, args: TemplateArgsType, config: ConfigType
+ ) -> MockObj:
+-    return await new_automation(args, config, trigger)
++    with CORE.codegen_unit(automation_unit(config)):
++        return await new_automation(args, config, trigger)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -2406,9 +2427,12 @@ async def build_trigger_callback(
+     of its keys is set. ``when`` may name ``parent`` as ``{parent}``, e.g.
+     ``"{parent}->is_fully_open()"``.
+     """
+-    call = _when_call(when, parent)
+-    plan = await _build_automation_plan(args, config)
+-    return await _trigger_callback(plan, args, config, params, forward, call, parent)
++    with CORE.codegen_unit(automation_unit(config)):
++        call = _when_call(when, parent)
++        plan = await _build_automation_plan(args, config)
++        return await _trigger_callback(
++            plan, args, config, params, forward, call, parent, _unit_guard()
++        )
+ 
+ 
+ async def _trigger_target_function(
+@@ -2417,14 +2441,15 @@ async def _trigger_target_function(
+     """The ``TriggerTarget`` function for ``config``: one of the adapters in ``automation.h``."""
+     plan = await _build_automation_plan(args, config)
+     types = _args_templ(args)
++    guard = _guard_statements(_unit_guard())
+     if (
+         stoppable
+         and _is_direct(plan, config)
+         and _STOP_CHECK in (statements := _run_statements(plan[0]))
+     ):
+-        body = _run_function(plan[0][0].id_, cg.uint8, args, statements)
++        body = _run_function(plan[0][0].id_, cg.uint8, args, [*guard, *statements])
+         return _trigger_target_stoppable.template(body, *types)
+-    if (body := _direct_function(plan, args, config)) is not None:
++    if (body := _direct_function(plan, args, config, guard)) is not None:
+         return _trigger_target_call.template(body, *types)
+     automation = _automation_from_plan(plan, args, config)
+     return _trigger_target_automation.template(
+@@ -2444,7 +2469,8 @@ async def build_trigger_target(
+     ``cg.add(var.set_turn_on_action(await build_trigger_target([], conf)))``.
+     ``stoppable``: an action may stop it from inside, so an inline run ends early (one byte of RAM).
+     """
+-    target = await _trigger_target_function(args, config, stoppable)
++    with CORE.codegen_unit(automation_unit(config)):
++        target = await _trigger_target_function(args, config, stoppable)
+     return TriggerTarget.template(_args_templ(args))(target)
+ 
+ 
+@@ -2456,9 +2482,10 @@ async def _trigger_callback(
+     forward: Sequence[str | Expression] | None,
+     call: ApplyCall | None,
+     parent: MockObj | None,
++    guard: str | None = None,
+ ) -> MockObj:
+     target = _call_target(plan, args, config)
+-    statements: list[str] = []
++    statements: list[str] = _guard_statements(guard)
+     if call is not None:
+         members = call.members
+         values = _apply_values(config, members)
+@@ -2499,6 +2526,22 @@ async def build_callback_automation(
+     params: TemplateArgsType | None = None,
+     forward: Sequence[str | Expression] | None = None,
+     when: str | ApplyCall | None = None,
++) -> None:
++    with CORE.codegen_unit(automation_unit(config)):
++        await _build_callback_automation(
++            parent, callback_method, args, config, forwarder, params, forward, when
++        )
++
++
++async def _build_callback_automation(
++    parent: MockObj,
++    callback_method: str,
++    args: TemplateArgsType,
++    config: ConfigType,
++    forwarder: MockObj | MockObjClass | None,
++    params: TemplateArgsType | None,
++    forward: Sequence[str | Expression] | None,
++    when: str | ApplyCall | None,
+ ) -> None:
+     """Build an Automation and register it as a callback on the parent.
+ 
+diff --git a/esphome/build_gen/espidf.py b/esphome/build_gen/espidf.py
+index f208833732dc929f90d9755ce64ec973ab48a928..54bc2fa8846cbc8e71648748fb6d1b61ff045bde 100644
+--- a/esphome/build_gen/espidf.py
++++ b/esphome/build_gen/espidf.py
+@@ -423,6 +423,8 @@ include($ENV{{IDF_PATH}}/tools/cmake/project.cmake)
+ 
+ project({CORE.name})
+ 
++set_property(TARGET ${{CMAKE_PROJECT_NAME}}.elf PROPERTY JOB_POOL_LINK console)
++
+ {ldgen_override_check}
+ 
+ {_lwip_empty_sources_filter()}
+diff --git a/esphome/bundle.py b/esphome/bundle.py
+index eda90d36a0a2db080f82cecad72a274ea4e836db..1a99f27276d72d2680793b03f2e62aae8263e987 100644
+--- a/esphome/bundle.py
++++ b/esphome/bundle.py
+@@ -27,6 +27,7 @@ from esphome.const import (
+     CONF_INCLUDES_C,
+     CONF_PATH,
+     CONF_SOURCE,
++    CONF_SUBSTITUTIONS,
+     CONF_TYPE,
+ )
+ from esphome.core import CORE, EsphomeError, core_data_accessor
+@@ -457,7 +458,7 @@ class ConfigBundleCreator:
+         config = self._config
+ 
+         # Generic walk: find all file paths in the validated config
+-        self._walk_config_for_files(config)
++        self._walk_config_for_files({k: v for k, v in config.items() if k != CONF_SUBSTITUTIONS})
+ 
+         # Files registered by components during validation
+         for extra_file in _get_data().extra_files:
+diff --git a/esphome/config.py b/esphome/config.py
+index fc0a8c5607dd120939f83297a5a322438c016137..4f50d55609c74bcc80f13491a1d46d38f470a8c0 100644
+--- a/esphome/config.py
++++ b/esphome/config.py
+@@ -1329,6 +1329,20 @@ class PinUseValidationCheck(ConfigValidationStep):
+         pins.PIN_SCHEMA_REGISTRY.final_validate(result)
+ 
+ 
++def _add_safe_mode_includes(config: dict[str, Any]) -> None:
++    safe_mode = config.get("safe_mode")
++    includes = safe_mode.get("includes") if isinstance(safe_mode, dict) else None
++    if not includes:
++        return
++    packages = config.setdefault(CONF_PACKAGES, {})
++    for index, include in enumerate(includes if isinstance(includes, list) else [includes]):
++        document = yaml_util.load_yaml(CORE.relative_config_path(str(include)))
++        if isinstance(packages, list):
++            packages.append(document)
++        else:
++            packages[f"safe_mode_include_{index}"] = document
++
++
+ def validate_config(
+     config: dict[str, Any],
+     command_line_substitutions: dict[str, Any] | None,
+@@ -1341,6 +1355,8 @@ def validate_config(
+ 
+     loader.clear_component_meta_finders()
+ 
++    _add_safe_mode_includes(config)
++
+     # 0. Load packages
+     if CONF_PACKAGES in config:
+         from esphome.components.packages import do_packages_pass
+diff --git a/esphome/config_helpers.py b/esphome/config_helpers.py
+index bbc32127aebfa1c95a2af6e421a7a46a7f302f9a..41f2725f29330bd799b4956934d59cb381bd5546 100644
+--- a/esphome/config_helpers.py
++++ b/esphome/config_helpers.py
+@@ -1,5 +1,7 @@
+ from collections.abc import Callable, Collection, Hashable
+ from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
+ 
+ from esphome.const import (
+     CONF_ID,
+@@ -11,7 +13,7 @@ from esphome.const import (
+     KEY_TARGET_PLATFORM,
+     PlatformFramework,
+ )
+-from esphome.core import CORE, ID
++from esphome.core import CORE, ID, Lambda
+ from esphome.types import ConfigType
+ from esphome.util import OrderedDict
+ 
+@@ -247,3 +249,67 @@ def get_logger_level() -> str:
+ 
+     logger_config = CORE.config[CONF_LOGGER]
+     return logger_config.get(CONF_LEVEL, "DEBUG")
++
++
++_RESOLVED_DOCUMENTS: dict[str, str] = {}
++
++
++def range_document(value: Any) -> str | None:
++    doc_range = getattr(value, "esp_range", None)
++    if doc_range is None:
++        return None
++    document = doc_range.start_mark.document
++    resolved = _RESOLVED_DOCUMENTS.get(document)
++    if resolved is None:
++        resolved = str(Path(document).resolve())
++        if Path(document).is_absolute():
++            _RESOLVED_DOCUMENTS[document] = resolved
++    return resolved
++
++
++def documents(node: Any) -> set[str]:
++    documents: set[str] = set()
++    stack = [node]
++    seen: set[int] = set()
++    while stack:
++        item = stack.pop()
++        if isinstance(item, Lambda):
++            item = item._value
++        document = range_document(item)
++        if document is not None:
++            documents.add(document)
++        if isinstance(item, (dict, list, tuple)) and id(item) not in seen:
++            seen.add(id(item))
++            if isinstance(item, dict):
++                stack.extend(item.keys())
++                stack.extend(item.values())
++            else:
++                stack.extend(item)
++    return documents
++
++
++def defined_in(node: Any) -> set[str]:
++    if isinstance(node, dict):
++        if len(node) == 1:
++            value = next(iter(node.values()))
++            if isinstance(value, dict) and "id" in value:
++                return defined_in(value)
++        ident = node.get("id")
++        if isinstance(ident, ID):
++            ident = ident.id
++        document = range_document(ident) if ident is not None else None
++        if document is not None:
++            return {document}
++        shallow: set[str] = set()
++        for key, value in node.items():
++            for item in (key, value):
++                if isinstance(item, Lambda):
++                    item = item._value
++                if isinstance(item, (dict, list, tuple)):
++                    continue
++                document = range_document(item)
++                if document is not None:
++                    shallow.add(document)
++        if shallow:
++            return shallow
++    return documents(node)
+diff --git a/esphome/config_validation.py b/esphome/config_validation.py
+index a8eb89321df42cb915f195b6b636f9b5f3478303..6b9173fab52f6db26b82650388f37635c80b571e 100644
+--- a/esphome/config_validation.py
++++ b/esphome/config_validation.py
+@@ -38,6 +38,7 @@ from esphome.const import (
+     CONF_DISABLED_BY_DEFAULT,
+     CONF_DISCOVERY,
+     CONF_ENTITY_CATEGORY,
++    CONF_ENTITY_GROUP,
+     CONF_HOUR,
+     CONF_ICON,
+     CONF_ID,
+@@ -2864,6 +2865,9 @@ ENTITY_BASE_SCHEMA = Schema(
+         ): boolean,
+         Optional(CONF_ICON, visibility=Visibility.ADVANCED): icon,
+         Optional(CONF_ENTITY_CATEGORY, visibility=Visibility.ADVANCED): entity_category,
++        Optional(CONF_ENTITY_GROUP, visibility=Visibility.ADVANCED): All(
++            string_strict, Length(min=1, max=22)
++        ),
+         Optional(CONF_DEVICE_ID, visibility=Visibility.ADVANCED): sub_device_id,
+     }
+ )
+diff --git a/esphome/const.py b/esphome/const.py
+index f26c36fb60a4a94d4b6c7a85eda9e8d57cf5691c..578cfe9a34b49902427f5b8fb4957d7202ac62be 100644
+--- a/esphome/const.py
++++ b/esphome/const.py
+@@ -412,6 +412,7 @@ CONF_ENCRYPTION = "encryption"
+ CONF_ENDPOINT = "endpoint"
+ CONF_ENERGY = "energy"
+ CONF_ENTITY_CATEGORY = "entity_category"
++CONF_ENTITY_GROUP = "entity_group"
+ CONF_ENTITY_ID = "entity_id"
+ CONF_ENUM_DATAPOINT = "enum_datapoint"
+ CONF_ENVIRONMENT_VARIABLES = "environment_variables"
+diff --git a/esphome/core/__init__.py b/esphome/core/__init__.py
+index 9dbe3a9d2ed7ca529da287fff4763f6928e33a4b..f4880485b867ae4daf2dcd9666139101c2d4e6b8 100644
+--- a/esphome/core/__init__.py
++++ b/esphome/core/__init__.py
+@@ -1,6 +1,7 @@
+ from collections import defaultdict
+ from collections.abc import Callable
+ from contextlib import contextmanager
++import contextvars
+ from dataclasses import dataclass
+ import logging
+ import math
+@@ -59,6 +60,8 @@ _LOGGER = logging.getLogger(__name__)
+ 
+ # Key for the controllers (APIServer, WebServer) that receive entity state updates
+ KEY_CONTROLLER_REGISTRY_CONTROLLERS = "controller_registry_controllers"
++KEY_CODEGEN_SPLIT = "codegen_split"
++CODEGEN_UNIT: contextvars.ContextVar[Any] = contextvars.ContextVar("codegen_unit", default=None)
+ 
+ # CORE.data key for the "is_rp2040 deprecation warning already fired this
+ # run" flag. Mirrors the ``cv.only_on_rp2040`` dedupe pattern; cleared
+@@ -698,6 +701,7 @@ class EsphomeCore:
+         self.variable_ids: dict[str, ID] = {}
+         # A list of statements that go in the main setup() block
+         self.main_statements: list[Statement] = []
++        self.main_units: list[Any] = []
+         # A list of statements to insert in the global block (includes and global variables)
+         self.global_statements: list[Statement] = []
+         # Generated code emitted after the user includes, so it can use what they declare
+@@ -747,6 +751,14 @@ class EsphomeCore:
+         # preload_core_config; defaults to PLATFORMIO if neither sets it.
+         self.toolchain: Toolchain | None = None
+ 
++    @contextmanager
++    def codegen_unit(self, unit: Any):
++        token = CODEGEN_UNIT.set(unit)
++        try:
++            yield
++        finally:
++            CODEGEN_UNIT.reset(token)
++
+     @contextmanager
+     def component_context(self, component: str):
+         """Context manager to set the current component being processed."""
+@@ -1084,8 +1096,10 @@ class EsphomeCore:
+         expression = self._as_statement(expression)
+         if prepend:
+             self.main_statements.insert(0, expression)
++            self.main_units.insert(0, CODEGEN_UNIT.get())
+         else:
+             self.main_statements.append(expression)
++            self.main_units.append(CODEGEN_UNIT.get())
+         _LOGGER.debug("Adding: %s", expression)
+         return expression
+ 
+@@ -1263,11 +1277,24 @@ class EsphomeCore:
+     def cpp_main_section(self):
+         from esphome.cpp_generator import statement
+ 
+-        main_code = []
+-        for exp in self.main_statements:
++        split = self.data.get(KEY_CODEGEN_SPLIT)
++        blocks: list[list[str]] = [[] for _ in range(len(split[1]) if split is not None else 1)]
++        for exp, unit in zip(self.main_statements, self.main_units):
+             text = str(statement(exp))
+             text = text.rstrip()
+-            main_code.append(text)
++            blocks[0 if split is None or unit is None else split[0](unit)].append(text)
++        main_code = blocks[0]
++        functions = split[2] if split is not None and len(split) > 2 else {}
++        for index in range(1, len(blocks)):
++            if not blocks[index]:
++                continue
++            function = functions.get(index)
++            main_code.append(f"{function} = []() {{" if function else f"if ({split[1][index]}) {{")
++            main_code.extend(
++                "\n".join(f"  {line}" if line else line for line in text.split("\n"))
++                for text in blocks[index]
++            )
++            main_code.append("};" if function else "}")
+         return "\n".join(main_code) + "\n\n"
+ 
+     @property
+diff --git a/esphome/core/app_lists.py b/esphome/core/app_lists.py
+index 3d437a0e181766fd04763c006cea36e1fa65d49f..e99479d59a005f7c28335fc80c9a0f92d3b41bfb 100644
+--- a/esphome/core/app_lists.py
++++ b/esphome/core/app_lists.py
+@@ -8,6 +8,7 @@ from esphome.cpp_generator import (
+     AFTER_ALL_JOBS,
+     MockObj,
+     RawExpression,
++    add_count_define,
+     add_define,
+     defined_values,
+     extern_progmem_table,
+@@ -117,11 +118,10 @@ async def _emit_entity_lists() -> None:
+         add_define(use_define(platform))
+         if platform in ("infrared", "radio_frequency"):
+             add_define("USE_IR_RF")
+-        _emit_list(
+-            upper,
+-            objs,
++        add_count_define(
+             f"ESPHOME_ENTITY_{platform.upper()}_COUNT",
+-            "entities cannot be added at run time",
++            max(len(objs), CORE.platform_counts.get(platform, 0)),
++            reason="entities cannot be added at run time",
+         )
+     for upper, direct_define, count_define, reason in _FIXED_LISTS:
+         objs = state.lists.get(upper)
+diff --git a/esphome/core/application.cpp b/esphome/core/application.cpp
+index b9f374af647c18edfaae875654d9a1fb9599da3e..8eaee66202637e15bdf313d29dc0d751a46ba0fc 100644
+--- a/esphome/core/application.cpp
++++ b/esphome/core/application.cpp
+@@ -10,10 +10,13 @@
+ #ifdef USE_ESP8266
+ #include <pgmspace.h>
+ #endif
++#ifdef USE_ESP32
++#include <esp_attr.h>
++#include <esp_system.h>
++#endif
+ #include "esphome/core/version.h"
+ #include "esphome/core/hal.h"
+ #include <algorithm>
+-#include <bitset>
+ #include <ranges>
+ 
+ #ifdef USE_STATUS_LED
+@@ -52,10 +55,87 @@ static void insertion_sort_by_priority(Iterator first, Iterator last) {
+   }
+ }
+ 
++#ifdef USE_ESP32
++static __NOINIT_ATTR uint32_t s_setup_marker[3];
++static constexpr uint32_t SETUP_MARKER_MAGIC = 0x53455450;
++static constexpr uint32_t SETUP_MARKER_KEEP = 0x5345544B;
++static constexpr uint32_t SETUP_SKIPS_MAGIC = 0x534B4E48;
++static constexpr size_t SETUP_SKIPS_MAX = 8;
++struct SetupSkips {
++  uint32_t magic;
++  uint32_t names[SETUP_SKIPS_MAX];
++  uint8_t reasons[SETUP_SKIPS_MAX];
++};
++static __NOINIT_ATTR SetupSkips s_setup_skips;
++#endif
++
++#ifdef USE_ESP32
++uint32_t Application::setup_name_(Component *component) {
++  return component->component_source_index_ == 0 ? 0 : fnv1_hash(LOG_STR_ARG(component->get_component_log_str()));
++}
++#endif
++
++void Application::adopt_setup_crash() {
++#ifdef USE_ESP32
++  const esp_reset_reason_t reason = esp_reset_reason();
++  const uint32_t name = s_setup_marker[0] == SETUP_MARKER_MAGIC ? s_setup_marker[2] : 0;
++  if (reason == ESP_RST_POWERON || reason == ESP_RST_EXT || reason == ESP_RST_USB || reason == ESP_RST_JTAG) {
++    s_setup_marker[0] = 0;
++    s_setup_skips.magic = 0;
++    return;
++  }
++  if (name == 0)
++    return;
++  if (reason != ESP_RST_PANIC && reason != ESP_RST_INT_WDT && reason != ESP_RST_TASK_WDT && reason != ESP_RST_WDT) {
++    s_setup_marker[0] = 0;
++    return;
++  }
++  if (s_setup_skips.magic != SETUP_SKIPS_MAGIC) {
++    std::fill(std::begin(s_setup_skips.names), std::end(s_setup_skips.names), 0);
++    s_setup_skips.magic = SETUP_SKIPS_MAGIC;
++  }
++  for (size_t i = 0; i < SETUP_SKIPS_MAX; i++) {
++    if (s_setup_skips.names[i] != 0 && s_setup_skips.names[i] != name)
++      continue;
++    s_setup_skips.names[i] = name;
++    s_setup_skips.reasons[i] = static_cast<uint8_t>(reason);
++    return;
++  }
++#endif
++}
++
++void Application::clear_setup_skips() {
++#ifdef USE_ESP32
++  s_setup_skips.magic = 0;
++#endif
++}
++
++bool Application::setup_left_out_(Component *component) {
++#ifdef USE_ESP32
++  if (s_setup_skips.magic != SETUP_SKIPS_MAGIC)
++    return false;
++  const uint32_t name = setup_name_(component);
++  if (name == 0)
++    return false;
++  for (size_t i = 0; i < SETUP_SKIPS_MAX; i++) {
++    if (s_setup_skips.names[i] != name)
++      continue;
++    ESP_LOGE(TAG, "%s crashed during its setup (reset reason %u): left out",
++             LOG_STR_ARG(component->get_component_log_str()), s_setup_skips.reasons[i]);
++    component->set_component_state_(COMPONENT_STATE_FAILED);
++    this->disable_component_loop_(component);
++    return true;
++  }
++#endif
++  return false;
++}
++
+ void Application::register_component_impl_(Component *comp, bool has_loop) {
+   if (has_loop) {
+     comp->component_state_ |= COMPONENT_HAS_LOOP;
+   }
++  if (this->components_.capacity() == 0)
++    this->components_.reserve(ESPHOME_COMPONENT_COUNT);
+   this->components_.push_back(comp);
+ }
+ void Application::setup() {
+@@ -72,9 +152,121 @@ void Application::setup() {
+   // Initialize looping_components_ early so enable_pending_loops_() works during setup
+   this->calculate_looping_components_();
+ 
++  if (this->coreinstall_owner_ != nullptr) {
++    this->setup_pass_(true);
++    if (this->coreinstall_pending_ != nullptr && this->coreinstall_pending_()) {
++#ifdef USE_ESP32
++      s_setup_marker[0] = 0;
++#endif
++      clear_setup_skips();
++      ESP_LOGI(TAG, "Waiting for the corepackages");
++      this->app_state_ |= STATUS_LED_WARNING;
++      do {
++        this->scheduler_tick_(MillisInternal::get());
++        {
++          ComponentPhaseGuard phase_guard{*this};
++          for (Component *part : this->coreinstall_parts_) {
++            if (part == nullptr || (part->get_component_state() & COMPONENT_STATE_MASK) == COMPONENT_STATE_CONSTRUCTION)
++              continue;
++            this->loop_component_start_time_ = MillisInternal::get();
++            part->call();
++            this->feed_wdt();
++          }
++          if ((this->coreinstall_owner_->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION) {
++            this->loop_component_start_time_ = MillisInternal::get();
++            this->coreinstall_owner_->call();
++            this->feed_wdt();
++          }
++        }
++        yield();
++      } while (this->coreinstall_pending_());
++    }
++    if (this->coreinstall_start_ != nullptr) {
++#ifdef USE_ESP32
++      s_setup_marker[0] = 0;
++#endif
++      const size_t before = this->components_.size();
++      this->coreinstall_start_();
++      if (this->components_.size() != before)
++        this->core_components_added_();
++    }
++  }
++  this->setup_pass_(false);
++  if (this->coreinstall_resume_ != nullptr)
++    this->coreinstall_resume_();
++
++  // Setup is complete. Reconcile STATUS_LED_WARNING: the slow-setup path
++  // above may have forced it on, and any status_clear_warning() calls
++  // from components during setup were intentional no-ops (gated by
++  // APP_STATE_SETUP_COMPLETE). Walk components once here to pick up the
++  // real state. STATUS_LED_ERROR is never artificially forced, so its
++  // clear path always works and needs no reconciliation. Finally, set
++  // APP_STATE_SETUP_COMPLETE so subsequent warning clears go through
++  // the normal walk-and-clear path.
++  if (!this->any_component_has_status_flag_(STATUS_LED_WARNING))
++    this->app_state_ &= ~STATUS_LED_WARNING;
++  this->app_state_ |= APP_STATE_SETUP_COMPLETE;
++#ifdef USE_PREFERENCE_SLOT_SEARCH
++  rtc_pref_release_snapshot();
++#endif
++
++#ifdef USE_ESP32
++  s_setup_marker[0] = 0;
++#endif
++  ESP_LOGI(TAG, "setup() finished successfully!");
++
++  // Trim the scheduler freelist of its post-boot peak once startup churn settles.
++  this->scheduler.set_timeout(this, SCHEDULER_FREELIST_TRIM_DELAY_MS, [this]() { this->scheduler.trim_freelist(); });
++
++#ifdef USE_SETUP_PRIORITY_OVERRIDE
++  // Clear setup priority overrides to free memory
++  clear_setup_priority_overrides();
++#endif
++
++  wake_setup();
++
++  // Ensure all active looping components are in LOOP state.
++  // Components after the last blocking component only got one call() during setup
++  // (CONSTRUCTION→SETUP) and never received the second call() (SETUP→LOOP).
++  // The main loop calls loop() directly, bypassing call()'s state machine.
++  for (uint16_t i = 0; i < this->looping_components_active_end_; i++) {
++    this->looping_components_[i]->set_component_state_(COMPONENT_STATE_LOOP);
++  }
++
++  if (this->boot_dump_held_) {
++    this->boot_dump_pending_ = true;
++  } else {
++    this->schedule_dump_config();
++  }
++}
++
++bool Application::coreinstall_part_(Component *component) const {
++  for (uint8_t i = 0; i < this->coreinstall_count_; i++) {
++    if (this->coreinstall_parts_[i] == component)
++      return true;
++  }
++  return component == this->coreinstall_owner_;
++}
++
++void Application::setup_pass_(bool parts_only) {
+   for (uint32_t i = 0; i < this->components_.size(); i++) {
+     Component *component = this->components_[i];
+-
++    if (this->coreinstall_owner_ != nullptr) {
++      if (parts_only && !this->coreinstall_part_(component))
++        continue;
++      if ((component->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION)
++        continue;
++    }
++    this->setup_done_ = i;
++    this->setup_progressed_();
++#ifdef USE_ESP32
++    const bool owner = component == this->coreinstall_owner_;
++    if (!owner && this->setup_left_out_(component))
++      continue;
++    s_setup_marker[0] = owner ? SETUP_MARKER_KEEP : SETUP_MARKER_MAGIC;
++    s_setup_marker[1] = i;
++    s_setup_marker[2] = setup_name_(component);
++#endif
+     // Update loop_component_start_time_ before calling each component during setup
+     this->loop_component_start_time_ = MillisInternal::get();
+     component->call();
+@@ -88,6 +280,11 @@ void Application::setup() {
+     // component has warning set.
+     this->app_state_ |= STATUS_LED_WARNING;
+ 
++    if (this->coreinstall_owner_ != nullptr) {
++      this->setup_hold_(component);
++      continue;
++    }
++
+     do {
+       // Service scheduler and process pending loop enables to handle GPIO
+       // interrupts during setup. During setup we always run the component
+@@ -106,43 +303,106 @@ void Application::setup() {
+       yield();
+     } while (!component->can_proceed() && !component->is_failed());
+   }
++}
+ 
+-  // Setup is complete. Reconcile STATUS_LED_WARNING: the slow-setup path
+-  // above may have forced it on, and any status_clear_warning() calls
+-  // from components during setup were intentional no-ops (gated by
+-  // APP_STATE_SETUP_COMPLETE). Walk components once here to pick up the
+-  // real state. STATUS_LED_ERROR is never artificially forced, so its
+-  // clear path always works and needs no reconciliation. Finally, set
+-  // APP_STATE_SETUP_COMPLETE so subsequent warning clears go through
+-  // the normal walk-and-clear path.
+-  if (!this->any_component_has_status_flag_(STATUS_LED_WARNING))
+-    this->app_state_ &= ~STATUS_LED_WARNING;
+-  this->app_state_ |= APP_STATE_SETUP_COMPLETE;
+-#ifdef USE_PREFERENCE_SLOT_SEARCH
+-  rtc_pref_release_snapshot();
+-#endif
++void Application::core_components_added_() {
++  insertion_sort_by_priority<decltype(this->components_.begin()), &Component::get_actual_setup_priority>(
++      this->components_.begin(), this->components_.end());
++  size_t looping = 0;
++  for (Component *component : this->components_)
++    looping += component->has_overridden_loop() ? 1 : 0;
++  if (looping > this->looping_components_.capacity()) {
++    Component **storage = RAMAllocator<Component *>(RAMAllocator<Component *>::ALLOC_INTERNAL).allocate(looping);
++    if (storage == nullptr) {
++      ESP_LOGE(TAG, "No internal RAM for the loop list of %u components", static_cast<unsigned>(looping));
++      return;
++    }
++    this->looping_components_.clear();
++    this->looping_components_.init(std::span<Component *>(storage, looping));
++  } else {
++    this->looping_components_.clear();
++  }
++  this->calculate_looping_components_();
++}
+ 
+-  ESP_LOGI(TAG, "setup() finished successfully!");
++void Application::setup_hold_(Component *component) {
++  do {
++    this->scheduler_tick_(MillisInternal::get());
++    {
++      ComponentPhaseGuard phase_guard{*this};
++      for (Component *other : this->components_) {
++        if ((other->get_component_state() & COMPONENT_STATE_MASK) == COMPONENT_STATE_CONSTRUCTION)
++          continue;
++        this->loop_component_start_time_ = MillisInternal::get();
++        other->call();
++        this->feed_wdt();
++      }
++    }
++    yield();
++  } while (!component->can_proceed() && !component->is_failed());
++}
+ 
+-  // Trim the scheduler freelist of its post-boot peak once startup churn settles.
+-  this->scheduler.set_timeout(this, SCHEDULER_FREELIST_TRIM_DELAY_MS, [this]() { this->scheduler.trim_freelist(); });
++uint8_t Application::setup_percent() const {
++  const size_t count = this->components_.size();
++  if (count <= this->setup_first_)
++    return this->setup_from_;
++  const size_t span = count - this->setup_first_;
++  const size_t done = this->setup_done_ > this->setup_first_ ? this->setup_done_ - this->setup_first_ : 0;
++  return static_cast<uint8_t>(this->setup_from_ + (this->setup_to_ - this->setup_from_) * std::min<size_t>(done, span) / span);
++}
+ 
+-#ifdef USE_SETUP_PRIORITY_OVERRIDE
+-  // Clear setup priority overrides to free memory
+-  clear_setup_priority_overrides();
++int32_t Application::last_setup_index() {
++#ifdef USE_ESP32
++  if (s_setup_marker[0] == SETUP_MARKER_MAGIC)
++    return static_cast<int32_t>(s_setup_marker[1]);
+ #endif
++  return -1;
++}
+ 
+-  wake_setup();
+-
+-  // Ensure all active looping components are in LOOP state.
+-  // Components after the last blocking component only got one call() during setup
+-  // (CONSTRUCTION→SETUP) and never received the second call() (SETUP→LOOP).
+-  // The main loop calls loop() directly, bypassing call()'s state machine.
++void Application::setup_added_components(size_t first) {
++  if (this->components_.size() > first + 1)
++    insertion_sort_by_priority<decltype(this->components_.begin()), &Component::get_actual_setup_priority>(
++        this->components_.begin() + first, this->components_.end());
++  for (size_t i = first; i < this->components_.size(); i++) {
++    if (this->stop_setup_) {
++      for (size_t rest = i; rest < this->components_.size(); rest++)
++        this->components_[rest]->set_component_state_(COMPONENT_STATE_FAILED);
++      break;
++    }
++    if (static_cast<int32_t>(i) == this->setup_skip_) {
++      ESP_LOGE(TAG, "Component %u crashed during its setup: left out", static_cast<unsigned>(i));
++      this->components_[i]->set_component_state_(COMPONENT_STATE_FAILED);
++      this->setup_skip_ = -1;
++      continue;
++    }
++#ifdef USE_ESP32
++    if (this->setup_skippable_ && this->setup_left_out_(this->components_[i]))
++      continue;
++    s_setup_marker[0] = this->setup_skippable_ ? SETUP_MARKER_MAGIC : SETUP_MARKER_KEEP;
++    s_setup_marker[1] = static_cast<uint32_t>(i);
++    s_setup_marker[2] = setup_name_(this->components_[i]);
++#endif
++    this->setup_done_ = static_cast<uint32_t>(i);
++    this->setup_progressed_();
++    this->loop_component_start_time_ = MillisInternal::get();
++    this->components_[i]->call();
++    this->scheduler.process_to_add();
++    this->feed_wdt();
++  }
++#ifdef USE_ESP32
++  s_setup_marker[0] = 0;
++#endif
++  this->stop_setup_ = false;
++  this->looping_components_.clear();
++  this->calculate_looping_components_();
+   for (uint16_t i = 0; i < this->looping_components_active_end_; i++) {
+     this->looping_components_[i]->set_component_state_(COMPONENT_STATE_LOOP);
+   }
+-
+-  this->schedule_dump_config();
++  if (this->boot_dump_held_) {
++    this->boot_dump_pending_ = true;
++  } else {
++    this->schedule_dump_config();
++  }
+ }
+ 
+ void Application::process_dump_config_() {
+@@ -162,8 +422,7 @@ void Application::process_dump_config_() {
+ }
+ 
+ uint32_t Application::run_due_polls_(uint32_t now) {
+-  now = PollingComponent::run_due_polls(this->components_.data(), this->components_.data() + this->components_.size(),
+-                                        now);
++  now = PollingComponent::run_due_polls(this->components_, now);
+ #ifndef ESPHOME_THREAD_SINGLE
+   // Timers set in update() wait in to_add_, where next_schedule_in() cannot see them
+   this->scheduler.process_to_add();
+@@ -278,51 +537,84 @@ void Application::run_powerdown_hooks() {
+ }
+ 
+ void Application::teardown_components(uint32_t timeout_ms) {
+-  const uint32_t start_time = MillisInternal::get();
+-  const size_t num_components = this->components_.size();
++  uint32_t start_time = MillisInternal::get();
++
++  std::vector<Component *> pending_components(this->components_.rbegin(), this->components_.rend());
++  size_t num_components = pending_components.size();
++
++  uint32_t now = start_time;
++  size_t pending_count = num_components;
+ 
+-  // Teardown algorithm
++  // Teardown Algorithm
+   // ==================
+-  // Each pass calls teardown() on every pending component, in reverse setup order (the opposite of the
+-  // setup_priority order Application::setup() sorted them into), matching run_safe_shutdown_hooks() above.
+-  // A component that returns true is done and its bit is cleared, so later passes skip it; one that returns
+-  // false is called again on the next pass, after a 1 ms delay for its I/O. Passes repeat until every
+-  // component is done or timeout_ms runs out.
++  // We iterate through pending components, calling teardown() on each.
++  // Components that return false (need more time) are copied forward
++  // in the array. Components that return true (finished) are skipped.
++  //
++  // The compaction happens in-place during iteration:
++  //   - still_pending tracks the write position (where to put next pending component)
++  //   - i tracks the read position (which component we're testing)
++  //   - When teardown() returns false, we copy component[i] to component[still_pending]
++  //   - When teardown() returns true, we just skip it (don't increment still_pending)
++  //
++  // Example with 4 components where B can teardown immediately:
++  //
++  // Start:
++  //   pending_components: [A, B, C, D]
++  //   pending_count: 4    ^----------^
++  //
++  // Iteration 1:
++  //   i=0: A needs more time → keep at pos 0 (no copy needed)
++  //   i=1: B finished → skip
++  //   i=2: C needs more time → copy to pos 1
++  //   i=3: D needs more time → copy to pos 2
+   //
+-  // components_ does not change after setup, so one bit per component index tracks what is pending. This
+-  // keeps the stack small while the teardown() callbacks run on top of it: a copy of the pointer list
+-  // would cost 4 bytes per component.
++  // After iteration 1:
++  //   pending_components: [A, C, D | D]
++  //   pending_count: 3    ^--------^
+   //
+-  // Example with 4 components A, B, C, D in setup order (each pass goes D, C, B, A):
+-  //   Pass 1: D needs more time, C done, B needs more time, A done   pending: B, D
+-  //   Pass 2: D done, B needs more time                              pending: B
+-  //   Pass 3: B done                                                 pending: none
+-  std::bitset<ESPHOME_COMPONENT_COUNT> pending;
+-  pending.set();
++  // Iteration 2:
++  //   i=0: A finished → skip
++  //   i=1: C needs more time → copy to pos 0
++  //   i=2: D finished → skip
++  //
++  // After iteration 2:
++  //   pending_components: [C | C, D, D]  (positions 1-3 have old values)
++  //   pending_count: 1    ^--^
+ 
+-  uint32_t now = start_time;
+-  size_t pending_count = num_components;
+   while (pending_count > 0 && (now - start_time) < timeout_ms) {
++    // Feed watchdog during teardown to prevent triggering
+     this->feed_wdt_with_time(now);
+ 
+-    for (size_t i = num_components; i-- > 0;) {
+-      if (pending[i] && this->components_[i]->teardown()) {
+-        pending[i] = false;
+-        --pending_count;
++    // Process components and compact the array, keeping only those still pending
++    size_t still_pending = 0;
++    for (size_t i = 0; i < pending_count; ++i) {
++      if (!pending_components[i]->teardown()) {
++        // Component still needs time, copy it forward
++        if (still_pending != i) {
++          pending_components[still_pending] = pending_components[i];
++        }
++        ++still_pending;
+       }
++      // Component finished teardown, skip it (don't increment still_pending)
+     }
++    pending_count = still_pending;
+ 
++    // Give some time for I/O operations if components are still pending
+     if (pending_count > 0) {
+       esphome::internal::wakeable_delay(1);
+     }
++
++    // Update time for next iteration
+     now = MillisInternal::get();
+   }
+ 
+-  // Connections are down by now, so these warnings only reach the serial log.
+-  for (size_t i = num_components; i-- > 0;) {
+-    if (pending[i]) {
++  if (pending_count > 0) {
++    // Note: At this point, connections are either disconnected or in a bad state,
++    // so this warning will only appear via serial rather than being transmitted to clients
++    for (size_t i = 0; i < pending_count; ++i) {
+       ESP_LOGW(TAG, "%s did not complete teardown within %" PRIu32 " ms",
+-               LOG_STR_ARG(this->components_[i]->get_component_log_str()), timeout_ms);
++               LOG_STR_ARG(pending_components[i]->get_component_log_str()), timeout_ms);
+     }
+   }
+ }
+diff --git a/esphome/core/application.h b/esphome/core/application.h
+index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..dccb08d99aa580e81993d7a43252cb0f0fbcccc5 100644
+--- a/esphome/core/application.h
++++ b/esphome/core/application.h
+@@ -37,6 +37,7 @@
+ #endif
+ #include "esphome/core/wake.h"
+ #include "esphome/core/entity_includes.h"
++#include "esphome/core/entity_list.h"
+ 
+ #ifdef USE_RUNTIME_STATS
+ namespace esphome::runtime_stats {
+@@ -145,9 +146,22 @@ class Application {
+ 
+ // NOLINTBEGIN(bugprone-macro-parentheses)
+ #define ENTITY_TYPE_(type, singular, plural, count, upper) \
+-  template<typename U = type, typename... A> void register_##singular(U * /*obj*/, A... /*args*/) { \
+-    static_assert(sizeof(U) == 0, \
+-                  "Entities are created by code generation; creating them at run time is not supported"); \
++  void register_##singular(type *obj) { \
++    if (this->plural##_.push_back(obj) && this->is_setup_complete()) { \
++      this->entities_changed_(); \
++      this->entity_event_callbacks_.call(#singular, obj, true); \
++    } \
++  } \
++  void register_##singular(type *obj, const char *name, uint32_t object_id_hash, uint32_t entity_fields) { \
++    obj->configure_entity_(name, object_id_hash, entity_fields); \
++    entity_settings_registered(obj); \
++    this->register_##singular(obj); \
++  } \
++  void unregister_##singular(type *obj) { \
++    if (this->plural##_.remove(obj)) { \
++      this->entities_changed_(); \
++      this->entity_event_callbacks_.call(#singular, obj, false); \
++    } \
+   }
+ #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
+   ENTITY_TYPE_(type, singular, plural, count, upper)
+@@ -252,6 +266,80 @@ class Application {
+   uint32_t get_loop_interval() const { return static_cast<uint32_t>(this->loop_interval_); }
+ 
+   void schedule_dump_config() { this->dump_config_at_ = 0; }
++  void hold_boot_dump() { this->boot_dump_held_ = true; }
++  void release_boot_dump() {
++    this->boot_dump_held_ = false;
++    if (this->boot_dump_pending_) {
++      this->boot_dump_pending_ = false;
++      this->schedule_dump_config();
++    }
++  }
++  size_t component_count() const { return this->components_.size(); }
++  bool has_component(const Component *component) const {
++    return std::find(this->components_.begin(), this->components_.end(), component) != this->components_.end();
++  }
++  uint32_t setup_done() const { return this->setup_done_; }
++  uint32_t setup_done_{0};
++  void setup_added_components(size_t first);
++  void set_setup_range(uint8_t from, uint8_t to, size_t first) {
++    this->setup_from_ = from;
++    this->setup_to_ = to;
++    this->setup_first_ = first;
++    this->setup_progressed_();
++  }
++  uint8_t setup_percent() const;
++  void set_setup_progress_callback(void (*callback)(void *), void *arg) {
++    this->setup_progress_callback_ = callback;
++    this->setup_progress_arg_ = arg;
++  }
++  void setup_progressed_() {
++    if (this->setup_progress_callback_ != nullptr)
++      this->setup_progress_callback_(this->setup_progress_arg_);
++  }
++  void (*setup_progress_callback_)(void *){nullptr};
++  void *setup_progress_arg_{nullptr};
++  uint8_t setup_from_{10};
++  uint8_t setup_to_{90};
++  size_t setup_first_{0};
++  void stop_setup() { this->stop_setup_ = true; }
++  void set_setup_skip(int32_t index) { this->setup_skip_ = index; }
++  static int32_t last_setup_index();
++  void set_setup_skippable(bool skippable) { this->setup_skippable_ = skippable; }
++  static void adopt_setup_crash();
++  static void clear_setup_skips();
++  bool setup_left_out_(Component *component);
++#ifdef USE_ESP32
++  static uint32_t setup_name_(Component *component);
++#endif
++  bool stop_setup_{false};
++  bool setup_skippable_{true};
++  int32_t setup_skip_{-1};
++
++  static constexpr uint8_t COREINSTALL_PARTS_MAX = 8;
++  void add_coreinstall_part(Component *component) {
++    if (component != nullptr && this->coreinstall_count_ < COREINSTALL_PARTS_MAX)
++      this->coreinstall_parts_[this->coreinstall_count_++] = component;
++  }
++  void set_coreinstall(Component *owner, bool (*pending)(), void (*resume)(), void (*start)()) {
++    this->coreinstall_owner_ = owner;
++    this->coreinstall_pending_ = pending;
++    this->coreinstall_resume_ = resume;
++    this->coreinstall_start_ = start;
++  }
++  void register_core_component(Component *comp, bool has_loop) { this->register_component_impl_(comp, has_loop); }
++  bool core_package_starting() const { return this->core_package_starting_; }
++  void set_core_package_starting(bool starting) { this->core_package_starting_ = starting; }
++  bool coreinstall_part_(Component *component) const;
++  void setup_pass_(bool parts_only);
++  void setup_hold_(Component *component);
++  void core_components_added_();
++  Component *coreinstall_parts_[COREINSTALL_PARTS_MAX]{};
++  Component *coreinstall_owner_{nullptr};
++  bool (*coreinstall_pending_)(){nullptr};
++  void (*coreinstall_resume_)(){nullptr};
++  void (*coreinstall_start_)(){nullptr};
++  bool core_package_starting_{false};
++  uint8_t coreinstall_count_{0};
+ 
+   /// Minimum interval between real arch_feed_wdt() calls in Application::loop(); component loops and scheduler
+   /// items still feed after every op. Set per platform by loop_wdt_limits_ms() in core/config.py.
+@@ -332,6 +420,36 @@ class Application {
+   /// (bit 6) to avoid costing additional RAM.
+   bool is_setup_complete() const { return (this->app_state_ & APP_STATE_SETUP_COMPLETE) != 0; }
+ 
++  void notify_entities_changed() {
++    if (this->is_setup_complete())
++      this->entities_changed_();
++  }
++  bool packages_busy() const { return this->packages_busy_; }
++  void set_packages_busy(bool busy) {
++    this->packages_busy_ = busy;
++    if (busy || !this->entities_dirty_)
++      return;
++    this->entities_dirty_ = false;
++    this->entities_changed_callbacks_.call();
++  }
++  template<typename F> void add_on_entities_changed_callback(F &&callback) {
++    this->entities_changed_callbacks_.add(std::forward<F>(callback));
++  }
++  bool packages_loaded() const { return this->packages_loaded_; }
++  void set_packages_loaded(bool loaded) {
++    if (loaded == this->packages_loaded_)
++      return;
++    this->packages_loaded_ = loaded;
++    if (loaded)
++      this->packages_loaded_callbacks_.call();
++  }
++  template<typename F> void add_on_packages_loaded_callback(F &&callback) {
++    this->packages_loaded_callbacks_.add(std::forward<F>(callback));
++  }
++  template<typename F> void add_on_entity_event_callback(F &&callback) {
++    this->entity_event_callbacks_.add(std::forward<F>(callback));
++  }
++
+ // Helper macro for entity getter method declarations
+ #ifdef USE_DEVICES
+ #define GET_ENTITY_METHOD(entity_type, entity_name, entities_member) \
+@@ -364,7 +482,7 @@ class Application {
+ // Entity getter methods (generated from entity_types.h)
+ // NOLINTBEGIN(bugprone-macro-parentheses)
+ #define ENTITY_TYPE_(type, singular, plural, count, upper) \
+-  auto get_##plural() const { return AppList<type, count>(app_lists::APP_##upper##_LIST); } \
++  auto &get_##plural() const { return this->plural##_; } \
+   GET_ENTITY_METHOD(type, singular, plural)
+ #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
+   ENTITY_TYPE_(type, singular, plural, count, upper)
+@@ -561,12 +679,38 @@ class Application {
+   uint16_t current_loop_index_{0};             // For safe reentrant modifications during iteration
+ 
+   // 1-byte members (grouped together to minimize padding)
++  bool boot_dump_held_{false};
++  bool boot_dump_pending_{false};
++  bool packages_loaded_{true};
++  bool packages_busy_{false};
++  bool entities_dirty_{false};
++  void entities_changed_() {
++    if (this->packages_busy_) {
++      this->entities_dirty_ = true;
++      return;
++    }
++    this->entities_changed_callbacks_.call();
++  }
+   uint8_t app_state_{0};
+   bool in_loop_{false};
+   volatile bool has_pending_enable_loop_requests_{false};
+ 
++  LazyCallbackManager<void()> entities_changed_callbacks_;
++  LazyCallbackManager<void()> packages_loaded_callbacks_;
++  LazyCallbackManager<void(const char *, EntityBase *, bool)> entity_event_callbacks_;
++
+   // StaticVectors (largest members - contain actual array data inline)
+-  StaticVector<Component *, ESPHOME_COMPONENT_COUNT> components_{};
++  std::vector<Component *> components_{};
++
++// Entity StaticVector fields (generated from entity_types.h)
++// NOLINTBEGIN(bugprone-macro-parentheses)
++#define ENTITY_TYPE_(type, singular, plural, count, upper) EntityList<type *, count> plural##_{};
++#define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
++  ENTITY_TYPE_(type, singular, plural, count, upper)
++#include "esphome/core/entity_types.h"
++#undef ENTITY_TYPE_
++#undef ENTITY_CONTROLLER_TYPE_
++  // NOLINTEND(bugprone-macro-parentheses)
+ };
+ 
+ /// Global storage of Application pointer - only one Application can exist.
+@@ -691,13 +835,13 @@ inline uint32_t ESPHOME_ALWAYS_INLINE Application::scheduler_tick_(uint32_t now)
+   return now;
+ }
+ 
+-inline uint32_t ESPHOME_ALWAYS_INLINE PollingComponent::run_due_polls(Component *const *first, Component *const *last,
+-                                                                      uint32_t now) {
++template<typename List>
++inline uint32_t ESPHOME_ALWAYS_INLINE PollingComponent::run_due_polls(const List &components, uint32_t now) {
+   // Far default, lowered by each armed poller below
+   App.next_poll_due_ = now + std::numeric_limits<int32_t>::max();
+   const uint32_t tick = now;
+-  for (; first != last; ++first) {
+-    Component *component = *first;
++  for (size_t i = 0; i < components.size(); i++) {
++    Component *component = components[i];
+     // Plain components never have the armed bit
+     if ((component->component_state_ & COMPONENT_POLLER_ARMED) == 0)
+       continue;
+diff --git a/esphome/core/automation.h b/esphome/core/automation.h
+index ba46943ffeafd781e58d66f57a2398cf8f795dc3..0c6a4976ee37f41ac5a0e7a320503708fe35f8ef 100644
+--- a/esphome/core/automation.h
++++ b/esphome/core/automation.h
+@@ -592,7 +592,16 @@ template<typename... Ts> class Trigger {
+       return;
+     this->automation_parent_->trigger(x...);
+   }
+-  void set_automation_parent(Automation<Ts...> *automation_parent) { this->automation_parent_ = automation_parent; }
++  void set_automation_parent(Automation<Ts...> *automation_parent) {
++    this->automation_parent_ = automation_parent;
++    note_registration(
++        [](void *target, void *automation, void *) {
++          auto *trigger = static_cast<Trigger<Ts...> *>(target);
++          if (trigger->automation_parent_ == automation)
++            trigger->automation_parent_ = nullptr;
++        },
++        this, automation_parent, nullptr);
++  }
+ 
+   /// Stop any action connected to this trigger.
+   void stop_action() {
+diff --git a/esphome/core/commands.cpp b/esphome/core/commands.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c305a48c779131e72ddb5f10afff3fee0d0c7ec3
+--- /dev/null
++++ b/esphome/core/commands.cpp
+@@ -0,0 +1,259 @@
++#include "commands.h"
++
++#include <cstdio>
++#include <cstring>
++
++#include "esphome/core/application.h"
++
++namespace esphome {
++
++static constexpr uint32_t COMMAND_TIMEOUT_MS = 30000;
++static constexpr uint32_t COMMAND_ID_MASK = 0x7FFFFFFF;
++
++CommandRegistry global_commands;
++
++static const CommandHooks HOOKS = {
++    []() -> uint16_t { return global_commands.count(); },
++    [](uint16_t index, char *buffer, size_t size) -> size_t { return global_commands.name(index, buffer, size); },
++    [](const char *name, const char *args, size_t length, CommandAnswer answer, void *context) {
++      global_commands.call(name, args, length, answer, context);
++    },
++    [](void *context) { global_commands.drop(context); },
++};
++
++static size_t escaped_size(const char *text) {
++  size_t size = 0;
++  for (const char *c = text; *c != '\0'; c++) {
++    const auto value = static_cast<uint8_t>(*c);
++    size += value == '"' || value == '\\' ? 2 : value < 0x20 ? 6 : 1;
++  }
++  return size;
++}
++
++static size_t escape(char *out, const char *text) {
++  size_t size = 0;
++  for (const char *c = text; *c != '\0'; c++) {
++    const auto value = static_cast<uint8_t>(*c);
++    if (value == '"' || value == '\\') {
++      out[size++] = '\\';
++      out[size++] = *c;
++    } else if (value < 0x20) {
++      size += snprintf(out + size, 7, "\\u%04x", value);
++    } else {
++      out[size++] = *c;
++    }
++  }
++  return size;
++}
++
++static constexpr char ENVELOPE_SUCCESS[] = "{\"success\":";
++static constexpr char ENVELOPE_ERROR[] = ",\"error\":\"";
++static constexpr char ENVELOPE_DATA[] = "\",\"data\":";
++
++size_t CommandRegistry::envelope_size(const char *error, size_t length) {
++  return sizeof(ENVELOPE_SUCCESS) - 1 + 5 + sizeof(ENVELOPE_ERROR) - 1 + escaped_size(error) +
++         sizeof(ENVELOPE_DATA) - 1 + (length != 0 ? length : 4) + 1 + 1;
++}
++
++size_t CommandRegistry::envelope(char *buffer, size_t size, bool success, const char *error, const uint8_t *data,
++                                 size_t length) {
++  if (size < envelope_size(error, length))
++    return 0;
++  size_t at = 0;
++  const auto put = [&](const char *text, size_t count) {
++    std::memcpy(buffer + at, text, count);
++    at += count;
++  };
++  put(ENVELOPE_SUCCESS, sizeof(ENVELOPE_SUCCESS) - 1);
++  put(success ? "true" : "false", success ? 4 : 5);
++  put(ENVELOPE_ERROR, sizeof(ENVELOPE_ERROR) - 1);
++  at += escape(buffer + at, error);
++  put(ENVELOPE_DATA, sizeof(ENVELOPE_DATA) - 1);
++  if (data != nullptr && length != 0) {
++    put(reinterpret_cast<const char *>(data), length);
++  } else {
++    put("null", 4);
++  }
++  buffer[at++] = '}';
++  buffer[at] = '\0';
++  return at;
++}
++
++void CommandRegistry::add(Command *command) {
++  this->commands_.push_back(command);
++  note_registration(&CommandRegistry::remove_, this, command, nullptr);
++  this->changed_();
++}
++
++void CommandRegistry::add_provider(CommandProvider *provider) {
++  this->providers_.push_back(provider);
++  note_registration(&CommandRegistry::remove_provider_, this, provider, nullptr);
++  this->changed_();
++}
++
++void CommandRegistry::remove_(void *registry, void *command, void *) {
++  auto *self = static_cast<CommandRegistry *>(registry);
++  if (std::erase(self->commands_, static_cast<Command *>(command)) == 0)
++    return;
++  if (self->commands_.empty())
++    std::vector<Command *>().swap(self->commands_);
++  self->changed_();
++}
++
++void CommandRegistry::remove_provider_(void *registry, void *provider, void *) {
++  auto *self = static_cast<CommandRegistry *>(registry);
++  if (std::erase(self->providers_, static_cast<CommandProvider *>(provider)) == 0)
++    return;
++  if (self->providers_.empty())
++    std::vector<CommandProvider *>().swap(self->providers_);
++  self->changed_();
++}
++
++void CommandRegistry::changed_() {
++  const bool empty = this->commands_.empty() && this->providers_.empty();
++  command_hooks = empty ? nullptr : &HOOKS;
++  if (empty) {
++    for (auto &pending : this->pending_) {
++      if (pending.call_id != 0)
++        this->respond(pending.call_id, false, "gone");
++    }
++  }
++  this->change_callbacks_.call();
++}
++
++uint16_t CommandRegistry::count() const {
++  size_t total = this->commands_.size();
++  for (const CommandProvider *provider : this->providers_)
++    total += provider->command_count();
++  return static_cast<uint16_t>(total);
++}
++
++size_t CommandRegistry::copy_(const char *text, char *buffer, size_t size) {
++  if (size == 0)
++    return 0;
++  const size_t length = std::min<size_t>(strlen(text), size - 1);
++  std::memcpy(buffer, text, length);
++  buffer[length] = '\0';
++  return length;
++}
++
++const CommandProvider *CommandRegistry::provider_of_(uint16_t &index) const {
++  index -= this->commands_.size();
++  for (const CommandProvider *provider : this->providers_) {
++    const uint16_t count = provider->command_count();
++    if (index < count)
++      return provider;
++    index -= count;
++  }
++  return nullptr;
++}
++
++size_t CommandRegistry::name(uint16_t index, char *buffer, size_t size) const {
++  if (index < this->commands_.size())
++    return copy_(this->commands_[index]->name(), buffer, size);
++  const CommandProvider *provider = this->provider_of_(index);
++  return provider != nullptr ? provider->command_name(index, buffer, size) : copy_("", buffer, size);
++}
++
++uint8_t CommandRegistry::arg_count(uint16_t index) const {
++  if (index < this->commands_.size())
++    return this->commands_[index]->arg_count();
++  const CommandProvider *provider = this->provider_of_(index);
++  return provider != nullptr ? provider->command_arg_count(index) : 0;
++}
++
++size_t CommandRegistry::arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const {
++  if (index < this->commands_.size())
++    return copy_(this->commands_[index]->arg_name(arg), buffer, size);
++  const CommandProvider *provider = this->provider_of_(index);
++  return provider != nullptr ? provider->command_arg_name(index, arg, buffer, size) : copy_("", buffer, size);
++}
++
++CommandArgType CommandRegistry::arg_type(uint16_t index, uint8_t arg) const {
++  if (index < this->commands_.size())
++    return this->commands_[index]->arg_type(arg);
++  const CommandProvider *provider = this->provider_of_(index);
++  return provider != nullptr ? provider->command_arg_type(index, arg) : COMMAND_ARG_STRING;
++}
++
++const void *CommandRegistry::owner(uint16_t index) const {
++  if (index < this->commands_.size())
++    return this->commands_[index];
++  return this->provider_of_(index);
++}
++
++void CommandRegistry::call(const char *name, const char *args, size_t length, CommandAnswer answer, void *context) {
++  Pending *slot = nullptr;
++  for (auto &pending : this->pending_) {
++    if (pending.call_id == 0) {
++      slot = &pending;
++      break;
++    }
++  }
++  if (slot == nullptr) {
++    answer(context, false, "busy", nullptr, 0);
++    return;
++  }
++  this->next_call_id_ = (this->next_call_id_ + 1) & COMMAND_ID_MASK;
++  if (this->next_call_id_ == 0)
++    this->next_call_id_ = 1;
++  const uint32_t call_id = this->next_call_id_;
++  *slot = {call_id, answer, context};
++  App.scheduler.set_timeout(slot, COMMAND_TIMEOUT_MS, [this, call_id]() { this->respond(call_id, false, "timeout"); });
++  const char *problem = nullptr;
++  bool started = false;
++  bool found = false;
++  for (Command *command : this->commands_) {
++    if (strcmp(command->name(), name) != 0)
++      continue;
++    found = true;
++    started = command->run(args, length, call_id, &problem);
++    break;
++  }
++  for (size_t i = 0; !found && i < this->providers_.size(); i++) {
++    started = this->providers_[i]->run_command(name, args, length, call_id, &problem);
++    found = started || problem != nullptr;
++  }
++  if (!started)
++    this->respond(call_id, false, !found ? "unknown command" : problem != nullptr ? problem : "failed");
++}
++
++void CommandRegistry::respond(uint32_t call_id, bool success, const char *error, const uint8_t *data, size_t length) {
++  for (auto &pending : this->pending_) {
++    if (pending.call_id != call_id || call_id == 0)
++      continue;
++    const Pending found = pending;
++    App.scheduler.cancel_timeout(&pending);
++    pending = {};
++    found.answer(found.context, success, error, data, length);
++    return;
++  }
++}
++
++bool CommandRegistry::over_serial(uint32_t call_id) const {
++  for (const auto &pending : this->pending_) {
++    if (pending.call_id == call_id && call_id != 0)
++      return this->serial_answer_ != nullptr && pending.answer == this->serial_answer_;
++  }
++  return false;
++}
++
++void CommandRegistry::drop(void *context) {
++  for (auto &pending : this->pending_) {
++    if (pending.call_id == 0 || pending.context != context)
++      continue;
++    App.scheduler.cancel_timeout(&pending);
++    pending = {};
++  }
++}
++
++void CommandRegistry::drop_answers(CommandAnswer answer) {
++  for (auto &pending : this->pending_) {
++    if (pending.call_id == 0 || pending.answer != answer)
++      continue;
++    App.scheduler.cancel_timeout(&pending);
++    pending = {};
++  }
++}
++
++}
+diff --git a/esphome/core/commands.h b/esphome/core/commands.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..19d1e0c746045bc8e078eab57c95f3c254153b8f
+--- /dev/null
++++ b/esphome/core/commands.h
+@@ -0,0 +1,96 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "esphome/core/entity_base.h"
++#include "esphome/core/helpers.h"
++
++namespace esphome {
++
++enum CommandArgType : uint8_t {
++  COMMAND_ARG_BOOL = 0,
++  COMMAND_ARG_INT = 1,
++  COMMAND_ARG_FLOAT = 2,
++  COMMAND_ARG_STRING = 3,
++  COMMAND_ARG_BOOL_ARRAY = 4,
++  COMMAND_ARG_INT_ARRAY = 5,
++  COMMAND_ARG_FLOAT_ARRAY = 6,
++  COMMAND_ARG_STRING_ARRAY = 7,
++};
++
++class Command {
++ public:
++  virtual const char *name() const = 0;
++  virtual uint8_t arg_count() const = 0;
++  virtual const char *arg_name(uint8_t index) const = 0;
++  virtual CommandArgType arg_type(uint8_t index) const = 0;
++  virtual bool run(const char *args, size_t length, uint32_t call_id, const char **problem) = 0;
++};
++
++class CommandProvider {
++ public:
++  virtual uint16_t command_count() const = 0;
++  virtual size_t command_name(uint16_t index, char *buffer, size_t size) const = 0;
++  virtual uint8_t command_arg_count(uint16_t) const { return 0; }
++  virtual size_t command_arg_name(uint16_t, uint8_t, char *, size_t) const { return 0; }
++  virtual CommandArgType command_arg_type(uint16_t, uint8_t) const { return COMMAND_ARG_STRING; }
++  virtual bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
++                           const char **problem) = 0;
++};
++
++class CommandRegistry {
++ public:
++  void add(Command *command);
++  void add_provider(CommandProvider *provider);
++  const std::vector<Command *> &commands() const { return this->commands_; }
++
++  uint16_t count() const;
++  size_t name(uint16_t index, char *buffer, size_t size) const;
++  uint8_t arg_count(uint16_t index) const;
++  size_t arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const;
++  CommandArgType arg_type(uint16_t index, uint8_t arg) const;
++  const void *owner(uint16_t index) const;
++  void call(const char *name, const char *args, size_t length, CommandAnswer answer, void *context);
++  void drop(void *context);
++  void drop_answers(CommandAnswer answer);
++  void respond(uint32_t call_id, bool success, const char *error, const uint8_t *data = nullptr, size_t length = 0);
++  void finish(uint32_t call_id) { this->respond(call_id, true, ""); }
++  void set_serial_answer(CommandAnswer answer) { this->serial_answer_ = answer; }
++  bool over_serial(uint32_t call_id) const;
++
++  template<typename F> void add_on_change_callback(F &&callback) {
++    this->change_callbacks_.add(std::forward<F>(callback));
++  }
++
++  static size_t envelope_size(const char *error, size_t length);
++  static size_t envelope(char *buffer, size_t size, bool success, const char *error, const uint8_t *data,
++                         size_t length);
++
++ protected:
++  static constexpr uint8_t PENDING = 8;
++  struct Pending {
++    uint32_t call_id;
++    CommandAnswer answer;
++    void *context;
++  };
++  static size_t copy_(const char *text, char *buffer, size_t size);
++  const CommandProvider *provider_of_(uint16_t &index) const;
++  static void remove_(void *registry, void *command, void *unused);
++  static void remove_provider_(void *registry, void *provider, void *unused);
++  void changed_();
++
++  std::vector<Command *> commands_;
++  std::vector<CommandProvider *> providers_;
++  CallbackManager<void()> change_callbacks_;
++  CommandAnswer serial_answer_{nullptr};
++  std::array<Pending, PENDING> pending_{};
++  uint32_t next_call_id_{0};
++};
++
++extern CommandRegistry global_commands;
++
++}
+diff --git a/esphome/core/component.cpp b/esphome/core/component.cpp
+index 213fcef5721935f18d40aff255580680a1d5331f..fa308b5fcb47d992ac239d414dad7d3190e1ec89 100644
+--- a/esphome/core/component.cpp
++++ b/esphome/core/component.cpp
+@@ -412,18 +412,44 @@ void PollingComponent::call_setup() {
+   this->setup();
+ }
+ 
+-// Only pollers registered with App are polled
+ void PollingComponent::start_poller() {
++  if (!this->is_poller_armed_() && !App.has_component(this)) {
++    // A package runs its components itself, App never polls them
++    this->set_interval(InternalSchedulerID::POLLING_UPDATE, this->get_update_interval(), [this]() { this->update(); });
++    return;
++  }
+   const uint32_t interval = this->get_update_interval();
+   if (interval == SCHEDULER_DONT_RUN) {
+     this->component_state_ &= ~COMPONENT_POLLER_ARMED;
+     return;
+   }
+-  // Stagger the first update() as set_interval() does
++  // Stagger the first update() as an interval does
+   this->arm_poller_(millis() + Scheduler::calculate_interval_offset(interval));
+ }
+ 
+-void PollingComponent::stop_poller() { this->component_state_ &= ~COMPONENT_POLLER_ARMED; }
++void PollingComponent::stop_poller() {
++  if (this->is_poller_armed_()) {
++    this->component_state_ &= ~COMPONENT_POLLER_ARMED;
++    return;
++  }
++  // Clear the interval to suspend component
++  this->cancel_interval(InternalSchedulerID::POLLING_UPDATE);
++}
++
++bool PollingComponent::safe_mode_suspend() {
++  if (this->is_poller_armed_() || this->cancel_interval(InternalSchedulerID::POLLING_UPDATE)) {
++    this->component_state_ &= ~COMPONENT_POLLER_ARMED;
++    this->component_state_ |= COMPONENT_POLLER_SUSPENDED;
++  }
++  return true;
++}
++
++void PollingComponent::safe_mode_resume() {
++  if ((this->component_state_ & COMPONENT_POLLER_SUSPENDED) == 0)
++    return;
++  this->component_state_ &= ~COMPONENT_POLLER_SUSPENDED;
++  this->start_poller();
++}
+ 
+ uint32_t PollingComponent::get_update_interval() const { return this->update_interval_; }
+ 
+@@ -461,6 +487,20 @@ void clear_setup_priority_overrides() {
+ #endif
+ 
+ // Weak default for component_source_lookup - overridden by generated code
+-__attribute__((weak)) const LogString *component_source_lookup(uint8_t) { return LOG_STR("<unknown>"); }
++__attribute__((weak)) const LogString *component_source_lookup(uint8_t index) {
++  const char *extra = entity_string_extra(COMPONENT_SOURCE_CATEGORY, index);
++  return extra[0] != '\0' ? reinterpret_cast<const LogString *>(extra) : LOG_STR("<unknown>");
++}
++
++void component_source_add(Component *component, const char *name) {
++  component->component_source_index_ = entity_string_add(COMPONENT_SOURCE_CATEGORY, name);
++}
++
++void component_source_release(Component *component) {
++  if (component->component_source_index_ == 0)
++    return;
++  entity_string_release(COMPONENT_SOURCE_CATEGORY, component->component_source_index_);
++  component->component_source_index_ = 0;
++}
+ 
+ }  // namespace esphome
+diff --git a/esphome/core/component.h b/esphome/core/component.h
+index 59732098f251d30fded66b1a58204e39c3f0e286..ce59b7a8a4176c5baf00d4160c5b2e5fe0ccf6e9 100644
+--- a/esphome/core/component.h
++++ b/esphome/core/component.h
+@@ -69,6 +69,8 @@ inline constexpr uint32_t SCHEDULER_DONT_RUN = 4294967295UL;
+ /// Uses a separate NameType (NUMERIC_ID_INTERNAL) so IDs can never collide
+ /// with component-level NUMERIC_ID values, even if the uint32_t values overlap.
+ enum class InternalSchedulerID : uint32_t {
++  // Interval of a PollingComponent that a package runs
++  POLLING_UPDATE = 0,
+   STATUS_WARNING = 1,  // status_momentary_warning() without a name
+   STATUS_ERROR = 2,    // status_momentary_error() without a name
+ };
+@@ -95,6 +97,7 @@ inline constexpr uint8_t STATUS_LED_WARNING = 0x08;
+ inline constexpr uint8_t STATUS_LED_ERROR = 0x10;
+ // Component loop override flag uses bit 5 (set at registration time)
+ inline constexpr uint8_t COMPONENT_HAS_LOOP = 0x20;
++inline constexpr uint8_t COMPONENT_POLLER_SUSPENDED = 0x40;
+ // Bit 6 on Application::app_state_ (ONLY) — set at the end of
+ // Application::setup(). Component::status_clear_*_slow_path_() uses this to
+ // decide whether to propagate clears to App.app_state_. Never set on a
+@@ -108,6 +111,9 @@ inline constexpr uint8_t WARN_IF_BLOCKING_OVER_CS = 5U;  // 50ms in centiseconds
+ /// Lookup component source name by index (1-based). Generated by Python codegen.
+ /// Weak default returns "<unknown>" so builds without codegen still link.
+ const LogString *component_source_lookup(uint8_t index);
++class Component;
++void component_source_add(Component *component, const char *name);
++void component_source_release(Component *component);
+ 
+ #ifdef USE_RUNTIME_STATS
+ /// Inline runtime statistics — eliminates std::map lookup on every loop iteration.
+@@ -198,6 +204,9 @@ class Component {
+    */
+   virtual void on_powerdown() {}
+ 
++  virtual bool safe_mode_suspend() { return true; }
++  virtual void safe_mode_resume() {}
++
+   /// The state byte without COMPONENT_POLLER_ARMED.
+   uint8_t get_component_state() const { return static_cast<uint8_t>(this->component_state_ & ~COMPONENT_POLLER_ARMED); }
+ 
+@@ -289,6 +298,13 @@ class Component {
+    */
+   void enable_loop_soon_any_context();
+ 
++  void enable_pending_loop() {
++    if (this->pending_enable_loop_ && (this->component_state_ & COMPONENT_STATE_MASK) == COMPONENT_STATE_LOOP_DONE) {
++      this->pending_enable_loop_ = false;
++      this->set_component_state_(COMPONENT_STATE_LOOP);
++    }
++  }
++
+   bool is_failed() const { return (this->component_state_ & COMPONENT_STATE_MASK) == COMPONENT_STATE_FAILED; }
+ 
+   bool is_ready() const;
+@@ -364,6 +380,8 @@ class Component {
+  protected:
+   friend class Application;
+   friend class PollingComponent;  // run_due_polls() reads component_state_
++  friend void component_source_add(Component *component, const char *name);
++  friend void component_source_release(Component *component);
+   friend void ::setup();
+   friend void ::original_setup();
+ 
+@@ -580,12 +598,15 @@ class PollingComponent : public Component {
+   // Stop the poller, used for component.suspend. Main loop only.
+   void stop_poller();
+ 
++  bool safe_mode_suspend() override;
++  void safe_mode_resume() override;
++
+  protected:
+   friend class Application;
+ 
+   // Defined in application.h, which has App
+-  /// Run and re-arm each due poller in [first, last); returns the time after the last update(). Main loop only.
+-  static inline uint32_t run_due_polls(Component *const *first, Component *const *last, uint32_t now);
++  /// Run and re-arm each due poller; update() may append to the list
++  template<typename List> static inline uint32_t run_due_polls(const List &components, uint32_t now);
+   inline void arm_poller_(uint32_t deadline);
+   bool is_poller_armed_() const { return (this->component_state_ & COMPONENT_POLLER_ARMED) != 0; }
+   /// Clamp to [1, INT32_MAX] ms: 0 would keep the loop from sleeping
+diff --git a/esphome/core/component_iterator.cpp b/esphome/core/component_iterator.cpp
+index 3a497db741667255d583f7ee9227a1f2e9055ced..a51255836255132d22087aeabad2caf0c01c148e 100644
+--- a/esphome/core/component_iterator.cpp
++++ b/esphome/core/component_iterator.cpp
+@@ -2,15 +2,15 @@
+ 
+ #include "esphome/core/application.h"
+ 
+-#ifdef USE_API
+-#include "esphome/components/api/api_server.h"
++namespace esphome {
++
++#ifdef USE_COMPONENT_ITERATOR_SERVICES
++bool (*ComponentIterator::service_step_hook)(ComponentIterator *iterator) = nullptr;
+ #endif
+-#ifdef USE_API_USER_DEFINED_ACTIONS
+-#include "esphome/components/api/user_services.h"
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++bool (*ComponentIterator::camera_step_hook)(ComponentIterator *iterator) = nullptr;
+ #endif
+ 
+-namespace esphome {
+-
+ void ComponentIterator::begin(bool include_internal) {
+   this->state_ = IteratorState::BEGIN;
+   this->at_ = 0;
+@@ -46,12 +46,23 @@ bool ComponentIterator::advance_step_() {
+ #undef ENTITY_CONTROLLER_TYPE_
+       // NOLINTEND(bugprone-macro-parentheses)
+ 
+-#ifdef USE_API_USER_DEFINED_ACTIONS
++#ifdef USE_COMPONENT_ITERATOR_SERVICES
+     case IteratorState::SERVICE:
+-      return this->process_platform_item_(api::global_api_server->get_user_services(), &ComponentIterator::on_service);
++      if (ComponentIterator::service_step_hook == nullptr) {
++        advance_platform_();
++        return true;
++      }
++      return ComponentIterator::service_step_hook(this);
+ #endif
+ 
+-#ifdef USE_CAMERA
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++    case IteratorState::CAMERA:
++      if (ComponentIterator::camera_step_hook == nullptr) {
++        advance_platform_();
++        return true;
++      }
++      return ComponentIterator::camera_step_hook(this);
++#elif defined(USE_CAMERA)
+     case IteratorState::CAMERA: {
+       camera::Camera *camera_instance = camera::Camera::instance();
+       if (camera_instance != nullptr && (!camera_instance->is_internal() || this->include_internal_) &&
+@@ -75,10 +86,10 @@ bool ComponentIterator::advance_step_() {
+ 
+ bool ComponentIterator::on_end() { return true; }
+ bool ComponentIterator::on_begin() { return true; }
+-#ifdef USE_API_USER_DEFINED_ACTIONS
++#ifdef USE_COMPONENT_ITERATOR_SERVICES
+ bool ComponentIterator::on_service(api::UserServiceDescriptor *service) { return true; }
+ #endif
+-#ifdef USE_CAMERA
++#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
+ bool ComponentIterator::on_camera(camera::Camera *camera) { return true; }
+ #endif
+ }  // namespace esphome
+diff --git a/esphome/core/component_iterator.h b/esphome/core/component_iterator.h
+index fef3ea6c03f80982a415ffb0b4ab6d3acbbc9d41..27c507fdea8b10edee520e62afea7b1f47cf6404 100644
+--- a/esphome/core/component_iterator.h
++++ b/esphome/core/component_iterator.h
+@@ -10,11 +10,16 @@
+ 
+ namespace esphome {
+ 
+-#ifdef USE_API_USER_DEFINED_ACTIONS
++#ifdef USE_COMPONENT_ITERATOR_SERVICES
+ namespace api {
+ class UserServiceDescriptor;
+ }  // namespace api
+ #endif
++#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
++namespace camera {
++class Camera;
++}
++#endif
+ 
+ #ifdef USE_INFRARED
+ namespace infrared {
+@@ -59,11 +64,17 @@ class ComponentIterator {
+ #undef ENTITY_CONTROLLER_TYPE_
+ // NOLINTEND(bugprone-macro-parentheses)
+ // Non-entity and non-pure-virtual callbacks (have default implementations)
+-#ifdef USE_API_USER_DEFINED_ACTIONS
++#ifdef USE_COMPONENT_ITERATOR_SERVICES
+   virtual bool on_service(api::UserServiceDescriptor *service);
++  static bool service_step(ComponentIterator *iterator);
++  static bool (*service_step_hook)(ComponentIterator *iterator);
+ #endif
+-#ifdef USE_CAMERA
++#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
+   virtual bool on_camera(camera::Camera *camera);
++#endif
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++  static bool camera_step(ComponentIterator *iterator);
++  static bool (*camera_step_hook)(ComponentIterator *iterator);
+ #endif
+   virtual bool on_end();
+ 
+@@ -81,10 +92,10 @@ class ComponentIterator {
+ #undef ENTITY_TYPE_
+ #undef ENTITY_CONTROLLER_TYPE_
+ // NOLINTEND(bugprone-macro-parentheses)
+-#ifdef USE_API_USER_DEFINED_ACTIONS
++#ifdef USE_COMPONENT_ITERATOR_SERVICES
+     SERVICE,
+ #endif
+-#ifdef USE_CAMERA
++#if defined(USE_CAMERA) || defined(USE_COMPONENT_ITERATOR_CAMERA)
+     CAMERA,
+ #endif
+     MAX,
+diff --git a/esphome/core/config.py b/esphome/core/config.py
+index f49680840ad9555c223d09238ab3edcc39f42927..8d7efa3a8e8ad6caf078cc20c68d6754bff353b5 100644
+--- a/esphome/core/config.py
++++ b/esphome/core/config.py
+@@ -836,9 +836,10 @@ async def _add_automations(config):
+         (CONF_ON_LOOP, LoopCallback),
+     ):
+         for conf in config.get(key, []):
+-            await automation.build_component_automation(
+-                conf, component_class, conf.get(CONF_PRIORITY)
+-            )
++            with CORE.codegen_unit(automation.automation_unit(conf)):
++                await automation.build_component_automation(
++                    conf, component_class, conf.get(CONF_PRIORITY)
++                )
+ 
+ 
+ @coroutine_with_priority(CoroPriority.FINAL)
+@@ -862,10 +863,10 @@ async def _add_controller_registry_dispatch() -> None:
+     # calls on the controllers returned by esphome_controllers(), emitted as
+     #   static auto esphome_controllers() { return std::tuple{a, b}; }
+     controllers = CORE.data.get(KEY_CONTROLLER_REGISTRY_CONTROLLERS)
+-    if not controllers:
++    if not controllers and "package_manager" not in CORE.config:
+         return
+     cg.add_define("USE_CONTROLLER_REGISTRY")
+-    controllers = cg.ArrayInitializer(*controllers)
++    controllers = cg.ArrayInitializer(*(controllers or []))
+     cg.add_global(cg.RawStatement("#include <tuple>"))
+     cg.add_global(
+         cg.RawStatement(
+diff --git a/esphome/core/controller_dispatch.h b/esphome/core/controller_dispatch.h
+index fc6a03556dfd72f97f1e17027d987d2d12a4eb57..eb835fe728a27fe02be8a1f9ba8c6d756ed1e35c 100644
+--- a/esphome/core/controller_dispatch.h
++++ b/esphome/core/controller_dispatch.h
+@@ -12,6 +12,7 @@
+ #include <type_traits>
+ 
+ #include "esphome/core/controller_registry.h"
++#include "esphome/core/helpers.h"
+ 
+ namespace esphome {
+ 
+@@ -40,6 +41,13 @@ static_assert(controllers_satisfy_contract(static_cast<decltype(esphome_controll
+ #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
+   void ControllerRegistry::notify_##callback(type *obj) { \
+     std::apply([obj](auto *...controller) { (controller->on_##callback(obj), ...); }, esphome_controllers()); \
++    if (runtime_count_ != 0) { \
++      const bool entered = callback_call_enter != nullptr && callback_call_enter(); \
++      for (uint8_t i = 0; i < runtime_count_; i++) \
++        runtime_[i]->on_##callback(obj); \
++      if (entered) \
++        callback_call_leave(); \
++    } \
+   }
+ #include "esphome/core/entity_types.h"
+ #undef ENTITY_TYPE_
+diff --git a/esphome/core/controller_registry.cpp b/esphome/core/controller_registry.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..34d77015d7589692056b1e12f5ca5c6546120623
+--- /dev/null
++++ b/esphome/core/controller_registry.cpp
+@@ -0,0 +1,60 @@
++#include "esphome/core/controller_registry.h"
++
++#ifdef USE_CONTROLLER_REGISTRY
++
++#include "esphome/core/helpers.h"
++
++namespace esphome {
++
++RuntimeController **ControllerRegistry::runtime_{nullptr};
++uint8_t ControllerRegistry::runtime_count_{0};
++
++void ControllerRegistry::add_runtime_controller(RuntimeController *controller) {
++  RAMAllocator<RuntimeController *> allocator(RAMAllocator<RuntimeController *>::ALLOC_INTERNAL);
++  RuntimeController **grown = allocator.allocate(runtime_count_ + 1);
++  if (grown == nullptr)
++    return;
++  for (uint8_t i = 0; i < runtime_count_; i++)
++    grown[i] = runtime_[i];
++  grown[runtime_count_] = controller;
++  if (callback_change_begin != nullptr)
++    callback_change_begin(true);
++  RuntimeController **old = runtime_;
++  runtime_ = grown;
++  if (old != nullptr)
++    allocator.deallocate(old, runtime_count_);
++  runtime_count_++;
++  if (callback_change_end != nullptr)
++    callback_change_end();
++  note_registration(&ControllerRegistry::remove_runtime_controller_, controller, nullptr, nullptr);
++}
++
++void ControllerRegistry::remove_runtime_controller(RuntimeController *controller) {
++  for (uint8_t i = 0; i < runtime_count_; i++) {
++    if (runtime_[i] != controller)
++      continue;
++    for (uint8_t j = i; j + 1 < runtime_count_; j++)
++      runtime_[j] = runtime_[j + 1];
++    RAMAllocator<RuntimeController *> allocator(RAMAllocator<RuntimeController *>::ALLOC_INTERNAL);
++    if (runtime_count_ == 1) {
++      allocator.deallocate(runtime_, 1);
++      runtime_ = nullptr;
++    }
++    runtime_count_--;
++    return;
++  }
++}
++
++void ControllerRegistry::remove_runtime_controller_(void *controller, void *first, void *second) {
++  if (callback_change_begin != nullptr && !callback_change_begin(false)) {
++    retry_registration_undo();
++    return;
++  }
++  remove_runtime_controller(static_cast<RuntimeController *>(controller));
++  if (callback_change_end != nullptr)
++    callback_change_end();
++}
++
++}
++
++#endif
+diff --git a/esphome/core/controller_registry.h b/esphome/core/controller_registry.h
+index 8b1b6c7f9d56188db3d5963e6d08e307270ad59a..7e947738335c106d77b45fcb41d5450939c12b23 100644
+--- a/esphome/core/controller_registry.h
++++ b/esphome/core/controller_registry.h
+@@ -15,6 +15,19 @@ namespace esphome {
+  * controller_dispatch.h, included by the generated main.cpp, defines them as
+  * direct calls on the controllers registered through CORE.register_controller().
+  */
++class RuntimeController {
++ public:
++#define ENTITY_TYPE_(type, singular, plural, count, upper)
++#define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
++  virtual void on_##callback(type *obj) {}
++#include "esphome/core/entity_types.h"
++#undef ENTITY_TYPE_
++#undef ENTITY_CONTROLLER_TYPE_
++
++ protected:
++  ~RuntimeController() = default;
++};
++
+ class ControllerRegistry {
+  public:
+ // Notify method declarations (generated from entity_types.h)
+@@ -26,6 +39,14 @@ class ControllerRegistry {
+ #undef ENTITY_TYPE_
+ #undef ENTITY_CONTROLLER_TYPE_
+   // NOLINTEND(bugprone-macro-parentheses)
++
++  static void add_runtime_controller(RuntimeController *controller);
++  static void remove_runtime_controller(RuntimeController *controller);
++
++ protected:
++  static void remove_runtime_controller_(void *controller, void *first, void *second);
++  static RuntimeController **runtime_;
++  static uint8_t runtime_count_;
+ };
+ 
+ }  // namespace esphome
+diff --git a/esphome/core/defines.h b/esphome/core/defines.h
+index 47f57ca143a76d0189256a3e978fcabca494587b..4d0646d9357143319657facbd5fc3b976f44624d 100644
+--- a/esphome/core/defines.h
++++ b/esphome/core/defines.h
+@@ -113,6 +113,7 @@
+ #define USE_CLIMATE
+ #define USE_CLIMATE_PREFERENCES
+ #define USE_CLIMATE_VISUAL_OVERRIDES
++#define USE_COMPONENT_ITERATOR_CAMERA
+ #define USE_CONTROLLER_REGISTRY
+ #define USE_COUNTER_PREFERENCES
+ #define USE_COVER
+@@ -156,6 +157,9 @@
+ #define USE_ESP32_CAMERA_WINDOW
+ #define USE_ESP32_HOSTED
+ #define USE_ESP32_HOSTED_HTTP_UPDATE
++#define USE_ESP32_HOSTED_RX_STAGING_WRAP
++#define USE_ESP32_HOSTED_STORAGE_UPDATE
++#define USE_ESP32_IMPROV_STATE_CALLBACK
+ #define USE_ESP_NOW_HOSTED
+ #define USE_EVENT
+ #define USE_EXPONENTIAL_MOVING_AVERAGE_PREFERENCES
+@@ -163,8 +167,6 @@
+ #define USE_FAN
+ #define USE_FAN_PREFERENCES
+ #define USE_FILE
+-#define USE_FILE_LOG
+-#define USE_FILESYSTEM
+ #define USE_FONT
+ #define USE_FEEDBACK_COVER_ENDSTOP
+ #define USE_FEEDBACK_COVER_MOVEMENT
+@@ -190,6 +192,7 @@
+ #define USE_HTTP_REQUEST_ON_RESPONSE
+ #define USE_HTTP_REQUEST_OTA_WATCHDOG_TIMEOUT 8000  // NOLINT
+ #define USE_I2S_AUDIO_FULL_DUPLEX
++#define USE_I2S_AUDIO_ISR
+ #define USE_I2S_AUDIO_SPDIF_MODE
+ #define I2S_AUDIO_SPDIF_DMA_BUFFERS_COUNT 15
+ #define I2S_AUDIO_SPEAKER_DMA_BUFFER_DURATION_MS 10
+@@ -211,10 +214,8 @@
+ #define USE_LD2410S_VERSION
+ #define USE_LEDC_DITHERING
+ #define USE_LIGHT
+-#define USE_LIGHT_BRIGHTNESS
+ #define USE_LIGHT_EFFECTS
+ #define USE_LIGHT_FLASH_TRANSITION_LENGTH
+-#define USE_LIGHT_GAMMA_LUT
+ #define USE_LIGHT_PARTITION
+ #define USE_LIGHT_POWER_ESTIMATION
+ #define USE_LIGHT_PREFERENCES
+@@ -273,6 +274,7 @@
+ #define USE_LVGL_TABVIEW
+ #define USE_LVGL_TEXTAREA
+ #define USE_LVGL_TILEVIEW
++#define USE_LVGL_THORVG
+ #define USE_LVGL_TOUCHSCREEN
+ #define LV_USE_LOG 1
+ #define USE_M5STACK_UNIT_BLDC_PREFERENCES
+@@ -309,7 +311,6 @@
+ #define USE_LD600X_AREA_ID_PREFERENCES
+ #define USE_LD600X_VERSION_PREFERENCES
+ #define MDNS_SERVICE_COUNT 3
+-#define MIPI_DSI_ENABLE_PIN_COUNT 2
+ #define MIPI_RGB_ENABLE_PIN_COUNT 2
+ #define MIPI_SPI_ENABLE_PIN_COUNT 2
+ #define USE_MDNS_DYNAMIC_TXT
+@@ -434,6 +435,7 @@
+ #define USE_MEDIA_SOURCE
+ #define USE_MSA3XX_MOTION_CALLBACK
+ #define NETWORK_ACTIVE_INTERFACE_LISTENER_COUNT 1
++#define NETWORK_INTERFACE_COUNT 2
+ #define USE_NETWORK
+ #define USE_NETWORK_DEFAULT_ROUTE
+ #define USE_NETWORK_IPV4 true
+@@ -462,6 +464,7 @@
+ #define USE_NPM1300_STATUS_PUBLISHER
+ #define USE_NUMBER
+ #define USE_OPENTHERM_NUMBER_PREFERENCES
++#define USE_OTA_KEY_FROM_PREFERENCES
+ #define USE_OTA_COMPONENT_STATE_LISTENER
+ #define USE_OTA_STATE_LISTENER
+ #define OTA_STATE_CALLBACK_COUNT 2
+@@ -482,6 +485,10 @@
+ #define USE_PERIOD_DELTA_PREFERENCES
+ #define USE_PIPSOLAR_PI17
+ #define USE_POWER_SUPPLY
++#define USE_PREFERENCES_BACKUP
++#define USE_PREFERENCES_COMMANDS
++#define USE_PREFERENCES_INITIAL_SETTINGS "/settings.txt"
++#define PREFERENCES_INITIAL_SETTINGS_FORMAT "kv"
+ // Only defined by key-lookup preference backends; the slot-based platforms
+ // (esp8266, rp2040) never set it in generated builds, and their preferences
+ // managers do not provide load_from_key(), so the PreferencesKeyLookupContract
+@@ -521,6 +528,41 @@
+ #define USE_STATUS_LED
+ #define USE_STATUS_SENSOR
+ #define USE_STORAGE
++#define USE_STORAGE_CHANGE_FEED
++#define USE_STORAGE_COPY_CHUNK_SIZE 16384
++#define USE_STORAGE_DEVICE_NODES
++#define USE_STORAGE_JSON_EXTRACT
++#define USE_STORAGE_MAX_DEVICES 8
++#define USE_STORAGE_MAX_RECURSION_DEPTH 4
++#define USE_STORAGE_PATH_MAX 256
++#define USE_STORAGE_VFS_PATH_MAX 288
++#define USE_STORAGE_RAW_ACTIONS
++#define USE_STORAGE_REGEX_EXTRACT
++#define USE_STORAGE_TRANSFER_BUFFER
++#define USE_STORAGE_WORKER
++#define USE_STORAGE_WORKER_TASK
++// USE_STORAGE_FILE_SYSTEM_SELECT is deliberately absent: it gates storage/fatfs_select.h,
++// which includes FatFs's ff.h/diskio.h. Those come from a managed component that only exists
++// in a driver's build, so defining it here would leave static analysis with an unresolvable
++// include instead of extra coverage.
++#define USE_BINARY_STORAGE
++#define USE_BINARY_STORAGE_I2C
++#define USE_BINARY_STORAGE_I2C_FRAM
++#define USE_BINARY_STORAGE_I2C_EEPROM
++#define USE_BINARY_STORAGE_SPI
++#define USE_BINARY_STORAGE_SPI_FLASH
++#define USE_BINARY_STORAGE_SPI_FRAM
++#define USE_BINARY_STORAGE_SPI_MRAM
++#define USE_BINARY_STORAGE_ONEWIRE
++#define USE_BINARY_STORAGE_ONEWIRE_EEPROM
++#define USE_BINARY_STORAGE_LITTLEFS
++#define USE_BINARY_STORAGE_PREFILL
++#define USE_BINARY_STORAGE_NVS
++#define USE_BINARY_STORAGE_INPLACE_KV
++#define USE_SD_STORAGE
++#define USE_USB_STORAGE
++#define USE_WEBDAV_SERVER
++#define USE_HTTP_FILE_BROWSER
+ #define USE_SWITCH
+ #define USE_SWITCH_PREFERENCES
+ #define USE_SWITCH_STORAGE
+@@ -585,6 +627,7 @@
+ #define USE_UART_AUTO_BAUD
+ #define UART_AUTO_BAUD_SYNC_BYTE 0x55
+ #define USE_UART_DEBUGGER
++#define USE_UART_VIRTUAL
+ #define USE_UART_HARDWARE
+ #define USE_UART_TX_BREAK
+ #define USE_UART_WAKE_LOOP_ON_RX
+@@ -611,8 +654,15 @@
+ 
+ // Feature flags which do not work for zephyr
+ #ifndef USE_ZEPHYR
++#define USE_AUDIO_AAC_SUPPORT
++#define USE_AUDIO_CODEC_FLAC
++#define USE_AUDIO_CODEC_MP3
++#define USE_AUDIO_CODEC_OPUS
++#define USE_AUDIO_CODEC_WAV
+ #define AUDIO_FILE_MAX_FILES 4
++#define AUDIO_MAX_CHANNELS 8
+ #define USE_AUDIO_DAC
++#define USE_AUDIO_DEVICES
+ #define USE_AUDIO_FLAC_SUPPORT
+ #define USE_AUDIO_HTTP_CA_CERTIFICATE
+ #define USE_AUDIO_MP3_SUPPORT
+@@ -633,6 +683,7 @@
+ #define USE_API_LOOPBACK_CLIENTS
+ #define HOMEASSISTANT_STATE_SUBSCRIPTION_COUNT 1
+ #define USE_API_NOISE
++#define USE_API_NOISE_GENERATE
+ #define USE_API_OUTGOING_CONNECTION
+ #define API_OUTGOING_CONNECTION_PORT 6054
+ #define API_OUTGOING_CONNECTION_DELAY 60000
+@@ -662,6 +713,8 @@
+ #define USE_MD5
+ #define USE_NOISE
+ #define USE_NOISE_SPARE_EPHEMERAL
++#define USE_NOISE_STREAM
++#define USE_NOISE_STREAM_RUNTIME_KEY
+ #define USE_SHA256
+ #if !defined(USE_RP2) && !defined(USE_HOST)  // no MQTT backend or esp_wireguard library on RP2 and host
+ #define USE_MQTT
+@@ -739,8 +792,6 @@
+ // ESP32-specific feature flags
+ #ifdef USE_ESP32
+ #define USE_ESP32_CRASH_HANDLER
+-#define USE_FILESYSTEM_VFS
+-#define USE_STORAGE_LOCK
+ #define USE_ESP32_VASPRINTF_STUB
+ #define USE_ESP32_PM_TICK_OVERFLOW_GUARD
+ #define USE_MQTT_IDF_ENQUEUE
+@@ -758,6 +809,7 @@
+ #define USE_OTA_DOWNGRADE_PROTECTION
+ #define USE_OTA_PARTITIONS
+ #define USE_ESP32_MIN_CHIP_REVISION_SET
++#define USE_ESP32_PREFERENCES_STORAGE
+ #define USE_ESP32_NVS_PLAINTEXT_MIGRATION
+ #define USE_ESP32_RTC_PREFERENCES
+ #define USE_ESP32_SRAM1_AS_IRAM
+@@ -879,8 +931,6 @@
+ #define USE_WEBSERVER_PORT 80  // NOLINT
+ #define USE_WEBSERVER_GZIP
+ #define USE_WEBSERVER_SORTING
+-#define WEBSERVER_SORTING_ENTITY_COUNT 1  // NOLINT
+-#define WEBSERVER_SORTING_GROUP_COUNT 1   // NOLINT
+ #define USE_WEBSERVER_ALLOWED_ORIGINS
+ #define USE_WEBSERVER_ALLOW_ANY_ORIGIN
+ #define USE_WEBSERVER_CSS_INCLUDE
+@@ -922,6 +972,9 @@
+ #define ESPHOME_WIFI_POWER_SAVE_LISTENERS 2
+ #define USE_WIFI_RUNTIME_POWER_SAVE
+ #define USE_WIFI_RUNTIME_ROAMING_SUPPRESSION
++#define USE_WIFI_SAVED_NETWORKS
++#define WIFI_SAVED_NETWORKS_MAX 8
++#define USE_WIFI_SCAN_RESULTS_TRIGGER
+ #define USB_HOST_MAX_REQUESTS 16
+ #define USB_HOST_MAX_PACKET_SIZE 64
+ #define USE_USB_HOST_FIFO_CONFIG
+@@ -939,11 +992,6 @@
+     defined(USE_ESP32_VARIANT_ESP32S31) || defined(USE_ESP32_VARIANT_ESP32H4)
+ #define USE_SERIAL_PROXY_USB_IDENTITY
+ #endif
+-// The high-speed USB port only exists on the ESP32-P4
+-#ifdef USE_ESP32_VARIANT_ESP32P4
+-#define USE_USB_HOST_FULL_SPEED_ONLY
+-#define USE_USB_HOST_JTAG_PORT
+-#endif
+ // usb_host_uac supports only these variants
+ #if defined(USE_ESP32_VARIANT_ESP32P4) || defined(USE_ESP32_VARIANT_ESP32S2) || defined(USE_ESP32_VARIANT_ESP32S3) || \
+     defined(USE_ESP32_VARIANT_ESP32S31) || defined(USE_ESP32_VARIANT_ESP32H4)
+diff --git a/esphome/core/entity_base.cpp b/esphome/core/entity_base.cpp
+index f34b74aafca15ac35b9c9c0089c445ff65d36f92..2c0ddfefdd2f1ff3b25e10be6d263d44e3b655a6 100644
+--- a/esphome/core/entity_base.cpp
++++ b/esphome/core/entity_base.cpp
+@@ -6,12 +6,35 @@
+ #include "esphome/core/progmem.h"
+ #include "esphome/core/string_ref.h"
+ 
++#include <cstring>
+ #include <new>
+ 
+ namespace esphome {
+ 
+ ESPHOME_LOG_TAG(TAG, "entity_base");
+ 
++const EntityPublishHooks *entity_publish_hooks = nullptr;
++const char *(*entity_owner_title)(const EntityBase *entity) = nullptr;
++const EntityGroupEntry *entity_group_table = nullptr;
++uint16_t entity_group_count = 0;
++EntityGroupList *entity_group_lists = nullptr;
++
++static void remove_entity_groups(void *target, void *, void *) {
++  for (EntityGroupList **link = &entity_group_lists; *link != nullptr; link = &(*link)->next) {
++    if (*link == target) {
++      *link = (*link)->next;
++      return;
++    }
++  }
++}
++
++void add_entity_groups(EntityGroupList *list) {
++  list->next = entity_group_lists;
++  entity_group_lists = list;
++  note_registration(&remove_entity_groups, list, nullptr, nullptr);
++}
++const CommandHooks *command_hooks = nullptr;
++
+ #ifdef USE_ESP8266
+ namespace {
+ // RAM copies made by the deprecated get_name(), only for entities whose name is asked for. Remove before 2027.5.0
+@@ -106,9 +129,86 @@ void EntityBase::set_internal(bool internal) {
+ }
+ 
+ // Weak default lookup functions — overridden by generated code in main.cpp
+-__attribute__((weak)) const char *entity_device_class_lookup(uint8_t) { return ""; }
+-__attribute__((weak)) const char *entity_uom_lookup(uint8_t) { return ""; }
+-__attribute__((weak)) const char *entity_icon_lookup(uint8_t) { return ""; }
++__attribute__((weak)) const char *entity_device_class_lookup(uint8_t index) { return entity_string_extra(0, index); }
++__attribute__((weak)) const char *entity_uom_lookup(uint8_t index) { return entity_string_extra(1, index); }
++__attribute__((weak)) const char *entity_icon_lookup(uint8_t index) { return entity_string_extra(2, index); }
++
++namespace {
++struct EntityStringExtra {
++  const char *text;
++  uint8_t category;
++  uint8_t index;
++  uint8_t refs;
++};
++EntityStringExtra *entity_string_extras = nullptr;
++uint8_t entity_string_extra_count = 0;
++uint8_t entity_string_extra_capacity = 0;
++}
++
++uint8_t entity_string_add(uint8_t category, const char *text) {
++  if (text == nullptr || text[0] == '\0')
++    return 0;
++  for (uint8_t i = 0; i < entity_string_extra_count; i++) {
++    EntityStringExtra &extra = entity_string_extras[i];
++    if (extra.category == category && strcmp(extra.text, text) == 0 && extra.refs < UINT8_MAX) {
++      extra.refs++;
++      return extra.index;
++    }
++  }
++  uint8_t index = UINT8_MAX;
++  for (; index > 0; index--) {
++    bool used = false;
++    for (uint8_t i = 0; i < entity_string_extra_count && !used; i++)
++      used = entity_string_extras[i].category == category && entity_string_extras[i].index == index;
++    if (!used)
++      break;
++  }
++  if (index == 0)
++    return 0;
++  if (entity_string_extra_count == entity_string_extra_capacity) {
++    const uint8_t capacity = entity_string_extra_capacity == 0 ? 8 : entity_string_extra_capacity * 2;
++    RAMAllocator<EntityStringExtra> allocator(RAMAllocator<EntityStringExtra>::ALLOC_EXTERNAL);
++    EntityStringExtra *grown = allocator.allocate(capacity);
++    if (grown == nullptr)
++      return 0;
++    if (entity_string_extras != nullptr) {
++      memcpy(grown, entity_string_extras, entity_string_extra_count * sizeof(EntityStringExtra));
++      allocator.deallocate(entity_string_extras, entity_string_extra_capacity);
++    }
++    entity_string_extras = grown;
++    entity_string_extra_capacity = capacity;
++  }
++  entity_string_extras[entity_string_extra_count++] = EntityStringExtra{text, category, index, 1};
++  return index;
++}
++
++void entity_string_release(uint8_t category, uint8_t index) {
++  for (uint8_t i = 0; i < entity_string_extra_count; i++) {
++    EntityStringExtra &extra = entity_string_extras[i];
++    if (extra.category != category || extra.index != index)
++      continue;
++    if (--extra.refs == 0) {
++      memmove(&entity_string_extras[i], &entity_string_extras[i + 1],
++              (entity_string_extra_count - i - 1) * sizeof(EntityStringExtra));
++      entity_string_extra_count--;
++    }
++    break;
++  }
++  if (entity_string_extra_count == 0 && entity_string_extras != nullptr) {
++    RAMAllocator<EntityStringExtra>(RAMAllocator<EntityStringExtra>::ALLOC_EXTERNAL)
++        .deallocate(entity_string_extras, entity_string_extra_capacity);
++    entity_string_extras = nullptr;
++    entity_string_extra_capacity = 0;
++  }
++}
++
++const char *entity_string_extra(uint8_t category, uint8_t index) {
++  for (uint8_t i = 0; i < entity_string_extra_count; i++) {
++    if (entity_string_extras[i].category == category && entity_string_extras[i].index == index)
++      return entity_string_extras[i].text;
++  }
++  return "";
++}
+ 
+ static ProgmemStringRef table_ref(const char *s) { return {s, ESPHOME_strlen_P(s)}; }
+ 
+diff --git a/esphome/core/entity_base.h b/esphome/core/entity_base.h
+index 73dd2d23d2e585c3b08468bafb944b1544f501a9..73a3015423651c134e1ae1d2ad09ccac683d50d9 100644
+--- a/esphome/core/entity_base.h
++++ b/esphome/core/entity_base.h
+@@ -21,18 +21,17 @@ void original_setup();  // NOLINT(readability-redundant-declaration) - used by c
+ 
+ namespace esphome {
+ 
+-// MQTT registers on every exposed entity, so the list is held inline instead of allocated on first add.
+-#ifdef USE_MQTT
+-template<typename Sig> using EntityCallbackManager = CallbackManager<Sig>;
+-#else
+ template<typename Sig> using EntityCallbackManager = LazyCallbackManager<Sig>;
+-#endif
+ 
+ // Extern lookup functions for entity string tables.
+ // Generated code provides strong definitions; weak defaults return "".
+ extern const char *entity_device_class_lookup(uint8_t index);
+ extern const char *entity_uom_lookup(uint8_t index);
+ extern const char *entity_icon_lookup(uint8_t index);
++inline constexpr uint8_t COMPONENT_SOURCE_CATEGORY = 3;
++uint8_t entity_string_add(uint8_t category, const char *text);
++void entity_string_release(uint8_t category, uint8_t index);
++const char *entity_string_extra(uint8_t category, uint8_t index);
+ 
+ // Maximum device name length - keep in sync with validate_hostname() in esphome/core/config.py
+ static constexpr size_t ESPHOME_DEVICE_NAME_MAX_LEN = 31;
+@@ -70,6 +69,56 @@ enum EntityCategory : uint8_t {
+   ENTITY_CATEGORY_DIAGNOSTIC = 2,
+ };
+ 
++static constexpr uint8_t ENTITY_API_OFF = 1 << 0;
++static constexpr uint8_t ENTITY_MQTT_OFF = 1 << 1;
++static constexpr uint8_t ENTITY_WEB_OFF = 1 << 2;
++
++class EntityBase;
++
++struct EntityPublishHooks {
++  void (*registered)(EntityBase *entity);
++  uint16_t (*count)();
++  EntityBase *(*at)(uint16_t index, const char **kind);
++  uint8_t (*off)(const EntityBase *entity);
++  void (*set_off)(EntityBase *entity, uint8_t off, bool save);
++  void (*save)();
++};
++extern const EntityPublishHooks *entity_publish_hooks;
++extern const char *(*entity_owner_title)(const EntityBase *entity);
++
++struct EntityGroupEntry {
++  const EntityBase *entity;
++  const char *group;
++};
++extern const EntityGroupEntry *entity_group_table;
++extern uint16_t entity_group_count;
++inline void set_entity_groups(const EntityGroupEntry *table, uint16_t count) {
++  entity_group_table = table;
++  entity_group_count = count;
++}
++struct EntityGroupList {
++  const EntityGroupEntry *table;
++  uint16_t count;
++  EntityGroupList *next;
++};
++extern EntityGroupList *entity_group_lists;
++void add_entity_groups(EntityGroupList *list);
++
++using CommandAnswer = void (*)(void *context, bool success, const char *error, const uint8_t *data, size_t length);
++
++struct CommandHooks {
++  uint16_t (*count)();
++  size_t (*name)(uint16_t index, char *buffer, size_t size);
++  void (*call)(const char *name, const char *args, size_t length, CommandAnswer answer, void *context);
++  void (*drop)(void *context);
++};
++extern const CommandHooks *command_hooks;
++
++inline void entity_settings_registered(EntityBase *entity) {
++  if (entity_publish_hooks != nullptr)
++    entity_publish_hooks->registered(entity);
++}
++
+ // Bit layout for entity_fields parameter in configure_entity_().
+ // Keep in sync with _*_SHIFT constants in esphome/core/entity_helpers.py
+ static constexpr uint8_t ENTITY_FIELD_DC_SHIFT = 0;
+@@ -165,6 +214,9 @@ class EntityBase {
+   // Get the entity category.
+   EntityCategory get_entity_category() const { return static_cast<EntityCategory>(this->flags_.entity_category); }
+ 
++  uint8_t get_publish_off() const { return this->flags_.publish_off; }
++  void set_publish_off(uint8_t off) { this->flags_.publish_off = off & (ENTITY_API_OFF | ENTITY_MQTT_OFF); }
++
+   // Get this entity's device class into a stack buffer.
+   // On non-ESP8266: returns pointer to PROGMEM string directly (buffer unused).
+   // On ESP8266: copies from PROGMEM to buffer, returns buffer pointer.
+@@ -226,6 +278,10 @@ class EntityBase {
+   friend void ::setup();
+   friend void ::original_setup();
+   friend class Application;
++  friend void package_configure_entity_(EntityBase *entity, const char *name, uint32_t hash, uint32_t fields) {
++    entity->configure_entity_(name, hash, fields);
++    entity_settings_registered(entity);
++  }
+ 
+   /// Combined entity setup from codegen: set name, entity key, entity string indices, and flags.
+   /// Bit layout of entity_fields is defined by the ENTITY_FIELD_*_SHIFT constants above.
+@@ -280,7 +336,7 @@ class EntityBase {
+     uint8_t disabled_by_default : 1;
+     uint8_t has_state : 1;
+     uint8_t entity_category : 2;  // Supports up to 4 categories
+-    uint8_t reserved : 2;         // Reserved for future use
++    uint8_t publish_off : 2;
+   } flags_{};
+   // String table indices — packed into the 3 padding bytes after flags_
+ #ifdef USE_ENTITY_DEVICE_CLASS
+diff --git a/esphome/core/entity_helpers.py b/esphome/core/entity_helpers.py
+index 2445cff1161c3e8fcd88791ede06fd2ff799bc24..d237482689cd828693bf80234a68a44608388d91 100644
+--- a/esphome/core/entity_helpers.py
++++ b/esphome/core/entity_helpers.py
+@@ -17,6 +17,7 @@ from esphome.const import (
+     CONF_DISABLED_BY_DEFAULT,
+     CONF_ENDPOINT,
+     CONF_ENTITY_CATEGORY,
++    CONF_ENTITY_GROUP,
+     CONF_ICON,
+     CONF_ID,
+     CONF_INTERNAL,
+@@ -39,7 +40,7 @@ from esphome.core import (
+     CORE,
+     ID,
+     CoroPriority,
+-    app_lists,
++    EsphomeError,
+     core_data_accessor,
+     coroutine_with_priority,
+ )
+@@ -56,10 +57,9 @@ from esphome.cpp_generator import (
+     RawStatement,
+     add,
+     get_variable,
+-    progmem_lookup_table,
+     register_indexed_string,
+ )
+-from esphome.cpp_types import TEMPERATURE_UNITS
++from esphome.cpp_types import TEMPERATURE_UNITS, App
+ import esphome.final_validate as fv
+ from esphome.helpers import cpp_string_escape, fnv1_hash_name, sanitize, snake_case
+ from esphome.loader import get_component, get_platform
+@@ -196,13 +196,120 @@ def _ensure_tables_registered() -> None:
+     CORE.add_job(_generate_tables_job)
+ 
+ 
++def _generate_category_code(
++    table_var: str,
++    lookup_fn: str,
++    strings: dict[str, int],
++    *,
++    progmem_strings: bool = False,
++    category: int = 0,
++) -> str:
++    """Generate C++ code for one string category (PROGMEM pointer table + lookup).
++
++    Uses a PROGMEM array of string pointers. On ESP8266, pointers are stored
++    in flash (via PROGMEM) and read with progmem_read_ptr(). String literals
++    themselves remain in RAM but benefit from linker string deduplication.
++    Index 0 means "not set" and returns empty string.
++
++    When progmem_strings=True, each string is declared as a separate PROGMEM
++    char array. This ensures the string data itself is in flash on ESP8266
++    (where .rodata is RAM). On other platforms PROGMEM is a no-op.
++    """
++    if not strings:
++        return ""
++
++    sorted_strings = sorted(strings.items(), key=lambda x: x[1])
++    count = len(sorted_strings)
++
++    if progmem_strings:
++        # Emit individual PROGMEM char arrays so string data lives in flash
++        lines: list[str] = []
++        var_names: list[str] = []
++        for i, (s, _) in enumerate(sorted_strings):
++            var_name = f"{table_var}_STR_{i}"
++            var_names.append(var_name)
++            lines.append(
++                f"static const char {var_name}[] PROGMEM = {cpp_string_escape(s)};"
++            )
++        entries = ", ".join(var_names)
++        # Empty string must also be PROGMEM — on ESP8266, callers use strncpy_P
++        empty_var = f"{table_var}_EMPTY"
++        lines.append(f'static const char {empty_var}[] PROGMEM = "";')
++        lines.append(f"static const char *const {table_var}[] PROGMEM = {{{entries}}};")
++        lines.append(f"const char *{lookup_fn}(uint8_t index) {{")
++        lines.append(f"  if (index == 0) return {empty_var};")
++        lines.append(f"  if (index > {count}) return entity_string_extra({category}, index);")
++        lines.append(f"  return progmem_read_ptr(&{table_var}[index - 1]);")
++        lines.append("}")
++        return "\n".join(lines) + "\n"
++
++    entries = ", ".join(cpp_string_escape(s) for s, _ in sorted_strings)
++
++    return (
++        f"static const char *const {table_var}[] PROGMEM = {{{entries}}};\n"
++        f"const char *{lookup_fn}(uint8_t index) {{\n"
++        f'  if (index == 0) return "";\n'
++        f"  if (index > {count}) return entity_string_extra({category}, index);\n"
++        f"  return progmem_read_ptr(&{table_var}[index - 1]);\n"
++        f"}}\n"
++    )
++
++
+ _CATEGORY_CONFIGS = (
+-    ("ENTITY_DC_TABLE", "entity_device_class_lookup", "device_classes", True),
+-    ("ENTITY_UOM_TABLE", "entity_uom_lookup", "units", False),
+-    ("ENTITY_ICON_TABLE", "entity_icon_lookup", "icons", True),
++    ("ENTITY_DC_TABLE", "entity_device_class_lookup", "device_classes", True, 0),
++    ("ENTITY_UOM_TABLE", "entity_uom_lookup", "units", False, 1),
++    ("ENTITY_ICON_TABLE", "entity_icon_lookup", "icons", True, 2),
+ )
+ 
+ 
++_KEY_ENTITY_GROUPS = "entity_groups"
++
++
++def _register_entity_group(var: MockObj, group: str) -> None:
++    groups = CORE.data.setdefault(_KEY_ENTITY_GROUPS, [])
++    if not groups:
++        CORE.add_job(_entity_groups_job)
++    groups.append((var, group))
++
++
++@coroutine_with_priority(CoroPriority.FINAL)
++async def _entity_groups_job() -> None:
++    from esphome.cpp_generator import (
++        ArrayInitializer,
++        is_static_pointer,
++        shared_progmem_array,
++    )
++
++    groups = CORE.data[_KEY_ENTITY_GROUPS]
++    for var, group in groups:
++        if not is_static_pointer(var):
++            raise EsphomeError(
++                f"entity_group '{group}': the entity '{var}' has no address known at compile time"
++            )
++    table = shared_progmem_array(
++        "entity_groups_data",
++        cg.esphome_ns.struct("EntityGroupEntry"),
++        ArrayInitializer(
++            *(ArrayInitializer(var, group) for var, group in groups), multiline=True
++        ),
++        share=False,
++        constexpr=False,
++    )
++    from esphome.components.package_manager.build import package_pass
++
++    if not package_pass():
++        add(cg.esphome_ns.set_entity_groups(table, len(groups)))
++        return
++    list_type = cg.esphome_ns.struct("EntityGroupList")
++    node = cg.unique_global_id("entity_groups_list", list_type)
++    CORE.add_global_after_includes(
++        RawStatement(
++            f"static {list_type} {node}[1]{{{{{table}, {len(groups)}, nullptr}}}};"
++        )
++    )
++    add(cg.esphome_ns.add_entity_groups(MockObj(node)))
++
++
+ @coroutine_with_priority(CoroPriority.FINAL)
+ async def _generate_tables_job() -> None:
+     """Generate all entity string table C++ code as a FINAL-priority job.
+@@ -211,9 +318,13 @@ async def _generate_tables_job() -> None:
+     """
+     pool = _get_pool()
+     parts = ["namespace esphome {"]
+-    for table_var, lookup_fn, attr, progmem_strs in _CATEGORY_CONFIGS:
+-        code = progmem_lookup_table(
+-            table_var, lookup_fn, getattr(pool, attr), progmem_strings=progmem_strs
++    for table_var, lookup_fn, attr, progmem_strs, category in _CATEGORY_CONFIGS:
++        code = _generate_category_code(
++            table_var,
++            lookup_fn,
++            getattr(pool, attr),
++            progmem_strings=progmem_strs,
++            category=category,
+         )
+         if code:
+             parts.append(code)
+@@ -347,8 +458,7 @@ def finalize_entity_strings(var: MockObj, config: ConfigType) -> None:
+     # Build inline comment describing the packed flags for readability
+     comment = _describe_packed_flags(config, entity_category)
+     if (app_list := config.get(_KEY_APP_LIST)) is not None:
+-        app_lists.add_entity(app_list, var)
+-        expr = getattr(_APPLICATION, f"configure_{app_list}")(
++        expr = getattr(App, f"register_{app_list}")(
+             var, entity_name, entity_key, packed
+         )
+     else:
+@@ -444,6 +554,8 @@ async def _setup_entity_impl(var: MockObj, config: ConfigType, platform: str) ->
+     config[_KEY_DISABLED_BY_DEFAULT] = int(config[CONF_DISABLED_BY_DEFAULT])
+     if CONF_INTERNAL in config:
+         config[_KEY_INTERNAL] = int(config[CONF_INTERNAL])
++    if CONF_ENTITY_GROUP in config:
++        _register_entity_group(var, config[CONF_ENTITY_GROUP])
+     icon_idx = 0
+     if CONF_ICON in config:
+         # Add USE_ENTITY_ICON define when icons are used
+@@ -1207,6 +1319,11 @@ async def setup_entity_integrations(var: MockObj, config: ConfigType) -> MockObj
+     """
+     mqtt_ = None
+     if (mqtt_id := config.get(CONF_MQTT_ID)) is not None:
++        from esphome.components.package_manager.build import core_has
++
++        if not core_has("mqtt"):
++            mqtt_id = None
++    if mqtt_id is not None:
+         from esphome.components import mqtt
+ 
+         mqtt_ = cg.new_Pvariable(mqtt_id, var)
+diff --git a/esphome/core/entity_list.h b/esphome/core/entity_list.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..998d7061b5179c972d7d39c5b28a278521de512a
+--- /dev/null
++++ b/esphome/core/entity_list.h
+@@ -0,0 +1,109 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++#include "esphome/core/helpers.h"
++
++namespace esphome {
++
++template<typename T, size_t N> class EntityList {
++ public:
++  using value_type = T;
++
++  class const_iterator {
++   public:
++    const_iterator(const EntityList *list, size_t index) : list_(list), index_(index) {}
++    T operator*() const { return (*this->list_)[this->index_]; }
++    const_iterator &operator++() {
++      this->index_++;
++      return *this;
++    }
++    bool operator==(const const_iterator &other) const { return this->index_ == other.index_; }
++    bool operator!=(const const_iterator &other) const { return this->index_ != other.index_; }
++
++   protected:
++    const EntityList *list_;
++    size_t index_;
++  };
++
++  constexpr EntityList() noexcept {}
++  EntityList(const EntityList &) = delete;
++  EntityList &operator=(const EntityList &) = delete;
++
++  bool push_back(T value) {
++    if (this->fixed_count_ < N) {
++      this->fixed_[this->fixed_count_++] = value;
++      return true;
++    }
++    if (this->extra_count_ == this->extra_capacity_ && !this->grow_())
++      return false;
++    this->extra_[this->extra_count_++] = value;
++    return true;
++  }
++
++  bool remove(T value) {
++    for (size_t i = 0; i < this->fixed_count_; i++) {
++      if (this->fixed_[i] != value)
++        continue;
++      for (size_t j = i + 1; j < this->fixed_count_; j++)
++        this->fixed_[j - 1] = this->fixed_[j];
++      if (this->extra_count_ > 0) {
++        this->fixed_[this->fixed_count_ - 1] = this->extra_[0];
++        this->erase_extra_(0);
++      } else {
++        this->fixed_count_--;
++      }
++      return true;
++    }
++    for (size_t i = 0; i < this->extra_count_; i++) {
++      if (this->extra_[i] == value) {
++        this->erase_extra_(i);
++        return true;
++      }
++    }
++    return false;
++  }
++
++  size_t size() const { return this->fixed_count_ + this->extra_count_; }
++  bool empty() const { return this->size() == 0; }
++  T operator[](size_t i) const { return i < this->fixed_count_ ? this->fixed_[i] : this->extra_[i - this->fixed_count_]; }
++  const_iterator begin() const { return const_iterator(this, 0); }
++  const_iterator end() const { return const_iterator(this, this->size()); }
++
++ protected:
++  bool grow_() {
++    const uint16_t capacity = this->extra_capacity_ == 0 ? 4 : this->extra_capacity_ * 2;
++    RAMAllocator<T> allocator;
++    T *grown = allocator.allocate(capacity);
++    if (grown == nullptr)
++      return false;
++    for (uint16_t i = 0; i < this->extra_count_; i++)
++      grown[i] = this->extra_[i];
++    if (this->extra_ != nullptr)
++      allocator.deallocate(this->extra_, this->extra_capacity_);
++    this->extra_ = grown;
++    this->extra_capacity_ = capacity;
++    return true;
++  }
++
++  void erase_extra_(size_t index) {
++    for (size_t j = index + 1; j < this->extra_count_; j++)
++      this->extra_[j - 1] = this->extra_[j];
++    this->extra_count_--;
++    if (this->extra_count_ == 0) {
++      RAMAllocator<T>().deallocate(this->extra_, this->extra_capacity_);
++      this->extra_ = nullptr;
++      this->extra_capacity_ = 0;
++    }
++  }
++
++  std::array<T, N> fixed_;
++  size_t fixed_count_{0};
++  T *extra_{nullptr};
++  uint16_t extra_count_{0};
++  uint16_t extra_capacity_{0};
++};
++
++}
+diff --git a/esphome/core/gpio.h b/esphome/core/gpio.h
+index b0907dbae9024f6241ad0cdd04511e5681ef148e..b1006eaa977a9a22350f9b877deaba1e8bdb0771 100644
+--- a/esphome/core/gpio.h
++++ b/esphome/core/gpio.h
+@@ -42,6 +42,20 @@ static_assert(InternalGPIOPinContract<InternalGPIOPin>,
+               "The platform's internal pin class is missing part of the InternalGPIOPin surface "
+               "(esphome/core/gpio_pin.h)");
+ 
++inline InternalGPIOPin *internal_pin_from_number(int number, gpio::Flags flags, bool inverted = false) {
++#ifdef USE_ESP32
++  if (number < 0)
++    return nullptr;
++  auto *pin = new InternalGPIOPin();
++  pin->set_pin(static_cast<gpio_num_t>(number));
++  pin->set_flags(flags);
++  pin->set_inverted(inverted);
++  return pin;
++#else
++  return nullptr;
++#endif
++}
++
+ class Component;
+ 
+ namespace internal {
+diff --git a/esphome/core/helpers.cpp b/esphome/core/helpers.cpp
+index 2c28af62737e10945def90de4cfb8d5a5ce5fa4c..3a8aad4218bc09012ad6762520d418ef83622272 100644
+--- a/esphome/core/helpers.cpp
++++ b/esphome/core/helpers.cpp
+@@ -41,6 +41,23 @@ size_t buf_append_str_p(char *buf, size_t size, size_t pos, PGM_P str) {
+ 
+ ESPHOME_LOG_TAG(TAG, "helpers");
+ 
++bool (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second) = nullptr;
++void (*registration_target_gone)(void *target) = nullptr;
++bool (*registration_undo_retry)() = nullptr;
++void *registration_scope = nullptr;
++void (*registration_scope_undo)(void *scope) = nullptr;
++bool (*api_connected_hook)() = nullptr;
++uint16_t (*api_port_hook)() = nullptr;
++bool (*api_encryption_hook)() = nullptr;
++bool (*mqtt_connected_hook)() = nullptr;
++uint16_t (*webserver_port_hook)() = nullptr;
++bool (*package_stop_blocked)() = nullptr;
++bool package_stopping = false;
++bool (*callback_call_enter)() = nullptr;
++void (*callback_call_leave)() = nullptr;
++bool (*callback_change_begin)(bool wait) = nullptr;
++void (*callback_change_end)() = nullptr;
++
+ __attribute__((noinline, cold)) void *callback_manager_grow(void *data, uint16_t size, uint16_t &capacity,
+                                                             size_t elem_size) {
+   ESPHOME_DEBUG_ASSERT(size < UINT16_MAX);
+diff --git a/esphome/core/helpers.h b/esphome/core/helpers.h
+index 07e1adf39a1e00b5c55f90821391ed401cf9fab0..327407047303ed7117f8ca0d7cb8af39ba9a5641 100644
+--- a/esphome/core/helpers.h
++++ b/esphome/core/helpers.h
+@@ -2264,6 +2264,36 @@ template<typename R, typename... Ts> struct Callback<R(Ts...)> {
+   }
+ };
+ 
++using RegistrationUndo = void (*)(void *target, void *first, void *second);
++extern bool (*registration_hook)(RegistrationUndo undo, void *target, void *first, void *second);
++extern bool (*package_stop_blocked)();
++extern bool package_stopping;
++extern bool (*callback_call_enter)();
++extern void (*callback_call_leave)();
++extern bool (*callback_change_begin)(bool wait);
++extern void (*callback_change_end)();
++inline bool note_registration(RegistrationUndo undo, void *target, void *first, void *second) {
++  return registration_hook != nullptr && registration_hook(undo, target, first, second);
++}
++template<typename T> void registration_closure_undo(void *target, void *first, void *second) {
++  delete static_cast<T *>(second);
++}
++extern void (*registration_target_gone)(void *target);
++inline void note_registration_target_gone(void *target) {
++  if (registration_target_gone != nullptr)
++    registration_target_gone(target);
++}
++extern bool (*registration_undo_retry)();
++inline bool retry_registration_undo() {
++  return registration_undo_retry != nullptr && registration_undo_retry();
++}
++extern void *registration_scope;
++extern void (*registration_scope_undo)(void *scope);
++inline void undo_registration_scope(void *scope) {
++  if (registration_scope_undo != nullptr)
++    registration_scope_undo(scope);
++}
++
+ /// Single subscriber slot: an instance pointer plus a plain function pointer, two words, trivially copyable.
+ /// Built by aggregate init:
+ ///   InstanceCallback<void(int)> cb{this, [](void *self, int x) { static_cast<MyComponent *>(self)->on_x(x); }};
+@@ -2335,7 +2365,10 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
+ 
+  public:
+   CallbackManager() = default;
+-  ~CallbackManager() { ::operator delete(this->data_); }
++  ~CallbackManager() {
++    note_registration_target_gone(this);
++    ::operator delete(this->data_);
++  }
+ 
+   // Non-copyable (would alias data_), movable (for std::map support)
+   CallbackManager(const CallbackManager &) = delete;
+@@ -2355,14 +2388,24 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
+ 
+   /// Add any callable. Small trivially-copyable callables (like [this] lambdas)
+   /// are stored inline without heap allocation or std::function.
+-  template<typename F> void add(F &&callback) { this->add_(CbType::create(std::forward<F>(callback))); }
++  template<typename F> void add(F &&callback) {
++    const CbType cb = CbType::create(std::forward<F>(callback));
++    if constexpr (!CbType::template fits_inline<F>()) {
++      note_registration(&registration_closure_undo<std::decay_t<F>>, nullptr, reinterpret_cast<void *>(cb.fn_),
++                        cb.ctx_);
++    }
++    this->add_(cb);
++  }
+ 
+   /// Call all callbacks in this manager.
+   inline void ESPHOME_ALWAYS_INLINE call(const Ts &...args) {
+     if (this->size_ != 0) {
++      const bool entered = callback_call_enter != nullptr && callback_call_enter();
+       for (auto *it = this->data_, *end = it + this->size_; it != end; ++it) {
+         it->call(args...);
+       }
++      if (entered)
++        callback_call_leave();
+     }
+   }
+   uint16_t size() const { return this->size_; }
+@@ -2371,14 +2414,39 @@ template<typename... Ts> class CallbackManager<void(Ts...)> {
+   void operator()(const Ts &...args) { this->call(args...); }
+ 
+  protected:
++  template<size_t, typename...> friend class StaticCallbackManager;
+   /// Non-template core to avoid code duplication per lambda type.
+   /// Inline fast path; cold growth path is in helpers.cpp via callback_manager_grow().
+   void add_(CbType cb) {
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
+     if (this->size_ == this->capacity_) {
+       this->data_ =
+           static_cast<CbType *>(callback_manager_grow(this->data_, this->size_, this->capacity_, sizeof(CbType)));
+     }
+     this->data_[this->size_++] = cb;
++    if (callback_change_end != nullptr)
++      callback_change_end();
++    note_registration(&CallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
++  }
++  static void undo_(void *target, void *fn, void *ctx) {
++    if (callback_change_begin != nullptr && !callback_change_begin(false))
++      return;
++    auto *self = static_cast<CallbackManager *>(target);
++    for (uint16_t i = 0; i < self->size_; i++) {
++      if (reinterpret_cast<void *>(self->data_[i].fn_) != fn || self->data_[i].ctx_ != ctx)
++        continue;
++      for (uint16_t j = i + 1; j < self->size_; j++)
++        self->data_[j - 1] = self->data_[j];
++      if (--self->size_ == 0) {
++        ::operator delete(self->data_);
++        self->data_ = nullptr;
++        self->capacity_ = 0;
++      }
++      break;
++    }
++    if (callback_change_end != nullptr)
++      callback_change_end();
+   }
+   CbType *data_{nullptr};
+   uint16_t size_{0};
+@@ -2408,10 +2476,15 @@ template<size_t N, typename... X> class StaticCallbackManager;
+ 
+ template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
+  public:
++  ~StaticCallbackManager() { note_registration_target_gone(this); }
+   /// Add any callable. Small trivially-copyable callables (like [this] lambdas)
+   /// are stored inline without heap allocation.
+   template<typename F> void add(F &&callback) {
+-    auto cb = Callback<void(Ts...)>::create(std::forward<F>(callback));
++    const Callback<void(Ts...)> cb = Callback<void(Ts...)>::create(std::forward<F>(callback));
++    if constexpr (!Callback<void(Ts...)>::template fits_inline<F>()) {
++      note_registration(&registration_closure_undo<std::decay_t<F>>, nullptr, reinterpret_cast<void *>(cb.fn_),
++                        cb.ctx_);
++    }
+     this->add_({cb.ctx_, cb.fn_});
+   }
+   /// Add a slot that is already an instance plus function pointer, e.g. add({this, &MyClass::thunk}).
+@@ -2419,18 +2492,49 @@ template<size_t N, typename... Ts> class StaticCallbackManager<N, void(Ts...)> {
+ 
+   /// Call all callbacks in this manager.
+   template<typename D = void> void call(typename CallbackArg<Ts, D>::type... args) {
++    const bool entered = callback_call_enter != nullptr && callback_call_enter();
+     for (auto &cb : this->callbacks_)
+       cb.invoke(args...);
++    this->extra_.call(args...);
++    if (entered)
++      callback_call_leave();
+   }
+-  size_t size() const { return this->callbacks_.size(); }
++  size_t size() const { return this->callbacks_.size() + this->extra_.size(); }
+ 
+   /// Call all callbacks in this manager.
+   template<typename D = void> void operator()(typename CallbackArg<Ts, D>::type... args) { this->call(args...); }
+ 
+  protected:
+   /// Non-template core to avoid code duplication per lambda type.
+-  void add_(InstanceCallback<void(Ts...)> cb) { this->callbacks_.push_back(cb); }
++  void add_(InstanceCallback<void(Ts...)> cb) {
++    if (this->callbacks_.size() == N) {
++      this->extra_.add_({cb.fn, cb.instance});
++      return;
++    }
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
++    this->callbacks_.push_back(cb);
++    if (callback_change_end != nullptr)
++      callback_change_end();
++    note_registration(&StaticCallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn), cb.instance);
++  }
++  static void undo_(void *target, void *fn, void *ctx) {
++    if (callback_change_begin != nullptr && !callback_change_begin(false))
++      return;
++    auto &callbacks = static_cast<StaticCallbackManager *>(target)->callbacks_;
++    for (size_t i = 0; i < callbacks.size(); i++) {
++      if (reinterpret_cast<void *>(callbacks[i].fn) != fn || callbacks[i].instance != ctx)
++        continue;
++      for (size_t j = i + 1; j < callbacks.size(); j++)
++        callbacks[j - 1] = callbacks[j];
++      callbacks.resize(callbacks.size() - 1);
++      break;
++    }
++    if (callback_change_end != nullptr)
++      callback_change_end();
++  }
+   StaticVector<InstanceCallback<void(Ts...)>, N> callbacks_;
++  CallbackManager<void(Ts...)> extra_;
+ };
+ 
+ template<typename... X> class LazyCallbackManager;
+@@ -2458,7 +2562,10 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
+  public:
+   LazyCallbackManager() = default;
+   /// In practice this never runs (entities live for device lifetime) but included for correctness.
+-  ~LazyCallbackManager() { ::operator delete(this->block_); }
++  ~LazyCallbackManager() {
++    note_registration_target_gone(this);
++    ::operator delete(this->block_);
++  }
+ 
+   // Non-copyable and non-movable (entities are never copied or moved)
+   LazyCallbackManager(const LazyCallbackManager &) = delete;
+@@ -2467,7 +2574,14 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
+   LazyCallbackManager &operator=(LazyCallbackManager &&) = delete;
+ 
+   /// Add any callable. Allocates the block on first use.
+-  template<typename F> void add(F &&callback) { this->add_(CbType::create(std::forward<F>(callback))); }
++  template<typename F> void add(F &&callback) {
++    const CbType cb = CbType::create(std::forward<F>(callback));
++    if constexpr (!CbType::template fits_inline<F>()) {
++      note_registration(&registration_closure_undo<std::decay_t<F>>, nullptr, reinterpret_cast<void *>(cb.fn_),
++                        cb.ctx_);
++    }
++    this->add_(cb);
++  }
+ 
+   /// Call all callbacks in this manager. No-op if no callbacks registered.
+   /// The null check is always inline so an empty list costs no call.
+@@ -2487,8 +2601,35 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
+ 
+  protected:
+   /// Non-template core to avoid code duplication per lambda type.
+-  void add_(CbType cb) { callback_block_append(this->block_, &cb, sizeof(CbType)); }
+-  /// Allocated only by add_(), and nothing removes callbacks, so an allocated block is never empty.
++  void add_(CbType cb) {
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
++    callback_block_append(this->block_, &cb, sizeof(CbType));
++    if (callback_change_end != nullptr)
++      callback_change_end();
++    note_registration(&LazyCallbackManager::undo_, this, reinterpret_cast<void *>(cb.fn_), cb.ctx_);
++  }
++  static void undo_(void *target, void *fn, void *ctx) {
++    if (callback_change_begin != nullptr && !callback_change_begin(false))
++      return;
++    auto *self = static_cast<LazyCallbackManager *>(target);
++    if (self->block_ != nullptr) {
++      auto *cbs = entries(self->block_);
++      for (uint16_t i = 0; i < self->block_->size; i++) {
++        if (reinterpret_cast<void *>(cbs[i].fn_) != fn || cbs[i].ctx_ != ctx)
++          continue;
++        for (uint16_t j = i + 1; j < self->block_->size; j++)
++          cbs[j - 1] = cbs[j];
++        if (--self->block_->size == 0) {
++          ::operator delete(self->block_);
++          self->block_ = nullptr;
++        }
++        break;
++      }
++    }
++    if (callback_change_end != nullptr)
++      callback_change_end();
++  }
+   CallbackBlockHeader *block_{nullptr};
+ 
+  private:
+@@ -2497,11 +2638,14 @@ template<typename... Ts> class LazyCallbackManager<void(Ts...)> {
+   /// Left to GCC to inline: one call site inlines it, several share it out of line.
+   template<typename D = void>
+   static void call_all(CallbackBlockHeader *block, typename CallbackArg<Ts, D>::type... args) {
++    const bool entered = callback_call_enter != nullptr && callback_call_enter();
+     auto *it = entries(block);
+     auto *end = it + block->size;
+     do {
+       it->call(args...);
+     } while (++it != end);
++    if (entered)
++      callback_call_leave();
+   }
+ };
+ 
+@@ -2915,6 +3059,10 @@ template<class T> class RAMAllocator {
+ #endif
+   }
+ 
++  template<class U> constexpr bool operator==(const RAMAllocator<U> &other) const { return this->flags_ == other.flags_; }
++  template<class U> constexpr bool operator!=(const RAMAllocator<U> &other) const { return this->flags_ != other.flags_; }
++  template<class U> friend class RAMAllocator;
++
+  private:
+ #ifdef USE_ESP32
+   struct Caps {
+diff --git a/esphome/core/preference_backend.h b/esphome/core/preference_backend.h
+index f16d63262a5b01f0cf7ff9a30da591c4be045e3c..89b7059a508228a53e30c41006f118d880f40806 100644
+--- a/esphome/core/preference_backend.h
++++ b/esphome/core/preference_backend.h
+@@ -61,7 +61,7 @@ struct PreferenceBackend {
+ using ESPPreferenceBackend = PreferenceBackend;
+ static_assert(PreferenceBackendContract<PreferenceBackend>,
+               "The platform's preference backend is missing part of the PreferenceBackend surface");
+-static_assert(sizeof(PreferenceBackend) <= 8, "Every preference user holds a copy of the backend; keep it small");
++static_assert(sizeof(PreferenceBackend) <= 12,"Every preference user holds a copy of the backend; keep it small");
+ 
+ class ESPPreferenceObject {
+  public:
+diff --git a/esphome/core/scheduler.cpp b/esphome/core/scheduler.cpp
+index 07975208a26c66eab7823b2f6ead1a13eebcfffc..c8b5a11e86e6fe9d783580eff0c373679ee64344 100644
+--- a/esphome/core/scheduler.cpp
++++ b/esphome/core/scheduler.cpp
+@@ -671,6 +671,49 @@ uint32_t HOT Scheduler::execute_item_(SchedulerItem *item, uint32_t now) {
+ }
+ 
+ // Common implementation for cancel operations - handles locking
++void Scheduler::cancel_component(Component *component) {
++  SchedulerLockGuard guard{this->lock_};
++#ifndef ESPHOME_THREAD_SINGLE
++  this->mark_component_items_removed_locked_(this->defer_queue_, component);
++#endif
++  this->to_remove_.add_locked(this->mark_component_items_removed_locked_(this->items_, component));
++  this->mark_component_items_removed_locked_(this->to_add_, component);
++}
++
++void Scheduler::release_owned(bool (*owns)(const void *address, void *ctx), void *ctx) {
++  SchedulerLockGuard guard{this->lock_};
++  auto release = [this, owns, ctx](std::vector<SchedulerItem *> &container) {
++    uint32_t count = 0;
++    for (auto *item : container) {
++      if (item == nullptr)
++        continue;
++      const void *owner = item->get_name_type() == NameType::SELF_POINTER
++                              ? reinterpret_cast<const void *>(item->name_key_)
++                              : static_cast<const void *>(item->component);
++      const void *code = nullptr;
++      if (item->callback.invoke_ == &SchedulerCallback::invoke_boxed) {
++        std::memcpy(&code, &item->callback.boxed_.run, sizeof(code));
++      } else if (item->callback.invoke_ != nullptr) {
++        std::memcpy(&code, &item->callback.invoke_, sizeof(code));
++      }
++      if ((owner == nullptr || !owns(owner, ctx)) && (code == nullptr || !owns(code, ctx)))
++        continue;
++      if (!this->is_item_removed_locked_(item)) {
++        this->set_item_removed_(item, true);
++        count++;
++      }
++      item->callback.release_();
++      item->callback.invoke_ = nullptr;
++    }
++    return count;
++  };
++#ifndef ESPHOME_THREAD_SINGLE
++  release(this->defer_queue_);
++#endif
++  this->to_remove_.add_locked(release(this->items_));
++  release(this->to_add_);
++}
++
+ bool HOT Scheduler::cancel_item_(const void *owner, NameType name_type, uintptr_t key, SchedulerItem::Type type) {
+   SchedulerLockGuard guard{this->lock_};
+   // Public cancel path uses default find_first=false to cancel ALL matches because
+diff --git a/esphome/core/scheduler.h b/esphome/core/scheduler.h
+index 6cfd1bcbcc9ad8a9ee19cc385ccab5f96f57dd94..b41a066b6ad1e2bc1af2bd9a1d6f32ab82cf3cf6 100644
+--- a/esphome/core/scheduler.h
++++ b/esphome/core/scheduler.h
+@@ -146,6 +146,8 @@ class Scheduler {
+   void set_interval(const void *self, uint32_t interval, SchedulerCallback &&func);
+   bool cancel_timeout(const void *self);
+   bool cancel_interval(const void *self);
++  void cancel_component(Component *component);
++  void release_owned(bool (*owns)(const void *address, void *ctx), void *ctx);
+ 
+  protected:
+   struct SchedulerItem {
+@@ -459,6 +461,17 @@ class Scheduler {
+ #endif
+   }
+ 
++  size_t mark_component_items_removed_locked_(std::vector<SchedulerItem *> &container, Component *component) {
++    size_t count = 0;
++    for (auto *item : container) {
++      if (item != nullptr && item->get_component() == component && !this->is_item_removed_locked_(item)) {
++        this->set_item_removed_(item, true);
++        count++;
++      }
++    }
++    return count;
++  }
++
+   // Helper to set item removal flag (platform-specific)
+   // For ESPHOME_THREAD_MULTI_NO_ATOMICS platforms, the caller must hold the scheduler lock before calling this
+   // function. Uses memory_order_release when setting to true (for cancellation synchronization),
+diff --git a/esphome/core/util.h b/esphome/core/util.h
+index aa3098ba6522010b70b6e5fa4151d72f56187c2b..8b7262190e3371cc0f04e0e97edbc35d1e388957 100644
+--- a/esphome/core/util.h
++++ b/esphome/core/util.h
+@@ -11,6 +11,12 @@
+ 
+ namespace esphome {
+ 
++extern bool (*api_connected_hook)();
++extern uint16_t (*api_port_hook)();
++extern bool (*api_encryption_hook)();
++extern bool (*mqtt_connected_hook)();
++extern uint16_t (*webserver_port_hook)();
++
+ /// Return whether the node has at least one client connected to the native API.
+ ///
+ /// Inline so that hot-path callers (e.g. component loop() ticks that check connectivity every
+@@ -21,14 +27,14 @@ ESPHOME_ALWAYS_INLINE inline bool api_is_connected() {
+   return api::global_api_server != nullptr && api::global_api_server->is_connected();
+ }
+ #else
+-ESPHOME_ALWAYS_INLINE inline bool api_is_connected() { return false; }
++ESPHOME_ALWAYS_INLINE inline bool api_is_connected() { return api_connected_hook != nullptr && api_connected_hook(); }
+ #endif
+ 
+ /// Return whether the node has an active connection to an MQTT broker
+ #ifdef USE_MQTT
+ bool mqtt_is_connected();
+ #else
+-inline bool mqtt_is_connected() { return false; }
++inline bool mqtt_is_connected() { return mqtt_connected_hook != nullptr && mqtt_connected_hook(); }
+ #endif
+ 
+ /// Return whether the node has any form of "remote" connection via the API or to an MQTT broker
+diff --git a/esphome/coroutine.py b/esphome/coroutine.py
+index 8a825362270301d08e4fde088b4c2ee9ea9ce3f8..d21a4d207fe4322ce6a061df9a9ae38b3e79b7cf 100644
+--- a/esphome/coroutine.py
++++ b/esphome/coroutine.py
+@@ -315,6 +315,7 @@ class FakeEventLoop:
+     def __init__(self):
+         self._pending_tasks: list[_Task] = []
+         self._task_counter = 0
++        self.max_steps = 1000000
+ 
+     def add_job(self, func, *args, **kwargs):
+         """Add a job to the task queue,
+@@ -345,7 +346,7 @@ class FakeEventLoop:
+         i = 0
+         while self._pending_tasks:
+             i += 1
+-            if i > 1000000:
++            if i > self.max_steps:
+                 # Detect deadlock/circular dependency by measuring how many times tasks have been
+                 # executed. On the big tests/test1.yaml we only get to a fraction of this, so
+                 # this shouldn't be a problem.
+diff --git a/esphome/cpp_helpers.py b/esphome/cpp_helpers.py
+index 85505205f31d7f7abb50a27ac59ab7b447c8b2c7..1a7466a60852a4e12743761a2c1a43fb044938c7 100644
+--- a/esphome/cpp_helpers.py
++++ b/esphome/cpp_helpers.py
+@@ -1,7 +1,9 @@
+ from collections import Counter
+ from collections.abc import Awaitable, Callable, Hashable, Mapping
+ from dataclasses import dataclass, field
++import importlib
+ import logging
++import sys
+ from typing import TYPE_CHECKING, Any
+ 
+ from esphome.const import (
+@@ -34,12 +36,12 @@ from esphome.cpp_generator import (
+     add_global,
+     get_variable,
+     new_Pvariable,
+-    progmem_lookup_table,
+     register_indexed_string,
+     statement,
+     static_function,
+ )
+ from esphome.cpp_types import App
++from esphome.helpers import cpp_string_escape
+ from esphome.types import (
+     ConfigFragmentType,
+     ConfigType,
+@@ -163,15 +165,42 @@ def register_component_source(name: str) -> int:
+ def _generate_source_table_code(
+     table_var: str, lookup_fn: str, strings: dict[str, int]
+ ) -> str:
+-    """C++ PROGMEM table + ``const LogString *`` lookup (for LOG_STR_ARG) of component sources."""
+-    return progmem_lookup_table(
+-        table_var,
+-        lookup_fn,
+-        strings,
+-        return_type="const LogString *",
+-        fallback='LOG_STR("<unknown>")',
+-        progmem_strings=True,
+-    )
++    """Generate C++ PROGMEM table + LogString* lookup for component sources.
++
++    Same pattern as entity_helpers._generate_category_code but returns
++    const LogString* instead of const char* (needed for LOG_STR_ARG).
++    """
++    if not strings:
++        return ""
++
++    sorted_strings = sorted(strings.items(), key=lambda x: x[1])
++    count = len(sorted_strings)
++
++    # Emit individual PROGMEM char arrays so string data lives in flash on ESP8266
++    lines: list[str] = []
++    var_names: list[str] = []
++    for i, (s, _) in enumerate(sorted_strings):
++        var_name = f"{table_var}_STR_{i}"
++        var_names.append(var_name)
++        lines.append(
++            f"static const char {var_name}[] PROGMEM = {cpp_string_escape(s)};"
++        )
++
++    entries = ", ".join(var_names)
++    lines.append(f"static const char *const {table_var}[] PROGMEM = {{{entries}}};")
++    lines.append(f"const LogString *{lookup_fn}(uint8_t index) {{")
++    lines.append('  if (index == 0) return LOG_STR("<unknown>");')
++    if count < 255:
++        lines.append(f"  if (index > {count}) {{")
++        lines.append("    const char *extra = entity_string_extra(COMPONENT_SOURCE_CATEGORY, index);")
++        lines.append(
++            "    return extra[0] != '\\0' ? reinterpret_cast<const LogString *>(extra) : LOG_STR(\"<unknown>\");"
++        )
++        lines.append("  }")
++    lines.append("  return reinterpret_cast<const LogString *>(")
++    lines.append(f"    progmem_read_ptr(&{table_var}[index - 1]));")
++    lines.append("}")
++    return "\n".join(lines) + "\n"
+ 
+ 
+ @coroutine_with_priority(CoroPriority.FINAL)
+@@ -257,9 +286,53 @@ def slot_counter(define: str) -> Callable[..., None]:
+             )
+         counts[key] = counts.get(key, 0) + 1
+ 
++    SLOT_REQUESTERS[define] = request_slot
++    SLOT_MODULES.setdefault(define, sys._getframe(1).f_globals.get("__name__", ""))
+     return request_slot
+ 
+ 
++SLOT_REQUESTERS: dict[str, Callable[..., None]] = {}
++SLOT_MODULES: dict[str, str] = {}
++
++
++_SLOT_LIST_FORCED = "slot_list_forced"
++
++
++def pass_slot_counts() -> dict[str, dict[str, Any]]:
++    from esphome.config import iter_components
++
++    state = _get_slot_counter_state()
++    built = {name.rpartition(".")[2] for name, _ in iter_components(CORE.config)}
++    result: dict[str, dict[str, Any]] = {}
++    for define, counts in state.counts.items():
++        result[define] = {
++            "module": SLOT_MODULES.get(define, ""),
++            "counts": {"" if key is None else str(key): n for key, n in counts.items()},
++        }
++    for define, domain in _SLOT_LIST_DOMAINS.items():
++        if domain in built and define not in result:
++            result[define] = {"module": SLOT_MODULES.get(define, ""), "counts": {}}
++    return result
++
++
++def merge_slot_counts(define: str, entry: dict[str, Any] | int) -> None:
++    if isinstance(entry, int):
++        entry = {"module": "", "counts": {"": entry}}
++    if define not in SLOT_REQUESTERS and entry.get("module"):
++        importlib.import_module(entry["module"])
++    requester = SLOT_REQUESTERS.get(define) or slot_counter(define)
++    counts = entry.get("counts", {})
++    if not counts:
++        CORE.data.setdefault(_SLOT_LIST_FORCED, set()).add(define)
++        return
++    for key, n in counts.items():
++        for _ in range(n):
++            if key:
++                requester(key)
++            else:
++                requester()
++
++
+ # Define of every cg.slot_list() -> its hub's domain. Filled at import time, so no per-run state.
+ _SLOT_LIST_DOMAINS: dict[str, str] = {}
+ 
+@@ -276,6 +349,7 @@ def slot_list(define: str, register: str, domain: str) -> Callable[..., Expressi
+         raise ValueError(
+             f"cg.slot_list('{define}') already belongs to {_SLOT_LIST_DOMAINS[define]}"
+         )
++    SLOT_MODULES[define] = sys._getframe(1).f_globals.get("__name__", "")
+     request_slot = slot_counter(define)
+ 
+     def register_item(hub: MockObj, *args: Any) -> Expression:
+@@ -295,8 +369,9 @@ async def emit_empty_slot_lists() -> None:
+     built = {name.rpartition(".")[2] for name, _ in iter_components(CORE.config)}
+     # leave a define set by hand (a test manifest override) alone
+     done = state.counts.keys() | {d.name for d in CORE.defines}
++    forced = CORE.data.get(_SLOT_LIST_FORCED, set())
+     for define, domain in _SLOT_LIST_DOMAINS.items():
+-        if domain in built and define not in done:
++        if (domain in built or define in forced) and define not in done:
+             state.emitted.add(define)
+             add_define(define, 0)
+ 
+@@ -567,6 +642,8 @@ async def register_component(var, config):
+         _LOGGER.warning(
+             "Error while finding name of component, please report this", exc_info=e
+         )
++    if name == "esphome.coroutine" and "::" in str(var.base.type):
++        name = str(var.base.type).removeprefix("esphome::").split("::")[0]
+     if name is not None:
+         idx = register_component_source(name)
+         add(App.register_component_(var, idx))
+diff --git a/esphome/espidf/component.py b/esphome/espidf/component.py
+index a5b16aba28b74f44496152af90393158fa31db1c..ae637da0d6cf768bf37fe67f491c09fddb198fae 100644
+--- a/esphome/espidf/component.py
++++ b/esphome/espidf/component.py
+@@ -183,6 +183,7 @@ def generate_cmakelists_txt(component: IDFComponent) -> str:
+         ]
+     )
+     content += f"  REQUIRES {str_requires}\n"
++    content += "  PRIV_REQUIRES src\n"
+     content += ")\n"
+ 
+     # Add public and private build flags
+diff --git a/esphome/espidf/framework.py b/esphome/espidf/framework.py
+index 72c214402f8d691d4f0a3a80863af778fa4c3fff..5901887ca0a82fb46ceab26ffd094f39b1ab1fec 100644
+--- a/esphome/espidf/framework.py
++++ b/esphome/espidf/framework.py
+@@ -909,6 +909,64 @@ def _preinstall_idf_tool_archives(
+         _LOGGER.debug("Pre-extraction failure detail", exc_info=True)
+ 
+ 
++def _patch_periph_ctrl_literal_suffix(framework_path: Path) -> None:
++    """Fix missing space between string literal and CONFIG_IDF_TARGET macro in periph_ctrl.h.
++
++    IDF 5.5.x has a C++11 -Wliteral-suffix warning in periph_ctrl.h line 88:
++        deprecated("This function is not functional on "CONFIG_IDF_TARGET)
++    The space between the string literal and the macro is required by C++11.
++    Idempotent: already-patched files are a no-op.
++    """
++    periph_ctrl_h = (
++        framework_path
++        / "components"
++        / "esp_hw_support"
++        / "include"
++        / "esp_private"
++        / "periph_ctrl.h"
++    )
++    if not periph_ctrl_h.is_file():
++        return
++
++    old = '"This function is not functional on "CONFIG_IDF_TARGET'
++    new = '"This function is not functional on " CONFIG_IDF_TARGET'
++
++    try:
++        content = periph_ctrl_h.read_text(encoding="utf-8")
++    except OSError as e:
++        _LOGGER.warning("Could not read %s for literal-suffix patch (%s); skipping.", periph_ctrl_h, e)
++        return
++
++    if old not in content:
++        return  # already patched or not present
++
++    patched = content.replace(old, new)
++    write_file_if_changed(periph_ctrl_h, patched)
++    _LOGGER.info("Patched %s to fix -Wliteral-suffix (missing space before CONFIG_IDF_TARGET).", periph_ctrl_h)
++
++
++def _patch_esp_sleep_private_include(framework_path: Path) -> None:
++    components = framework_path / "components"
++    cmake = components / "esp_sleep" / "CMakeLists.txt"
++    header = components / "esp_hw_support" / "port" / "include" / "esp_hw_log.h"
++    if not cmake.is_file() or not header.is_file():
++        return
++    old = 'PRIV_INCLUDE_DIRS "${hw_support_dir}/port/include"'
++    new = 'PRIV_INCLUDE_DIRS "private_include"'
++    try:
++        content = cmake.read_text(encoding="utf-8")
++        if old not in content and new not in content:
++            return
++        write_file_if_changed(
++            components / "esp_sleep" / "private_include" / "esp_hw_log.h", header.read_text(encoding="utf-8")
++        )
++        if old in content:
++            write_file_if_changed(cmake, content.replace(old, new))
++            _LOGGER.info("Patched %s: esp_hw_log.h from its own private_include.", cmake)
++    except OSError as e:
++        _LOGGER.warning("Could not patch %s (%s); skipping.", cmake, e)
++
++
+ def _check_esphome_idf_framework_install(
+     version: str,
+     targets: list[str],
+@@ -1032,6 +1090,10 @@ def _check_esphome_idf_framework_install(
+     # a pre-patch tools.json get fixed up without forcing a clean.
+     _patch_tools_json_for_linux_arm64(framework_path)
+ 
++    # Fix -Wliteral-suffix in periph_ctrl.h (missing space before CONFIG_IDF_TARGET macro).
++    # Idempotent and cheap — safe to run on every invocation.
++    _patch_periph_ctrl_literal_suffix(framework_path)
++    _patch_esp_sleep_private_include(framework_path)
+     # Drop tools ESPHome never runs from the required tool set on every
+     # invocation, so an install that previously failed on the openocd libusb
+     # check recovers on the next build.
+diff --git a/esphome/espota2.py b/esphome/espota2.py
+index d4c62b2e6bc51c06f6a856ffd0774e34123bd8f9..a32ebc6cea6206614f111fdf5855685384105722 100644
+--- a/esphome/espota2.py
++++ b/esphome/espota2.py
+@@ -57,6 +57,7 @@ RESPONSE_UPDATE_END_OK = 0x45
+ RESPONSE_SUPPORTS_COMPRESSION = 0x46
+ RESPONSE_CHUNK_OK = 0x47
+ RESPONSE_FEATURE_FLAGS = 0x48
++RESPONSE_WRITE_PROGRESS = 0x49
+ 
+ RESPONSE_ERROR_MAGIC = 0x80
+ RESPONSE_ERROR_UPDATE_PREPARE = 0x81
+@@ -93,6 +94,7 @@ CLIENT_FEATURE_SUPPORTS_EXTENDED_PROTOCOL = 0x04
+ CLIENT_FEATURE_SUPPORTS_NOISE = 0x08
+ CLIENT_FEATURE_SUPPORTS_DEFLATE = 0x10
+ CLIENT_FEATURE_SUPPORTS_UDP = 0x20
++CLIENT_FEATURE_SUPPORTS_WRITE_PROGRESS = 0x80
+ SERVER_FEATURE_SUPPORTS_COMPRESSION = 0x01
+ SERVER_FEATURE_SUPPORTS_PARTITION_ACCESS = 0x02
+ SERVER_FEATURE_SUPPORTS_NOISE = 0x04
+@@ -1090,6 +1092,7 @@ def _negotiate_session(
+         | CLIENT_FEATURE_SUPPORTS_EXTENDED_PROTOCOL
+         | CLIENT_FEATURE_SUPPORTS_DEFLATE
+         | CLIENT_FEATURE_SUPPORTS_UDP
++        | CLIENT_FEATURE_SUPPORTS_WRITE_PROGRESS
+     )
+     if rtl8710b:
+         features_to_send &= ~CLIENT_FEATURE_SUPPORTS_DEFLATE
+@@ -1411,7 +1414,22 @@ def perform_ota(
+         try:
+             receive_exactly(sock, 1, "update receive result", RESPONSE_RECEIVE_OK)
+             try:
+-                receive_exactly(sock, 1, "update end result", RESPONSE_UPDATE_END_OK)
++                writing = None
++                while (
++                    receive_exactly(
++                        sock,
++                        1,
++                        "update end result",
++                        [RESPONSE_UPDATE_END_OK, RESPONSE_WRITE_PROGRESS],
++                    )[0]
++                    == RESPONSE_WRITE_PROGRESS
++                ):
++                    percent = receive_exactly(sock, 1, "write progress", None)[0]
++                    if writing is None:
++                        writing = ProgressBar("Writing at flash")
++                    writing.update(min(percent, 100) / 100)
++                if writing is not None:
++                    writing.done()
+             except OTAUnknownDeviceError as err:
+                 # All data arrived, so this is the device failing, not the link
+                 raise OTAError(str(err)) from err
+diff --git a/esphome/idf_component.yml b/esphome/idf_component.yml
+index 45fe1edd8ca375bb1f9f3379f1170a44478abbaa..7ff9fdc996314158275eb7b736bee59024ba0ece 100644
+--- a/esphome/idf_component.yml
++++ b/esphome/idf_component.yml
+@@ -33,6 +33,14 @@ dependencies:
+     version: 2.1.0
+   espressif/mdns:
+     version: 1.16.1
++  espressif/esp_jpeg:
++    version: 1.3.1
++    rules:
++      - if: "target in [esp32s2, esp32s3, esp32p4]"
++  espressif/esp_h264:
++    version: 1.1.2
++    rules:
++      - if: "target in [esp32s3, esp32p4]"
+   espressif/esp_wifi_remote:
+     version: 1.6.5
+     rules:
+@@ -127,15 +135,6 @@ dependencies:
+     version: "1.2.0"
+     rules:
+       - if: "idf_version >=6.0.0"
+-  espressif/usb:
+-    version: "1.7.0"
+-    rules:
+-      - if: "idf_version >=6.0.0 && target in [esp32s2, esp32s3, esp32s31, esp32p4, esp32h4]"
+-  # Keep in sync with esphome/components/usb_audio/__init__.py
+-  espressif/usb_host_uac:
+-    version: "1.5.1"
+-    rules:
+-      - if: "target in [esp32s2, esp32s3, esp32s31, esp32p4, esp32h4]"
+   esp32async/asynctcp:
+     version: 3.6.1
+   # sendspin is ESP-IDF only (it needs noise-c as an ESP-IDF component, see below)

@@ -1,0 +1,13 @@
+diff --git a/esphome/components/debug/debug_esp32.cpp b/esphome/components/debug/debug_esp32.cpp
+index ee0318731499561b662e0f61275346f6e6d7894b..a3e29400a5724528aa2b41766e3f2bfefb5fb0da 100644
+--- a/esphome/components/debug/debug_esp32.cpp
++++ b/esphome/components/debug/debug_esp32.cpp
+@@ -47,6 +47,8 @@ static const size_t REBOOT_MAX_LEN = 24;
+ 
+ // on shutdown, store the source of the reboot request
+ void DebugComponent::on_shutdown() {
++  if (package_stopping)
++    return;
+   auto *component = App.get_current_component();
+   char buffer[REBOOT_MAX_LEN]{};
+   auto pref = global_preferences->make_preference(REBOOT_MAX_LEN,

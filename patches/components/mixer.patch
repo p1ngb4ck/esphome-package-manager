@@ -1,0 +1,50 @@
+diff --git a/esphome/components/mixer/speaker/mixer_speaker.cpp b/esphome/components/mixer/speaker/mixer_speaker.cpp
+index ef72faecec1595d04e170d2e7fdbbe57bd6fd704..cce41a2359eb1d4fc10d6dc29c4918dda1f99777 100644
+--- a/esphome/components/mixer/speaker/mixer_speaker.cpp
++++ b/esphome/components/mixer/speaker/mixer_speaker.cpp
+@@ -108,6 +108,7 @@ void SourceSpeaker::setup() {
+       return;
+     }
+     this->tether_ = tether;
++    note_registration(&output_tether_unhooked, tether, reinterpret_cast<void *>(&output_tether_unhooked), tether);
+     this->parent_->get_output_speaker()->add_audio_output_callback(
+         [tether](uint32_t new_frames, int64_t write_timestamp) {
+           auto *source = static_cast<SourceSpeaker *>(tether->target.load(std::memory_order_acquire));
+@@ -420,6 +421,7 @@ void MixerSpeaker::setup() {
+       return;
+     }
+     this->tether_ = tether;
++    note_registration(&output_tether_unhooked, tether, reinterpret_cast<void *>(&output_tether_unhooked), tether);
+     this->output_speaker_->add_audio_output_callback([tether](uint32_t new_frames, int64_t write_timestamp) {
+       auto *mixer = static_cast<MixerSpeaker *>(tether->target.load(std::memory_order_acquire));
+       if (mixer != nullptr)
+diff --git a/esphome/components/mixer/speaker/mixer_speaker.h b/esphome/components/mixer/speaker/mixer_speaker.h
+index 20fcafb1100b77f78ba7bdc43096e159480469a2..e69b4525e65b9b27e1c38dae80d83ffdcdfd88a1 100644
+--- a/esphome/components/mixer/speaker/mixer_speaker.h
++++ b/esphome/components/mixer/speaker/mixer_speaker.h
+@@ -46,12 +46,25 @@ class MixerSpeaker;
+ 
+ struct OutputTether {
+   std::atomic<void *> target{nullptr};
++  bool unhooked{false};
+ };
+ 
++inline void output_tether_unhooked(void *target, void *first, void *second) {
++  static_cast<OutputTether *>(target)->unhooked = true;
++}
++
+ inline void release_output_tether(OutputTether *tether) {
+   if (tether == nullptr)
+     return;
++  const bool held = callback_change_begin != nullptr && callback_change_begin(true);
+   tether->target.store(nullptr, std::memory_order_release);
++  if (held && callback_change_end != nullptr)
++    callback_change_end();
++  undo_registration_scope(tether);
++  if (!tether->unhooked)
++    return;
++  tether->~OutputTether();
++  RAMAllocator<OutputTether>(RAMAllocator<OutputTether>::ALLOC_EXTERNAL).deallocate(tether, 1);
+ }
+ 
+ class SourceSpeaker final : public speaker::Speaker, public Component {

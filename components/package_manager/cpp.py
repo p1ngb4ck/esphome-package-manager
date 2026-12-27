@@ -20,6 +20,11 @@ _DECL = re.compile(
 )
 _FUNCTION = re.compile(r"^\s*(?:static\s+)?(?:inline\s+)?[\w:<>,*&\s]+?\b(?P<name>[A-Za-z_]\w*)\s*\([^;]*\)\s*(?:const\s*)?\{", re.S)
 PSTORAGE = "__pstorage"
+_LAST_WORD = re.compile(r"[A-Za-z_]\w*$")
+_KEYWORDS = frozenset(
+    ("return", "co_return", "co_yield", "co_await", "throw", "case", "else", "do", "new", "delete",
+     "sizeof", "alignof", "typeid", "decltype", "not", "and", "or", "xor", "bitand", "bitor", "compl")
+)
 
 
 def segments(text: str) -> Iterator[tuple[str, bool]]:
@@ -62,7 +67,10 @@ def replace_identifiers(text: str, replace: Callable[[str], str | None]) -> str:
             start = match.start()
             if before.endswith("::"):
                 qualifier = before[:-2].rstrip()
-                if qualifier and (qualifier[-1].isalnum() or qualifier[-1] in "_>"):
+                word = _LAST_WORD.search(qualifier)
+                if qualifier and (qualifier[-1].isalnum() or qualifier[-1] in "_>") and not (
+                    word is not None and word.group(0) in _KEYWORDS
+                ):
                     continue
                 start = len(before) - 2
             if before.endswith((".", "->")) or after.startswith("::"):

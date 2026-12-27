@@ -1,0 +1,84 @@
+diff --git a/esphome/components/voice_assistant/__init__.py b/esphome/components/voice_assistant/__init__.py
+index 49fa805eeb6ab8d03b2bc4e0a98435163276051e..2327a194a62c8228fe08d3e4f3e6931b9de1af29 100644
+--- a/esphome/components/voice_assistant/__init__.py
++++ b/esphome/components/voice_assistant/__init__.py
+@@ -18,6 +18,7 @@ from esphome.types import ConfigType
+ 
+ AUTO_LOAD = ["audio", "ring_buffer", "socket"]
+ DEPENDENCIES = ["api", "microphone"]
++PACKAGE_CORE_DEFINES = ("USE_VOICE_ASSISTANT",)
+ 
+ CODEOWNERS = ["@jesserockz", "@kahrendt"]
+ DOMAIN = "voice_assistant"
+diff --git a/esphome/components/voice_assistant/voice_assistant.cpp b/esphome/components/voice_assistant/voice_assistant.cpp
+index 68bc19729453c9402c6e0c363f43c4042e4dfc65..a21b02af3aeb17c1f871ea802b664a2ead28dead 100644
+--- a/esphome/components/voice_assistant/voice_assistant.cpp
++++ b/esphome/components/voice_assistant/voice_assistant.cpp
+@@ -81,6 +81,8 @@ VoiceAssistant::~VoiceAssistant() {
+ 
+ void VoiceAssistant::setup() {
+   api::global_voice_assistant_bridge = this;
++  note_registration([](void *, void *, void *) { api::global_voice_assistant_bridge = nullptr; }, this, nullptr,
++                    nullptr);
+   this->mic_source_->add_data_callback([this](const microphone::AudioCapture &capture) {
+     std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this->ring_buffer_.lock();
+     if (temp_ring_buffer != nullptr) {
+@@ -974,6 +976,18 @@ void VoiceAssistant::request_start(bool continuous, bool silence_detection) {
+   }
+ }
+ 
++bool VoiceAssistant::safe_mode_suspend() {
++  if (this->state_ == State::IDLE) {
++    this->safe_stop_requested_ = false;
++    return true;
++  }
++  if (!this->safe_stop_requested_) {
++    this->safe_stop_requested_ = true;
++    this->request_stop();
++  }
++  return false;
++}
++
+ void VoiceAssistant::request_stop() {
+   this->continuous_ = false;
+   this->continue_conversation_ = false;
+diff --git a/esphome/components/voice_assistant/voice_assistant.h b/esphome/components/voice_assistant/voice_assistant.h
+index c2b9d2563cb6b246759e972d94f62ba48e700e3e..0a04b18cc74bc271bafc14d1ad68ca29b0060d33 100644
+--- a/esphome/components/voice_assistant/voice_assistant.h
++++ b/esphome/components/voice_assistant/voice_assistant.h
+@@ -137,6 +137,17 @@ class VoiceAssistant final : public Component, public api::VoiceAssistantBridge
+ 
+   void loop() override;
+   void setup() override;
++  bool teardown() override {
++    if (!this->safe_mode_suspend()) {
++      this->loop();
++      if (this->state_ != State::IDLE)
++        return false;
++    }
++    this->deallocate_buffers_();
++    this->socket_.reset();
++    this->udp_socket_running_ = false;
++    return true;
++  }
+   float get_setup_priority() const override;
+   void start_streaming() override;
+   void start_streaming(struct sockaddr_storage *addr, uint16_t port) override;
+@@ -202,6 +213,9 @@ class VoiceAssistant final : public Component, public api::VoiceAssistantBridge
+   void request_start(bool continuous, bool silence_detection);
+   void request_stop();
+ 
++  bool safe_mode_suspend() override;
++  void safe_mode_resume() override { this->safe_stop_requested_ = false; }
++
+   void on_event(const api::VoiceAssistantEventResponse &msg) override;
+   void on_audio(const api::VoiceAssistantAudio &msg) override;
+   void on_timer_event(const api::VoiceAssistantTimerEventResponse &msg) override;
+@@ -471,6 +485,7 @@ class VoiceAssistant final : public Component, public api::VoiceAssistantBridge
+   // Changes whenever api_client_ does, so a deferred event of an earlier subscription is dropped
+   uint8_t client_generation_{0};
+   bool continuous_{false};
++  bool safe_stop_requested_{false};
+   // A pipeline was requested and on_end has not fired for it yet
+   bool end_pending_{false};
+   // Set on RUN_START; cleared by RUN_END, the next start or an unsubscribe

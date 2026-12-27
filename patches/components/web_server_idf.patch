@@ -1,0 +1,482 @@
+diff --git a/esphome/components/web_server_idf/__init__.py b/esphome/components/web_server_idf/__init__.py
+index 4b65faf9bb565031e546f6abcf1cf71680e31f2d..e6bc72974b904fa2014626771285b571ac2c9d48 100644
+--- a/esphome/components/web_server_idf/__init__.py
++++ b/esphome/components/web_server_idf/__init__.py
+@@ -137,6 +137,14 @@ async def to_code(config: ConfigType) -> None:
+ # platform) OR USE_WEBSERVER_FILE_API (set by web_server -> file_api, whose
+ # /files/upload handler drives the same parser); skip it only when neither
+ # consumer is configured.
+-FILTER_SOURCE_FILES = filter_source_files_from_defines(
++_define_filter = filter_source_files_from_defines(
+     {"multipart.cpp": ("USE_WEBSERVER_OTA", "USE_WEBSERVER_FILE_API")}
+ )
++
++
++def FILTER_SOURCE_FILES() -> list[str]:
++    from esphome.components.package_manager.build import KEY_PLACEMENT
++
++    if DOMAIN in CORE.data.get(KEY_PLACEMENT, {}).get("users", {}):
++        return []
++    return _define_filter()
+diff --git a/esphome/components/web_server_idf/web_server_idf.cpp b/esphome/components/web_server_idf/web_server_idf.cpp
+index 7a29371a549b7f544b603a3f8bc1bcf5094fd08f..837baefe8cea7f360ae7fd351bb66be563859ef8 100644
+--- a/esphome/components/web_server_idf/web_server_idf.cpp
++++ b/esphome/components/web_server_idf/web_server_idf.cpp
+@@ -308,6 +308,44 @@ void AsyncWebServer::end() {
+   }
+ }
+ 
++bool AsyncWebServer::stop() {
++#if defined(USE_WEBSERVER_OTA) || defined(USE_WEBSERVER_FILE_API)
++  this->upload_stop_ = true;
++  if (this->upload_entering_.load() != 0)
++    return false;
++  if (this->upload_task_handle_ == nullptr)
++    return true;
++  if (!this->upload_woken_) {
++    this->upload_woken_ = true;
++    this->wake_upload_task_();
++  }
++  if (!this->upload_parked_.load())
++    return false;
++  vTaskDelete(this->upload_task_handle_);
++  vQueueDelete(this->upload_queue_);
++  this->upload_task_handle_ = nullptr;
++  this->upload_queue_ = nullptr;
++#endif
++  if (this->server_ == nullptr)
++    return true;
++  if (!this->stop_task_.is_created()) {
++    this->stop_done_.store(false);
++    this->stop_task_.create(AsyncWebServer::stop_task_fn_, "httpd_stop", 3072, this, 1, true);
++    return false;
++  }
++  if (!this->stop_done_.load() || !this->stop_task_.deallocate())
++    return false;
++  this->server_ = nullptr;
++  return true;
++}
++
++void AsyncWebServer::stop_task_fn_(void *arg) {
++  auto *self = static_cast<AsyncWebServer *>(arg);
++  httpd_stop(self->server_);
++  self->stop_done_.store(true);
++  vTaskSuspend(nullptr);
++}
++
+ void AsyncWebServer::begin() {
+   if (this->server_) {
+     this->end();
+@@ -433,6 +471,19 @@ bool AsyncWebServer::add_method(http_method method) {
+   return true;
+ }
+ 
++void AsyncWebServer::remove_method(http_method method) {
++  for (uint8_t i = 0; i < this->extra_method_count_; i++) {
++    if (this->extra_methods_[i] != method)
++      continue;
++    this->extra_methods_[i] = this->extra_methods_[--this->extra_method_count_];
++    if (this->server_ != nullptr)
++      httpd_unregister_uri_handler(this->server_, "", method);
++    if (this->tls_server_ != nullptr)
++      httpd_unregister_uri_handler(this->tls_server_, "", method);
++    return;
++  }
++}
++
+ esp_err_t AsyncWebServer::request_post_handler(httpd_req_t *r) {
+   ESP_LOGVV(TAG, "Enter AsyncWebServer::request_post_handler. uri=%s", r->uri);
+   auto content_type = request_get_header(r, "Content-Type");
+@@ -485,35 +536,57 @@ esp_err_t AsyncWebServer::request_post_handler(httpd_req_t *r) {
+     }
+   }
+ 
++  HandlerUse use;
+   AsyncWebServerRequest req(r, std::move(post_query));
+-  return static_cast<AsyncWebServer *>(r->user_ctx)->request_handler_(&req);
++  return static_cast<AsyncWebServer *>(r->user_ctx)->request_handler_(&req, use);
+ }
+ 
+ esp_err_t AsyncWebServer::request_handler(httpd_req_t *r) {
+   ESP_LOGVV(TAG, "Enter AsyncWebServer::request_handler. method=%u, uri=%s", r->method, r->uri);
++  HandlerUse use;
+   AsyncWebServerRequest req(r);
+-  return static_cast<AsyncWebServer *>(r->user_ctx)->request_handler_(&req);
++  return static_cast<AsyncWebServer *>(r->user_ctx)->request_handler_(&req, use);
++}
++
++void AsyncWebServer::removeHandler(AsyncWebHandler *handler) {
++  auto it = std::find(this->handlers_.begin(), this->handlers_.end(), handler);
++  if (it == this->handlers_.end())
++    return;
++  if (callback_change_begin != nullptr)
++    callback_change_begin(true);
++  this->handlers_.erase(it);
++  if (callback_change_end != nullptr)
++    callback_change_end();
+ }
+ 
+-AsyncWebHandler *AsyncWebServer::pick_handler_(AsyncWebServerRequest *request,
++AsyncWebHandler *AsyncWebServer::pick_handler_(AsyncWebServerRequest *request, HandlerUse &use,
+                                               Callback<void(AsyncWebServerRequest *)> *not_found) {
++  const bool entered = callback_call_enter != nullptr && callback_call_enter();
+   AsyncWebHandler *found = nullptr;
+   for (auto *handler : this->handlers_) {
+     if (handler->canHandle(request)) {
+       found = handler;
++      use.count = &handler->in_use_;
+       break;
+     }
+   }
+   if (found == nullptr && not_found != nullptr && this->on_not_found_.fn_ != nullptr) {
+     *not_found = this->on_not_found_;
++    use.count = &this->not_found_in_use_;
+   }
++  if (use.count != nullptr)
++    use.count->fetch_add(1);
++  if (entered)
++    callback_call_leave();
+   return found;
+ }
+ 
+-esp_err_t AsyncWebServer::request_handler_(AsyncWebServerRequest *request) {
++esp_err_t AsyncWebServer::request_handler_(AsyncWebServerRequest *request, HandlerUse &use) {
+   Callback<void(AsyncWebServerRequest *)> not_found{};
+-  AsyncWebHandler *handler = this->pick_handler_(request, &not_found);
++  AsyncWebHandler *handler = this->pick_handler_(request, use, &not_found);
+   if (handler != nullptr) {
++    // At now process only basic requests.
++    // OTA requires multipart request support and handleUpload for it
+     handler->handleRequest(request);
+     return ESP_OK;
+   }
+@@ -527,13 +600,14 @@ esp_err_t AsyncWebServer::request_handler_(AsyncWebServerRequest *request) {
+ }
+ 
+ esp_err_t AsyncWebServer::handle_raw_body_(httpd_req_t *r, const char *content_type) {
++  HandlerUse use;
+   AsyncWebServerRequest req(r);
+-  AsyncWebHandler *handler = this->pick_handler_(&req);
++  AsyncWebHandler *handler = this->pick_handler_(&req, use);
+ 
+   if (handler == nullptr) {
+     ESP_LOGW(TAG, "Unsupported content type for POST: %s", content_type);
+     // fallback to get handler to support backward compatibility
+-    return this->request_handler_(&req);
++    return this->request_handler_(&req, use);
+   }
+ 
+   const size_t total = r->content_len;
+@@ -1001,25 +1075,42 @@ esp_err_t AsyncWebServer::handle_multipart_upload_(httpd_req_t *r, const char *c
+   // Async opt-in: handlers with task-agnostic upload callbacks receive their body on the
+   // dedicated upload task so this (one and only) httpd server task stays responsive.
+   {
++    HandlerUse use;
+     AsyncWebServerRequest probe(r);
+-    AsyncWebHandler *handler = this->pick_handler_(&probe);
++    AsyncWebHandler *handler = this->pick_handler_(&probe, use);
+     if (handler != nullptr && handler->supportsAsyncUpload()) {
+-      if (this->upload_queue_ == nullptr) {
++      this->upload_entering_.fetch_add(1);
++      const bool stopping = this->upload_stop_.load() ||
++                            (this->tls_stopping_.load() && this->tls_server_ != nullptr && r->handle == this->tls_server_);
++      if (!stopping && this->upload_queue_ == nullptr) {
+         this->upload_queue_ = xQueueCreate(2, sizeof(AsyncUploadJob *));
+         if (this->upload_queue_ != nullptr) {
+           xTaskCreate(AsyncWebServer::upload_task_trampoline_, "ws_upload", 6144, this, 3, &this->upload_task_handle_);
+         }
+       }
+       httpd_req_t *async_req = nullptr;
+-      if (this->upload_task_handle_ != nullptr && httpd_req_async_handler_begin(r, &async_req) == ESP_OK) {
++      if (!stopping && this->upload_task_handle_ != nullptr &&
++          httpd_req_async_handler_begin(r, &async_req) == ESP_OK) {
+         auto *job = new AsyncUploadJob{async_req, boundary};  // NOLINT(cppcoreguidelines-owning-memory)
++        job->use_count = use.count;
++        use.count = nullptr;
++        job->tls = this->tls_server_ != nullptr && r->handle == this->tls_server_;
++        if (job->tls)
++          this->tls_jobs_.fetch_add(1);
+         if (xQueueSend(this->upload_queue_, &job, 0) == pdTRUE) {
++          this->upload_entering_.fetch_sub(1);
+           return ESP_OK;  // upload task finishes the response and completes the async request
+         }
++        if (job->tls)
++          this->tls_jobs_.fetch_sub(1);
++        use.count = job->use_count;
+         // Pipeline full — release the copy and fall through to the inline path below.
+         httpd_req_async_handler_complete(async_req);
+         delete job;  // NOLINT(cppcoreguidelines-owning-memory)
+       }
++      this->upload_entering_.fetch_sub(1);
++      if (stopping)
++        this->wake_upload_task_();
+       // begin() failing (no async slot) also falls through: blocking upload beats a failed one.
+     }
+   }
+@@ -1029,14 +1120,41 @@ esp_err_t AsyncWebServer::handle_multipart_upload_(httpd_req_t *r, const char *c
+ 
+ void AsyncWebServer::upload_task_trampoline_(void *arg) { static_cast<AsyncWebServer *>(arg)->upload_task_(); }
+ 
++void AsyncWebServer::wake_upload_task_() {
++  if (this->upload_queue_ == nullptr)
++    return;
++  AsyncUploadJob *wake = nullptr;
++  xQueueSend(this->upload_queue_, &wake, 0);
++}
++
+ void AsyncWebServer::upload_task_() {
+   for (;;) {
+     AsyncUploadJob *job = nullptr;
+-    if (xQueueReceive(this->upload_queue_, &job, portMAX_DELAY) != pdTRUE || job == nullptr)
++    if (xQueueReceive(this->upload_queue_, &job, portMAX_DELAY) != pdTRUE)
+       continue;
+-    this->multipart_pump_(job->req, job->boundary);
+-    httpd_req_async_handler_complete(job->req);
+-    delete job;  // NOLINT(cppcoreguidelines-owning-memory)
++    if (job != nullptr) {
++      if (this->upload_stop_.load()) {
++        httpd_resp_set_status(job->req, "503 Service Unavailable");
++        httpd_resp_send(job->req, nullptr, 0);
++      } else {
++        this->multipart_pump_(job->req, job->boundary);
++      }
++      httpd_req_async_handler_complete(job->req);
++      if (job->use_count != nullptr)
++        job->use_count->fetch_sub(1);
++      if (job->tls)
++        this->tls_jobs_.fetch_sub(1);
++      delete job;  // NOLINT(cppcoreguidelines-owning-memory)
++    }
++    if (this->upload_stop_.load() && this->upload_entering_.load() == 0 &&
++        uxQueueMessagesWaiting(this->upload_queue_) == 0) {
++      if (this->server_ != nullptr) {
++        httpd_stop(this->server_);
++        this->server_ = nullptr;
++      }
++      this->upload_parked_ = true;
++      vTaskSuspend(nullptr);
++    }
+   }
+ }
+ #endif
+@@ -1274,8 +1392,9 @@ ssize_t AsyncStreamResponse::write(const void *data, size_t len) {
+ #if defined(USE_WEBSERVER_OTA) || defined(USE_WEBSERVER_FILE_API)
+ 
+ esp_err_t AsyncWebServer::multipart_pump_(httpd_req_t *r, const std::string &boundary) {
++  HandlerUse use;
+   AsyncWebServerRequest req(r);
+-  AsyncWebHandler *handler = this->pick_handler_(&req);
++  AsyncWebHandler *handler = this->pick_handler_(&req, use);
+ 
+   if (!handler) {
+     ESP_LOGW(TAG, "No handler found for OTA request");
+diff --git a/esphome/components/web_server_idf/web_server_idf.h b/esphome/components/web_server_idf/web_server_idf.h
+index f562718a8172696068e31df1b3701fb34618d764..47349ee6b55f94acfe91b75938e70594a4f2e0fd 100644
+--- a/esphome/components/web_server_idf/web_server_idf.h
++++ b/esphome/components/web_server_idf/web_server_idf.h
+@@ -4,6 +4,7 @@
+ #include "esphome/core/defines.h"
+ #include "esphome/core/helpers.h"
+ #include "esphome/core/log.h"
++#include "esphome/core/static_task.h"
+ #include "esphome/core/string_ref.h"
+ #include <esp_http_server.h>
+ 
+@@ -231,12 +232,28 @@ class AsyncWebServer {
+     static_assert(
+         Callback<void(AsyncWebServerRequest *)>::fits_inline<F>(),
+         "pass a non-mutable lambda capturing at most one pointer, such as [this]; keep other state in members");
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
+     this->on_not_found_ = Callback<void(AsyncWebServerRequest *)>::create(std::forward<F>(fn));
++    if (callback_change_end != nullptr)
++      callback_change_end();
+   }
++  void clear_not_found() {
++    if (this->on_not_found_.fn_ == nullptr)
++      return;
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
++    this->on_not_found_ = Callback<void(AsyncWebServerRequest *)>{};
++    if (callback_change_end != nullptr)
++      callback_change_end();
++  }
++  bool not_found_in_use() const { return this->not_found_in_use_.load() != 0; }
+ 
+   void begin();
+   void end();
++  bool stop();
+   bool begin_tls(const char *cert, size_t cert_len, const char *key, size_t key_len, uint16_t port, uint8_t sessions);
++  bool stop_tls();
+   bool tls_running() const { return this->tls_server_ != nullptr; }
+ #ifdef USE_WEBSERVER_SSL
+   /// PEM certificate and key, not copied; nullptr for plain HTTP. Takes effect at the next begin().
+@@ -248,18 +265,31 @@ class AsyncWebServer {
+ 
+   // NOLINTNEXTLINE(readability-identifier-naming)
+   AsyncWebHandler &addHandler(AsyncWebHandler *handler) {
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
+     this->handlers_.push_back(handler);
++    if (callback_change_end != nullptr)
++      callback_change_end();
+     return *handler;
+   }
++  void removeHandler(AsyncWebHandler *handler);
+ 
+   httpd_handle_t get_server() { return this->server_; }
+   bool add_method(http_method method);
++  void remove_method(http_method method);
+ 
+  protected:
+   static constexpr uint8_t EXTRA_METHODS_MAX = 12;
+   http_method extra_methods_[EXTRA_METHODS_MAX]{};
+   uint8_t extra_method_count_{0};
+   void register_method_(httpd_handle_t server, http_method method);
++  struct HandlerUse {
++    ~HandlerUse() {
++      if (this->count != nullptr)
++        this->count->fetch_sub(1);
++    }
++    std::atomic<uint8_t> *count{nullptr};
++  };
+   uint16_t port_{};
+ #ifdef USE_WEBSERVER_SSL
+   uint16_t running_port_{};  // port of the running listener, 0 once httpd frees it
+@@ -267,6 +297,11 @@ class AsyncWebServer {
+   httpd_handle_t server_{};
+   httpd_handle_t tls_server_{};
+   void register_handlers_(httpd_handle_t server);
++  static void tls_stop_task_fn_(void *arg);
++  StaticTask tls_stop_task_;
++  std::atomic<bool> tls_stop_done_{false};
++  std::atomic<bool> tls_stopping_{false};
++  std::atomic<uint8_t> tls_jobs_{0};
+ #ifdef USE_WEBSERVER_SSL
+   const char *ssl_certificate_{nullptr};
+   const char *ssl_private_key_{nullptr};
+@@ -276,9 +311,9 @@ class AsyncWebServer {
+ #endif
+   static esp_err_t request_handler(httpd_req_t *r);
+   static esp_err_t request_post_handler(httpd_req_t *r);
+-  AsyncWebHandler *pick_handler_(AsyncWebServerRequest *request,
++  AsyncWebHandler *pick_handler_(AsyncWebServerRequest *request, HandlerUse &use,
+                                  Callback<void(AsyncWebServerRequest *)> *not_found = nullptr);
+-  esp_err_t request_handler_(AsyncWebServerRequest *request);
++  esp_err_t request_handler_(AsyncWebServerRequest *request, HandlerUse &use);
+   static void safe_close_with_shutdown(httpd_handle_t hd, int sockfd);
+   esp_err_t handle_raw_body_(httpd_req_t *r, const char *content_type);
+ #if defined(USE_WEBSERVER_OTA) || defined(USE_WEBSERVER_FILE_API)
+@@ -289,14 +324,25 @@ class AsyncWebServer {
+   struct AsyncUploadJob {
+     httpd_req_t *req;      // async request copy; owns the socket until complete()
+     std::string boundary;  // copied before handoff — points into the original request otherwise
++    std::atomic<uint8_t> *use_count{nullptr};
++    bool tls{false};
+   };
+   static void upload_task_trampoline_(void *arg);
+   void upload_task_();
++  void wake_upload_task_();
+   QueueHandle_t upload_queue_{nullptr};
+   TaskHandle_t upload_task_handle_{nullptr};
++  std::atomic<uint8_t> upload_entering_{0};
++  std::atomic<bool> upload_stop_{false};
++  std::atomic<bool> upload_parked_{false};
++  bool upload_woken_{false};
+ #endif
++  static void stop_task_fn_(void *arg);
++  StaticTask stop_task_;
++  std::atomic<bool> stop_done_{false};
+   std::vector<AsyncWebHandler *> handlers_;
+   Callback<void(AsyncWebServerRequest *)> on_not_found_{};
++  std::atomic<uint8_t> not_found_in_use_{0};
+ };
+ 
+ class AsyncWebHandler {
+@@ -318,6 +364,11 @@ class AsyncWebHandler {
+   // NOLINTNEXTLINE(readability-identifier-naming)
+   virtual bool isRequestHandlerTrivial() const { return true; }
+   virtual const AsyncWebHandler *wrapped() const { return nullptr; }
++  bool in_use() const { return this->in_use_.load() != 0; }
++
++ protected:
++  friend class AsyncWebServer;
++  std::atomic<uint8_t> in_use_{0};
+ };
+ 
+ /// A response that keeps its connection open and is written from the main loop, such as an event stream or
+diff --git a/esphome/components/web_server_idf/web_server_tls.cpp b/esphome/components/web_server_idf/web_server_tls.cpp
+index 1af264df1ec9572a2a021f8c11c555e051b1adb1..22ac9c927f607a40d621004210c73e034ef311bf 100644
+--- a/esphome/components/web_server_idf/web_server_tls.cpp
++++ b/esphome/components/web_server_idf/web_server_tls.cpp
+@@ -14,6 +14,10 @@
+ #include <mbedtls/ssl.h>
+ #include <sys/socket.h>
+ 
++#if defined(USE_WEBSERVER_OTA) || defined(USE_WEBSERVER_FILE_API)
++#define WEBSERVER_TLS_UPLOADS
++#endif
++
+ namespace esphome::web_server_idf {
+ 
+ namespace {
+@@ -259,10 +263,13 @@ bool AsyncWebServer::begin_tls(const char *cert, size_t cert_len, const char *ke
+                                uint8_t sessions) {
+   if (this->tls_server_ != nullptr)
+     return true;
++  if (this->tls_stop_task_.is_created())
++    return false;
+   if (tls_lock == nullptr)
+     tls_lock = xSemaphoreCreateMutexStatic(&tls_lock_buffer);
+   for (auto &session : tls_sessions)
+     session = TlsSession{nullptr, -1, 0};
++  this->tls_stopping_.store(false);
+   httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
+   config.httpd.stack_size = TLS_STACK;
+   config.httpd.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+@@ -285,6 +292,34 @@ bool AsyncWebServer::begin_tls(const char *cert, size_t cert_len, const char *ke
+   return true;
+ }
+ 
++bool AsyncWebServer::stop_tls() {
++  if (this->tls_server_ == nullptr)
++    return true;
++  this->tls_stopping_.store(true);
++#ifdef WEBSERVER_TLS_UPLOADS
++  if (this->upload_entering_.load() != 0)
++    return false;
++#endif
++  if (this->tls_jobs_.load() != 0)
++    return false;
++  if (!this->tls_stop_task_.is_created()) {
++    this->tls_stop_done_.store(false);
++    this->tls_stop_task_.create(AsyncWebServer::tls_stop_task_fn_, "httpsd_stop", 3072, this, 1, true);
++    return false;
++  }
++  if (!this->tls_stop_done_.load() || !this->tls_stop_task_.deallocate())
++    return false;
++  this->tls_server_ = nullptr;
++  return true;
++}
++
++void AsyncWebServer::tls_stop_task_fn_(void *arg) {
++  auto *self = static_cast<AsyncWebServer *>(arg);
++  httpd_ssl_stop(self->tls_server_);
++  self->tls_stop_done_.store(true);
++  vTaskSuspend(nullptr);
++}
++
+ }
+ 
+ #else
+@@ -298,6 +333,10 @@ bool AsyncWebServer::begin_tls(const char *cert, size_t cert_len, const char *ke
+   return false;
+ }
+ 
++bool AsyncWebServer::stop_tls() { return true; }
++
++void AsyncWebServer::tls_stop_task_fn_(void *arg) {}
++
+ }
+ 
+ #endif

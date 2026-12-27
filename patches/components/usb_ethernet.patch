@@ -1,0 +1,21 @@
+diff --git a/esphome/components/usb_ethernet/usb_ethernet.cpp b/esphome/components/usb_ethernet/usb_ethernet.cpp
+index 7567247798b548d692625b7266fa7af435074d38..4ac141c4b790cb7869e3c988810e8dadd350ca4b 100644
+--- a/esphome/components/usb_ethernet/usb_ethernet.cpp
++++ b/esphome/components/usb_ethernet/usb_ethernet.cpp
+@@ -155,6 +155,16 @@ void USBEthernet::setup() {
+       [](bool held) { global_usb_ethernet->hold_(held); },
+   };
+   network::addon_usb_ethernet = &ADDON;
++  note_registration(
++      [](void *target, void *, void *) {
++        auto *self = static_cast<USBEthernet *>(target);
++        network::addon_usb_ethernet = nullptr;
++        esp_event_handler_unregister(IP_EVENT, ESP_EVENT_ANY_ID, USBEthernet::ip_event_handler_);
++        esp_netif_destroy(self->netif_);
++        self->netif_ = nullptr;
++        global_usb_ethernet = nullptr;
++      },
++      this, nullptr, nullptr);
+ }
+ 
+ void USBEthernet::dump_config() {

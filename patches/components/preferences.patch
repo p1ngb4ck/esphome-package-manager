@@ -1,0 +1,390 @@
+diff --git a/esphome/components/preferences/__init__.py b/esphome/components/preferences/__init__.py
+index 0fa647667d729df0b4ef2efb49f3549b99863b03..4c76fdb09b817d3d018d8d2c78d46bf376f651ae 100644
+--- a/esphome/components/preferences/__init__.py
++++ b/esphome/components/preferences/__init__.py
+@@ -552,7 +552,11 @@ async def _add_settings_entry_points() -> None:
+         )
+     )
+     if data.initial_settings:
+-        cg.add(preferences_ns.setup_initial_settings())
++        with CORE.codegen_unit(("storage", None)):
++            cg.add(preferences_ns.setup_initial_settings())
++    if "json" in CORE.loaded_integrations:
++        cg.add_define("USE_PREFERENCES_COMMANDS")
++        cg.add(preferences_ns.register_commands())
+ 
+ 
+ async def _build_preferences_action(
+diff --git a/esphome/components/preferences/commands.cpp b/esphome/components/preferences/commands.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eab246458c125b41d14ecb75567dcaa8a31cd4dc
+--- /dev/null
++++ b/esphome/components/preferences/commands.cpp
+@@ -0,0 +1,144 @@
++#include "preferences_backup.h"
++
++#if defined(USE_PREFERENCES_COMMANDS) && defined(USE_PREFERENCES_BACKUP) && defined(USE_ESP32)
++
++#include "esphome/components/json/json_util.h"
++#include "esphome/core/application.h"
++#include "esphome/core/commands.h"
++#include "esphome/core/log.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace esphome::preferences {
++
++static const char *const TAG = "preferences.commands";
++
++enum SettingsRun : uint8_t {
++  RUN_EXPORT,
++  RUN_IMPORT,
++};
++
++static constexpr uint8_t COMMAND_ARGS_MAX = 4;
++
++struct SettingsCommand {
++  const char *name;
++  const char *args[COMMAND_ARGS_MAX];
++  uint8_t count;
++  uint8_t bools;
++  uint8_t run;
++};
++
++static constexpr SettingsCommand COMMANDS[] = {
++    {"settings_export", {"path", "format"}, 2, 0, RUN_EXPORT},
++    {"settings_import", {"path", "format", "text", "reboot"}, 4, 0x08, RUN_IMPORT},
++};
++
++static constexpr uint16_t COMMAND_COUNT = sizeof(COMMANDS) / sizeof(COMMANDS[0]);
++
++static bool s_reboot = false;
++
++static size_t copy_text(const char *text, char *buffer, size_t size) {
++  if (size == 0)
++    return 0;
++  const size_t length = std::min<size_t>(strlen(text), size - 1);
++  std::memcpy(buffer, text, length);
++  buffer[length] = '\0';
++  return length;
++}
++
++static void restart_device() { App.safe_reboot(); }
++
++static void answer(uint32_t call_id, bool success, const char *error) {
++  const bool reboot = success && s_reboot;
++  s_reboot = false;
++  global_commands.respond(call_id, success, error);
++  if (reboot) {
++    ESP_LOGI(TAG, "Rebooting to apply imported settings");
++    settings_restart(&restart_device);
++  }
++}
++
++class SettingsCommands final : public CommandProvider {
++ public:
++  uint16_t command_count() const override { return COMMAND_COUNT; }
++
++  size_t command_name(uint16_t index, char *buffer, size_t size) const override {
++    return copy_text(index < COMMAND_COUNT ? COMMANDS[index].name : "", buffer, size);
++  }
++
++  uint8_t command_arg_count(uint16_t index) const override {
++    return index < COMMAND_COUNT ? COMMANDS[index].count : 0;
++  }
++
++  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override {
++    const bool known = index < COMMAND_COUNT && arg < COMMANDS[index].count;
++    return copy_text(known ? COMMANDS[index].args[arg] : "", buffer, size);
++  }
++
++  CommandArgType command_arg_type(uint16_t index, uint8_t arg) const override {
++    const bool flag =
++        index < COMMAND_COUNT && arg < COMMANDS[index].count && ((COMMANDS[index].bools >> arg) & 1) != 0;
++    return flag ? COMMAND_ARG_BOOL : COMMAND_ARG_STRING;
++  }
++
++  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
++                   const char **problem) override {
++    const SettingsCommand *command = nullptr;
++    for (const SettingsCommand &candidate : COMMANDS) {
++      if (strcmp(candidate.name, name) == 0) {
++        command = &candidate;
++        break;
++      }
++    }
++    if (command == nullptr)
++      return false;
++    JsonDocument document;
++    if (args != nullptr && length != 0)
++      document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
++    const JsonObjectConst root = document.as<JsonObjectConst>();
++    const auto text = [&](uint8_t index) {
++      const char *value = root[command->args[index]].as<const char *>();
++      return value != nullptr ? value : "";
++    };
++    const char *path = text(0);
++    const char *format = text(1);
++    if (format[0] == '\0')
++      format = "kv";
++    if (command->run == RUN_EXPORT) {
++      if (path[0] == '\0') {
++        *problem = "missing argument";
++        return false;
++      }
++      return settings_export_start(path, format, &answer, call_id, problem);
++    }
++    const char *content = text(2);
++    if ((path[0] == '\0') == (content[0] == '\0')) {
++      *problem = "exactly one of path or text";
++      return false;
++    }
++    JsonVariantConst flag = root[command->args[3]];
++    const bool reboot = flag.is<const char *>() ? (std::strcmp(flag.as<const char *>(), "true") == 0 ||
++                                                   std::strcmp(flag.as<const char *>(), "1") == 0)
++                                                : flag.as<bool>();
++    if (content[0] != '\0') {
++      if (!settings_import_text(content, strlen(content), format, problem, reboot))
++        return false;
++      s_reboot = reboot;
++      answer(call_id, true, "");
++      return true;
++    }
++    if (!settings_import_start(path, format, &answer, call_id, problem, reboot))
++      return false;
++    s_reboot = reboot;
++    return true;
++  }
++};
++
++static SettingsCommands provider;
++
++void register_commands() { global_commands.add_provider(&provider); }
++
++}
++
++#endif
+diff --git a/esphome/components/preferences/nvs_slots.cpp b/esphome/components/preferences/nvs_slots.cpp
+index d440b4385ccb5824e1ff46958852090f4ba3a3d3..a5fe23f5aabb9c9bb729a4a151e401f04ac299d7 100644
+--- a/esphome/components/preferences/nvs_slots.cpp
++++ b/esphome/components/preferences/nvs_slots.cpp
+@@ -141,6 +141,36 @@ static constexpr uint8_t MAX_SETS = 6;
+ static NvsSlots *s_sets[MAX_SETS]{};
+ static uint8_t s_set_count = 0;
+ 
++static void nvs_slots_remove(void *target, void *slot, void *) {
++  auto *slots = static_cast<NvsSlots *>(target);
++  const int index = slot_index(slots, slot);
++  if (index < 0)
++    return;
++  for (uint8_t i = static_cast<uint8_t>(index) + 1; i < slots->count; i++) {
++    slots->namespaces[i - 1] = slots->namespaces[i];
++    slots->slots[i - 1] = slots->slots[i];
++    slots->changed[i - 1] = slots->changed[i];
++    slots->busy[i - 1] = slots->busy[i];
++    slots->jobs[i - 1] = slots->jobs[i];
++  }
++  slots->count--;
++  slots->namespaces[slots->count] = nullptr;
++  slots->slots[slots->count] = nullptr;
++  slots->changed[slots->count] = false;
++  slots->busy[slots->count] = false;
++  slots->jobs[slots->count] = nullptr;
++  if (slots->count != 0)
++    return;
++  for (uint8_t s = 0; s < s_set_count; s++) {
++    if (s_sets[s] != slots)
++      continue;
++    for (uint8_t t = s + 1; t < s_set_count; t++)
++      s_sets[t - 1] = s_sets[t];
++    s_sets[--s_set_count] = nullptr;
++    return;
++  }
++}
++
+ void nvs_slots_add(NvsSlots *slots, const char *ns, void *slot) {
+   if (slots->count >= NvsSlots::MAX_SLOTS)
+     return;
+@@ -154,6 +184,7 @@ void nvs_slots_add(NvsSlots *slots, const char *ns, void *slot) {
+     register_settings_section(&slots->section);
+     s_sets[s_set_count++] = slots;
+   }
++  note_registration(&nvs_slots_remove, slots, slot, nullptr);
+ }
+ 
+ bool nvs_slots_busy(const NvsSlots *slots, const void *slot) {
+@@ -195,7 +226,8 @@ uint8_t nvs_slots_list(const char *set_name, void **slots, const char **namespac
+   return 0;
+ }
+ 
+-static const NvsSlots *pin_slot(int pin, const void *except_slot) {
++static const NvsSlots *pin_slot(int pin, const void *except_slot, bool (*own)(const void *slot, void *ctx), void *ctx,
++                                uint8_t *index) {
+   if (pin < 0)
+     return nullptr;
+   for (uint8_t s = 0; s < s_set_count; s++) {
+@@ -203,13 +235,16 @@ static const NvsSlots *pin_slot(int pin, const void *except_slot) {
+     if (slots->pins == nullptr)
+       continue;
+     for (uint8_t i = 0; i < slots->count; i++) {
+-      if (slots->slots[i] == nullptr || slots->slots[i] == except_slot)
++      if (slots->slots[i] == nullptr || slots->slots[i] == except_slot ||
++          (own != nullptr && own(slots->slots[i], ctx)))
+         continue;
+       int8_t used[8];
+       const uint8_t count = slots->pins(slots->slots[i], used, sizeof(used));
+       for (uint8_t p = 0; p < count && p < sizeof(used); p++) {
+         if (used[p] != pin)
+           continue;
++        if (index != nullptr)
++          *index = i;
+         return slots;
+       }
+     }
+@@ -218,17 +253,25 @@ static const NvsSlots *pin_slot(int pin, const void *except_slot) {
+ }
+ 
+ bool nvs_slots_pin_taken(int pin, const void *except_slot) {
+-  return pin_slot(pin, except_slot) != nullptr;
++  return pin_slot(pin, except_slot, nullptr, nullptr, nullptr) != nullptr;
+ }
+ 
++static bool (*s_pin_users)(int pin) = nullptr;
++
++void nvs_slots_pin_users(bool (*taken)(int pin)) { s_pin_users = taken; }
++
+ bool nvs_slots_pin_in_use(int pin, const void *except_slot) {
+-  return nvs_slots_pin_taken(pin, except_slot);
++  return nvs_slots_pin_taken(pin, except_slot) || (pin >= 0 && s_pin_users != nullptr && s_pin_users(pin));
+ }
+ 
++static bool (*s_pin_reserved)(int pin) = nullptr;
++
++void nvs_slots_pin_reserved(bool (*reserved)(int pin)) { s_pin_reserved = reserved; }
++
+ uint64_t nvs_slots_free_pins(const void *except_slot) {
+   uint64_t free = 0;
+   for (int pin = 0; pin < GPIO_NUM_MAX && pin < 64; pin++) {
+-    if (!GPIO_IS_VALID_OUTPUT_GPIO(pin) ||
++    if (!GPIO_IS_VALID_OUTPUT_GPIO(pin) || (s_pin_reserved != nullptr && s_pin_reserved(pin)) ||
+         nvs_slots_pin_in_use(pin, except_slot))
+       continue;
+     free |= uint64_t{1} << pin;
+@@ -236,6 +279,16 @@ uint64_t nvs_slots_free_pins(const void *except_slot) {
+   return free;
+ }
+ 
++const char *nvs_slots_pin_holder(int pin, bool (*own)(const void *slot, void *ctx), void *ctx, const char **ns) {
++  uint8_t index = 0;
++  const NvsSlots *slots = pin_slot(pin, nullptr, own, ctx, &index);
++  if (slots == nullptr)
++    return nullptr;
++  if (ns != nullptr)
++    *ns = slots->namespaces[index];
++  return slots->name;
++}
++
+ #if defined(USE_STORAGE_WORKER) && defined(USE_STORAGE_WORKER_TASK)
+ 
+ static constexpr uint8_t MAX_KEYS = 16;
+diff --git a/esphome/components/preferences/nvs_slots.h b/esphome/components/preferences/nvs_slots.h
+index a68dc2fa5cca4d8159cd9072c84ee6a7ee9ca642..db316b0531184e937fc415b8f580f447e0f8d46e 100644
+--- a/esphome/components/preferences/nvs_slots.h
++++ b/esphome/components/preferences/nvs_slots.h
+@@ -37,8 +37,11 @@ bool nvs_slots_busy(const NvsSlots *slots, const void *slot);
+ void *nvs_slots_find(const char *set_name, const char *ns);
+ uint8_t nvs_slots_list(const char *set_name, void **slots, const char **namespaces, uint8_t max);
+ bool nvs_slots_pin_taken(int pin, const void *except_slot);
++void nvs_slots_pin_users(bool (*taken)(int pin));
++void nvs_slots_pin_reserved(bool (*reserved)(int pin));
+ bool nvs_slots_pin_in_use(int pin, const void *except_slot);
+ uint64_t nvs_slots_free_pins(const void *except_slot);
++const char *nvs_slots_pin_holder(int pin, bool (*own)(const void *slot, void *ctx), void *ctx, const char **ns);
+ const char *nvs_slots_save(NvsSlots *slots, void *slot, const char *const *values, NvsSlotsDone &&done,
+                            const void *owner = nullptr);
+ const char *nvs_slots_clear(NvsSlots *slots, void *slot, NvsSlotsDone &&done, const void *owner = nullptr);
+diff --git a/esphome/components/preferences/preferences_backup.cpp b/esphome/components/preferences/preferences_backup.cpp
+index 9bf5c8994b099b9e5aa4ebfc667525a224cc1011..6d1e25f97a0f250809f61e37d9d78b58ace78f6b 100644
+--- a/esphome/components/preferences/preferences_backup.cpp
++++ b/esphome/components/preferences/preferences_backup.cpp
+@@ -1258,6 +1258,17 @@ static constexpr size_t SECTION_NAME_MAX = 96;
+ static const SettingsSection *s_sections[MAX_SECTIONS];
+ static uint8_t s_section_count = 0;
+ 
++static void unregister_settings_section(void *, void *section, void *) {
++  for (uint8_t i = 0; i < s_section_count; i++) {
++    if (s_sections[i] != section)
++      continue;
++    for (uint8_t j = i + 1; j < s_section_count; j++)
++      s_sections[j - 1] = s_sections[j];
++    s_sections[--s_section_count] = nullptr;
++    return;
++  }
++}
++
+ void register_settings_section(const SettingsSection *section) {
+   if (section == nullptr || section->name == nullptr)
+     return;
+@@ -1270,6 +1281,7 @@ void register_settings_section(const SettingsSection *section) {
+     return;
+   }
+   s_sections[s_section_count++] = section;
++  note_registration(&unregister_settings_section, s_sections, const_cast<SettingsSection *>(section), nullptr);
+ }
+ 
+ static const SettingsSection *find_section(const char *text, size_t len, char boundary, uint8_t *index) {
+diff --git a/esphome/components/preferences/preferences_backup.h b/esphome/components/preferences/preferences_backup.h
+index ca7fee7ef7316e1fc70081b380eb551974eacf80..f720077034a12f11be3b697b6cda6293c1eded34 100644
+--- a/esphome/components/preferences/preferences_backup.h
++++ b/esphome/components/preferences/preferences_backup.h
+@@ -161,6 +161,10 @@ void settings_restart_cancel();
+ extern const PrefSelection SETTINGS_SELECTION[];
+ #endif
+ 
++#ifdef USE_PREFERENCES_COMMANDS
++void register_commands();
++#endif
++
+ #ifdef USE_PREFERENCES_INITIAL_SETTINGS
+ void setup_initial_settings();
+ void initial_settings_job_idle();
+diff --git a/esphome/components/preferences/preferences_store.cpp b/esphome/components/preferences/preferences_store.cpp
+index f890720659741f5ba79ccc39fc8707910a53b43b..e6263f7afb31bfa87e3bdd242f40d07e131f8904 100644
+--- a/esphome/components/preferences/preferences_store.cpp
++++ b/esphome/components/preferences/preferences_store.cpp
+@@ -8,6 +8,7 @@
+ #endif
+ #ifdef USE_ESP32_PREFERENCES_STORAGE
+ #include "esphome/components/esp32/preferences.h"
++#include <nvs.h>
+ #endif
+ 
+ namespace esphome::preferences {
+@@ -48,6 +49,14 @@ storage::KeyValueStorage *get_backup_store() {
+ bool backup_store_ready() { return s_external == nullptr || s_external->is_initialized(); }
+ 
+ #ifdef USE_ESP32_PREFERENCES_STORAGE
++int open_namespace(const char *ns, bool write, uint32_t *handle) {
++  const nvs_open_mode_t mode = write ? NVS_READWRITE : NVS_READONLY;
++  auto *external = static_cast<binary_storage::NVSStore *>(s_external);
++  if (external != nullptr && external->is_initialized() && external->get_partition_label() != nullptr)
++    return nvs_open_from_partition(external->get_partition_label(), ns, mode, handle);
++  return nvs_open(ns, mode, handle);
++}
++
+ storage::KeyValueStorage *settings_store() {
+   auto *external = static_cast<binary_storage::NVSStore *>(s_external);
+   if (external != nullptr && external->is_initialized() && external->get_partition_label() != nullptr)
+diff --git a/esphome/components/preferences/preferences_store.h b/esphome/components/preferences/preferences_store.h
+index bbb7c7f9fffe28d76ff877a5d1694c59ec63b3ed..c4ced70665dcc676c9327ca36461792d6884ddec 100644
+--- a/esphome/components/preferences/preferences_store.h
++++ b/esphome/components/preferences/preferences_store.h
+@@ -24,6 +24,7 @@ storage::KeyValueStorage *get_backup_store();
+ bool backup_store_ready();
+ 
+ #ifdef USE_ESP32_PREFERENCES_STORAGE
++int open_namespace(const char *ns, bool write, uint32_t *handle);
+ storage::KeyValueStorage *settings_store();
+ #endif
+ 

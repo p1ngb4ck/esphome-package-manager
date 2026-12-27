@@ -1,0 +1,15 @@
+diff --git a/esphome/components/rtsp_server/__init__.py b/esphome/components/rtsp_server/__init__.py
+index 99f4f571dded0359a98a74829bb2a06053ccbba6..e96dacaf66d92fa990825c83855840ef89132b0d 100644
+--- a/esphome/components/rtsp_server/__init__.py
++++ b/esphome/components/rtsp_server/__init__.py
+@@ -126,6 +126,10 @@ def _final_validate(config: ConfigType) -> None:
+ FINAL_VALIDATE_SCHEMA = _final_validate
+ 
+ 
++def PACKAGE_LIVE_OPTIONS(config: ConfigType) -> tuple[str, ...]:
++    return (CONF_CAMERA_SOURCE,)
++
++
+ async def to_code(config: ConfigType) -> None:
+     var = await cg.new_component(config, config[CONF_PORT])
+     cg.add_define("MAX_RTSP_CONNECTIONS", config[CONF_MAX_CONNECTIONS])

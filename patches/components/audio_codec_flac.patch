@@ -1,0 +1,12 @@
+diff --git a/esphome/components/audio_codec_flac/__init__.py b/esphome/components/audio_codec_flac/__init__.py
+index 319736ce3d970a080f8b393ff47a0d0d34aa0a4c..14f1e8e2ddb2c542c69240f5e2159bf57e6f60e9 100644
+--- a/esphome/components/audio_codec_flac/__init__.py
++++ b/esphome/components/audio_codec_flac/__init__.py
+@@ -6,6 +6,7 @@ from esphome.types import ConfigType
+ 
+ AUTO_LOAD = ["audio"]
+ CODEOWNERS = ["@p1ngb4ck"]
++PACKAGE_CORE_DEFINES = ("USE_AUDIO_FLAC_SUPPORT",)
+ 
+ CONFIG_SCHEMA = audio.codec_schema(audio.CONF_FLAC)
+ 

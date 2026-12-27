@@ -1,0 +1,12 @@
+diff --git a/esphome/components/i2s_audio_isr/__init__.py b/esphome/components/i2s_audio_isr/__init__.py
+index 7580179e23a8cc17ad886b502786b65207f30ecb..b10e044616687ec09f43e7033ae7c57e2843a505 100644
+--- a/esphome/components/i2s_audio_isr/__init__.py
++++ b/esphome/components/i2s_audio_isr/__init__.py
+@@ -4,6 +4,7 @@ import esphome.config_validation as cv
+ from esphome.types import ConfigType
+ 
+ DEPENDENCIES = ["esp32"]
++PACKAGE_CORE_DEFINES = ("USE_I2S_AUDIO_ISR",)
+ 
+ CONFIG_SCHEMA = cv.Schema({})
+ 

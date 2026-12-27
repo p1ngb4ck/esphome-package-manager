@@ -1,0 +1,12 @@
+diff --git a/esphome/components/mipi_dsi/display.py b/esphome/components/mipi_dsi/display.py
+index 8ecf7161f04477fc720e7a08acf9e37f132389b8..59c9fb308067b1e7b405c848fe20db792cc240c1 100644
+--- a/esphome/components/mipi_dsi/display.py
++++ b/esphome/components/mipi_dsi/display.py
+@@ -305,6 +305,7 @@ def _final_validate(config: ConfigType) -> None:
+ 
+ CONFIG_SCHEMA = _config_schema
+ FINAL_VALIDATE_SCHEMA = _final_validate
++PACKAGE_OPTION_SCHEMA = model_schema
+ 
+ 
+ async def to_code(config: ConfigType) -> None:

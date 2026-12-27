@@ -1,0 +1,37 @@
+diff --git a/esphome/components/touchscreen/touchscreen.h b/esphome/components/touchscreen/touchscreen.h
+index df20530d43cb8408086c57be52ecbb53699410a5..f26d16ef8ee40f06e8d17c2ad35b0e815360c54d 100644
+--- a/esphome/components/touchscreen/touchscreen.h
++++ b/esphome/components/touchscreen/touchscreen.h
+@@ -6,6 +6,7 @@
+ 
+ #include "esphome/core/hal.h"
+ 
++#include <algorithm>
+ #include <vector>
+ #include <map>
+ 
+@@ -74,7 +75,10 @@ class Touchscreen : public PollingComponent {
+   void set_on_release(void (*callback)()) { this->on_release_ = callback; }
+ #endif
+ 
+-  void register_listener(TouchListener *listener) { this->touch_listeners_.push_back(listener); }
++  void register_listener(TouchListener *listener) {
++    this->touch_listeners_.push_back(listener);
++    note_registration(&Touchscreen::listener_undo_, this, listener, nullptr);
++  }
+ 
+   optional<TouchPoint> get_touch() {
+     if (this->touches_.empty()) {
+@@ -106,6 +110,12 @@ class Touchscreen : public PollingComponent {
+ 
+   void send_touches_();
+ 
++  static void listener_undo_(void *target, void *listener, void *unused) {
++    auto &listeners = static_cast<Touchscreen *>(target)->touch_listeners_;
++    listeners.erase(std::remove(listeners.begin(), listeners.end(), static_cast<TouchListener *>(listener)),
++                    listeners.end());
++  }
++
+   int16_t normalize_(int16_t val, int16_t min_val, int16_t max_val, bool inverted = false);
+ 
+   display::Display *display_{nullptr};

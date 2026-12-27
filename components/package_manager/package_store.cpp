@@ -20,6 +20,8 @@ namespace esphome::package_manager {
 static const char *const TAG = "package_manager.store";
 static const uint32_t CODE_VADDR = 0x43000000;
 static constexpr uint32_t INDEX_HEADER = 12;
+static constexpr uint32_t ENTRY_FLAGS = 4;
+static constexpr uint32_t ENTRY_NUMBERS = 6 * sizeof(uint32_t);
 
 static RAMAllocator<uint8_t> blob_allocator() { return RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL); }
 
@@ -28,7 +30,7 @@ uint32_t StoreIndex::length_for(uint32_t sector_count, uint32_t entry_count) {
 }
 
 bool StoreIndex::head_ok(const StoreHead &head) {
-  return head.magic == STORE_MAGIC && head.length >= INDEX_HEADER &&
+  return (head.magic == STORE_MAGIC || head.magic == STORE_MAGIC_FULL) && head.length >= INDEX_HEADER &&
          head.head_crc == esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&head), offsetof(StoreHead, head_crc));
 }
 
@@ -76,6 +78,144 @@ bool StoreIndex::adopt(uint8_t *blob, uint32_t blob_length) {
   return true;
 }
 
+static RAMAllocator<StoreRegion> region_allocator() {
+  return RAMAllocator<StoreRegion>(RAMAllocator<StoreRegion>::ALLOC_EXTERNAL);
+}
+
+uint32_t StoreIndex::packed_length() const {
+  uint32_t len = length_for(this->sectors, 0);
+  for (const auto &entry : this->entries) {
+    len += 1;
+    if (entry.used)
+      len += ENTRY_FLAGS - 1 + ENTRY_NUMBERS + strnlen(entry.name, sizeof(entry.name) - 1) + 1 +
+             strnlen(entry.version, sizeof(entry.version) - 1) + 1 + strnlen(entry.depends, sizeof(entry.depends) - 1) + 1;
+  }
+  return len;
+}
+
+void StoreIndex::pack(uint8_t *out) const {
+  const uint32_t head[3] = {this->next, this->entries.count, this->sectors};
+  const uint32_t fixed = length_for(this->sectors, 0);
+  std::memcpy(out, head, INDEX_HEADER);
+  std::memcpy(out + INDEX_HEADER, this->data + INDEX_HEADER, fixed - INDEX_HEADER);
+  out += fixed;
+  auto text = [&out](const char *value, size_t cap) {
+    const size_t n = strnlen(value, cap - 1);
+    std::memcpy(out, value, n);
+    out[n] = 0;
+    out += n + 1;
+  };
+  for (const auto &entry : this->entries) {
+    if (!entry.used) {
+      *out++ = 0;
+      continue;
+    }
+    const uint8_t flags[ENTRY_FLAGS] = {1, entry.enabled, entry.recovery, static_cast<uint8_t>(entry.settings)};
+    const uint32_t numbers[6] = {entry.abi, entry.offset, entry.size, entry.length, entry.psram, entry.iram};
+    std::memcpy(out, flags, ENTRY_FLAGS);
+    std::memcpy(out + ENTRY_FLAGS, numbers, ENTRY_NUMBERS);
+    out += ENTRY_FLAGS + ENTRY_NUMBERS;
+    text(entry.name, sizeof(entry.name));
+    text(entry.version, sizeof(entry.version));
+    text(entry.depends, sizeof(entry.depends));
+  }
+}
+
+bool StoreIndex::unpack_(const uint8_t *blob, uint32_t blob_length) {
+  uint32_t head[3];
+  std::memcpy(head, blob, INDEX_HEADER);
+  if (head[2] > blob_length || head[1] > blob_length)
+    return false;
+  const uint32_t fixed = length_for(head[2], 0);
+  if (fixed > blob_length)
+    return false;
+  const uint32_t len = length_for(head[2], head[1]);
+  uint8_t *full = blob_allocator().allocate(len);
+  if (full == nullptr)
+    return false;
+  std::memcpy(full, blob, fixed);
+  std::memset(full + fixed, 0, len - fixed);
+  auto *entry = reinterpret_cast<StoreEntry *>(full + fixed);
+  const uint8_t *at = blob + fixed;
+  const uint8_t *const end = blob + blob_length;
+  auto text = [&at, end](char *value, size_t cap) {
+    const size_t left = static_cast<size_t>(end - at);
+    const size_t n = strnlen(reinterpret_cast<const char *>(at), left);
+    if (n == left || n >= cap)
+      return false;
+    std::memcpy(value, at, n + 1);
+    at += n + 1;
+    return true;
+  };
+  bool ok = true;
+  for (uint32_t i = 0; ok && i < head[1]; i++, entry++) {
+    if (at == end) {
+      ok = false;
+    } else if (*at == 0) {
+      at++;
+    } else if (static_cast<size_t>(end - at) < ENTRY_FLAGS + ENTRY_NUMBERS) {
+      ok = false;
+    } else {
+      uint32_t numbers[6];
+      std::memcpy(numbers, at + ENTRY_FLAGS, ENTRY_NUMBERS);
+      entry->used = 1;
+      entry->enabled = at[1];
+      entry->recovery = at[2];
+      entry->settings = static_cast<SettingsTarget>(at[3]);
+      entry->abi = numbers[0];
+      entry->offset = numbers[1];
+      entry->size = numbers[2];
+      entry->length = numbers[3];
+      entry->psram = numbers[4];
+      entry->iram = numbers[5];
+      at += ENTRY_FLAGS + ENTRY_NUMBERS;
+      ok = text(entry->name, sizeof(entry->name)) && text(entry->version, sizeof(entry->version)) &&
+           text(entry->depends, sizeof(entry->depends));
+    }
+  }
+  if (!ok || at != end || !this->adopt(full, len)) {
+    blob_allocator().deallocate(full, len);
+    return false;
+  }
+  return true;
+}
+
+bool StoreIndex::take(const StoreHead &head, uint8_t *blob) {
+  const bool full = head.magic == STORE_MAGIC_FULL;
+  const bool ok = esp_rom_crc32_le(0, blob, head.length) == head.crc &&
+                  (full ? this->adopt(blob, head.length) : this->unpack_(blob, head.length));
+  if (!ok || !full)
+    blob_allocator().deallocate(blob, head.length);
+  if (!ok)
+    return false;
+  this->offset = head.offset;
+  this->stored = head.length;
+  uint32_t count = 0;
+  StoreRegion *found = this->regions(&count);
+  this->keep(found, count);
+  return true;
+}
+
+StoreRegion *StoreIndex::regions(uint32_t *count) const {
+  *count = 0;
+  StoreRegion *list = region_allocator().allocate(this->entries.count > 0 ? this->entries.count : 1);
+  if (list == nullptr)
+    return nullptr;
+  for (const auto &entry : this->entries) {
+    if (entry.used && entry.size != 0)
+      list[(*count)++] = StoreRegion{static_cast<uint32_t>(entry.offset / STORE_SECTOR),
+                                     static_cast<uint32_t>((entry.size + STORE_SECTOR - 1) / STORE_SECTOR)};
+  }
+  return list;
+}
+
+void StoreIndex::keep(StoreRegion *regions, uint32_t count) {
+  if (this->kept != nullptr)
+    region_allocator().deallocate(this->kept, this->kept_count);
+  this->kept = regions;
+  this->kept_count = regions != nullptr ? count : 0;
+}
+
 int StoreIndex::add() {
   for (uint32_t i = 0; i < this->entries.count; i++) {
     if (!this->entries[i].used)
@@ -98,6 +238,7 @@ int StoreIndex::add() {
 void StoreIndex::release() {
   if (this->data != nullptr)
     blob_allocator().deallocate(this->data, this->length);
+  this->keep(nullptr, 0);
   this->data = nullptr;
   this->length = 0;
   this->erases = nullptr;
@@ -118,6 +259,10 @@ bool StoreIndex::occupies(uint32_t first, uint32_t count, uint32_t skip_offset) 
     const uint32_t start = entry.offset / STORE_SECTOR;
     const uint32_t end = start + (entry.size + STORE_SECTOR - 1) / STORE_SECTOR;
     if (first < end && start < first + count)
+      return true;
+  }
+  for (uint32_t i = 0; i < this->kept_count; i++) {
+    if (first < this->kept[i].first + this->kept[i].count && this->kept[i].first < first + count)
       return true;
   }
   if (this->stored != 0) {
@@ -149,16 +294,11 @@ bool PackageStore::load_(const StoreHead &head) {
   uint8_t *blob = blob_allocator().allocate(head.length);
   if (blob == nullptr)
     return false;
-  if (esp_partition_read(this->partition_, head.offset, blob, head.length) != ESP_OK ||
-      esp_rom_crc32_le(0, blob, head.length) != head.crc || !this->index_->adopt(blob, head.length) ||
-      this->index_->sectors != this->sectors_) {
-    if (this->index_->data != blob)
-      blob_allocator().deallocate(blob, head.length);
+  if (esp_partition_read(this->partition_, head.offset, blob, head.length) != ESP_OK) {
+    blob_allocator().deallocate(blob, head.length);
     return false;
   }
-  this->index_->offset = head.offset;
-  this->index_->stored = head.length;
-  return true;
+  return this->index_->take(head, blob) && this->index_->sectors == this->sectors_;
 }
 
 bool PackageStore::open() {
@@ -237,11 +377,8 @@ StoreEntry *PackageStore::find(const char *name) {
 }
 
 StoreEntry *PackageStore::free_entry() {
-  for (auto &entry : this->index_->entries) {
-    if (!entry.used)
-      return &entry;
-  }
-  return nullptr;
+  const int slot = this->index_->add();
+  return slot < 0 ? nullptr : &this->index_->entries[slot];
 }
 
 bool PackageStore::region_free_(uint32_t first, uint32_t count, uint32_t skip_offset) const {
@@ -390,14 +527,32 @@ void PackageStore::write_now_(uint32_t offset, uint32_t position, const uint8_t 
     program();
     return;
   }
-  const storage::StorageError e = worker->async_raw_erase(
-      &this->raw_, static_cast<uint64_t>(erase_first) * STORE_SECTOR,
-      static_cast<uint64_t>(erase_end - erase_first) * STORE_SECTOR, [this, program](storage::StorageError err) {
+  const uint64_t from = static_cast<uint64_t>(erase_first) * STORE_SECTOR;
+  const uint64_t to = static_cast<uint64_t>(erase_end) * STORE_SECTOR;
+  const uint64_t edge = (from + STORE_BLOCK - 1) / STORE_BLOCK * STORE_BLOCK;
+  auto erase = [this, program](uint64_t at, uint64_t end) {
+    const storage::StorageError e = storage::global_storage_worker->async_raw_erase(
+        &this->raw_, at, end - at, [this, program](storage::StorageError err) {
+          if (err != storage::StorageError::STORAGE_ERROR_OK) {
+            this->finish_(false);
+            return;
+          }
+          program();
+        });
+    if (e != storage::StorageError::STORAGE_ERROR_OK)
+      this->finish_(false);
+  };
+  if (edge == from || edge + STORE_BLOCK > to) {
+    erase(from, to);
+    return;
+  }
+  const storage::StorageError e =
+      worker->async_raw_erase(&this->raw_, from, edge - from, [this, erase, edge, to](storage::StorageError err) {
         if (err != storage::StorageError::STORAGE_ERROR_OK) {
           this->finish_(false);
           return;
         }
-        program();
+        erase(edge, to);
       });
   if (e != storage::StorageError::STORAGE_ERROR_OK)
     this->finish_(false);
@@ -424,14 +579,19 @@ bool PackageStore::commit_now_(Done &&done) {
   if (storage::global_storage_worker == nullptr)
     return false;
   StoreIndex &index = *this->index_;
-  const uint32_t length = index.length;
+  const uint32_t length = index.packed_length();
   const uint32_t count = (length + STORE_SECTOR - 1) / STORE_SECTOR;
   uint32_t first = 0;
   if (!this->find_(count, first))
     return false;
-  uint8_t *snapshot = blob_allocator().allocate(length);
-  if (snapshot == nullptr)
+  uint32_t region_count = 0;
+  StoreRegion *regions = index.regions(&region_count);
+  uint8_t *snapshot = regions != nullptr ? blob_allocator().allocate(length) : nullptr;
+  if (snapshot == nullptr) {
+    if (regions != nullptr)
+      region_allocator().deallocate(regions, region_count);
     return false;
+  }
   for (uint32_t sector = first; sector < first + count; sector++) {
     if (sector < index.sectors && index.erases[sector] != UINT16_MAX)
       index.erases[sector]++;
@@ -439,8 +599,7 @@ bool PackageStore::commit_now_(Done &&done) {
   const uint8_t target = this->copy_ ^ 1;
   if (target < index.sectors && index.erases[target] != UINT16_MAX)
     index.erases[target]++;
-  index.serialize();
-  std::memcpy(snapshot, index.data, length);
+  index.pack(snapshot);
   this->head_ = StoreHead{STORE_MAGIC, this->sequence_ + 1, first * STORE_SECTOR, length,
                           esp_rom_crc32_le(0, snapshot, length), 0};
   StoreIndex::seal(this->head_);
@@ -450,31 +609,37 @@ bool PackageStore::commit_now_(Done &&done) {
   this->done_ = std::move(done);
   const storage::StorageError w = storage::global_storage_worker->async_raw_write_buffer(
       &this->raw_, static_cast<uint64_t>(first) * STORE_SECTOR, snapshot, length, true,
-      [this, snapshot, length, target](storage::StorageError e) {
+      [this, snapshot, length, target, regions, region_count](storage::StorageError e) {
         blob_allocator().deallocate(snapshot, length);
         if (e != storage::StorageError::STORAGE_ERROR_OK) {
+          region_allocator().deallocate(regions, region_count);
           this->writing_count_ = 0;
           this->finish_(false);
           return;
         }
         const storage::StorageError h = storage::global_storage_worker->async_raw_write_buffer(
             &this->raw_, static_cast<uint64_t>(target) * STORE_SECTOR, reinterpret_cast<const uint8_t *>(&this->head_),
-            sizeof(StoreHead), true, [this, target](storage::StorageError e2) {
+            sizeof(StoreHead), true, [this, target, regions, region_count](storage::StorageError e2) {
               this->writing_count_ = 0;
               if (e2 == storage::StorageError::STORAGE_ERROR_OK) {
                 this->sequence_ = this->head_.sequence;
                 this->copy_ = target;
                 this->index_->offset = this->head_.offset;
                 this->index_->stored = this->head_.length;
+                this->index_->keep(regions, region_count);
+              } else {
+                region_allocator().deallocate(regions, region_count);
               }
               this->finish_(e2 == storage::StorageError::STORAGE_ERROR_OK);
             });
         if (h != storage::StorageError::STORAGE_ERROR_OK) {
+          region_allocator().deallocate(regions, region_count);
           this->writing_count_ = 0;
           this->finish_(false);
         }
       });
   if (w != storage::StorageError::STORAGE_ERROR_OK) {
+    region_allocator().deallocate(regions, region_count);
     blob_allocator().deallocate(snapshot, length);
     this->writing_count_ = 0;
     this->busy_ = false;
@@ -516,10 +681,25 @@ storage::StorageError PartitionRaw::write(uint64_t offset, const uint8_t *buf, s
   return storage::StorageError::STORAGE_ERROR_OK;
 }
 
+static bool range_blank(const esp_partition_t *partition, size_t offset, size_t len) {
+  uint32_t words[64];
+  for (size_t at = 0; at < len; at += sizeof(words)) {
+    if (esp_partition_read(partition, offset + at, words, sizeof(words)) != ESP_OK)
+      return false;
+    for (const uint32_t word : words) {
+      if (word != UINT32_MAX)
+        return false;
+    }
+  }
+  return true;
+}
+
 storage::StorageError PartitionRaw::erase(uint64_t offset, size_t len) {
   if (this->partition_ == nullptr || offset % STORE_SECTOR != 0 || len % STORE_SECTOR != 0 ||
       offset >= this->partition_->size || len > this->partition_->size - offset)
     return storage::StorageError::STORAGE_ERROR_INVALID_ARGS;
+  if (len <= STORE_BLOCK && range_blank(this->partition_, static_cast<size_t>(offset), len))
+    return storage::StorageError::STORAGE_ERROR_OK;
   return esp_partition_erase_range(this->partition_, static_cast<size_t>(offset), len) == ESP_OK
              ? storage::StorageError::STORAGE_ERROR_OK
              : storage::StorageError::STORAGE_ERROR_WRITE_ERROR;
@@ -530,11 +710,14 @@ void PartitionRaw::get_raw_geometry(storage::RawGeometry *out) const {
   out->capacity = this->partition_ != nullptr ? this->partition_->size : 0;
   out->write_page = 1;
   out->erase_sector = STORE_SECTOR;
-  out->caps = storage::RAW_WRITE_NEEDS_ERASE | storage::RAW_ERASE_SECTOR;
+  out->erase_block = STORE_BLOCK;
+  out->caps = storage::RAW_WRITE_NEEDS_ERASE | storage::RAW_ERASE_SECTOR | storage::RAW_ERASE_BLOCK;
 }
 
 void PackageStore::sync_code(uint32_t offset, uint32_t size) {
+  static constexpr uint32_t CACHE_LINE = 128;
   void *start = const_cast<uint8_t *>(this->code_ + offset);
+  size = (size + CACHE_LINE - 1) & ~(CACHE_LINE - 1);
   esp_cache_msync(start, size, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
   esp_cache_msync(start, size, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
 }

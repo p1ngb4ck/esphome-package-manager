@@ -30,10 +30,19 @@ class FileStore {
   StoreEntry *free_entry();
   bool allocate(uint32_t size, uint32_t &offset);
   bool write(uint32_t offset, uint32_t position, const uint8_t *data, size_t len, Done &&done);
+  bool read(uint32_t offset, uint32_t position, uint8_t *data, size_t len, Done &&done);
   bool commit(Done &&done);
   bool code(const StoreEntry &entry, CodeDone &&done);
   static void free_code(uint8_t *code, uint32_t length);
+  static void release_code_buffer();
   void release_stream();
+  bool on_partition() const { return this->partition_mode_(); }
+  const storage::StreamHandle &hold_stream() {
+    this->busy_ = true;
+    return this->stream_;
+  }
+  void let_stream_go() { this->finish_(true); }
+  const char *last_error() const { return this->last_error_; }
 
  protected:
   bool region_free_(uint32_t first, uint32_t count) const;
@@ -43,11 +52,16 @@ class FileStore {
   void finish_(bool ok);
   void read_heads_();
   void load_next_(uint8_t attempt);
-  void write_at_(uint64_t at, const uint8_t *data, size_t len, Done &&done);
-  void read_at_(uint64_t at, uint8_t *data, size_t len, Done &&done);
+  void write_at_(uint64_t at, const uint8_t *data, size_t len, Done &&done, bool reopened = false);
+  void read_at_(uint64_t at, uint8_t *data, size_t len, Done &&done, bool reopened = false);
   void fill_(uint64_t at, uint32_t left, Done &&done);
+  bool partition_mode_() const { return this->path_[0] != '\0' && this->path_[0] != '/'; }
+  const esp_partition_t *bind_partition_();
+  void partition_io_(bool write, uint64_t at, uint8_t *data, size_t len, Done &&done);
 
   char path_[64]{};
+  PartitionRaw partition_raw_;
+  bool partition_registered_{false};
   storage::PathStorage *storage_{nullptr};
   storage::StreamHandle stream_{};
   StoreIndex *index_{nullptr};
@@ -75,6 +89,7 @@ class FileStore {
   Done done_;
   Done commit_done_;
   CodeDone code_done_;
+  const char *last_error_{""};
 };
 
 }

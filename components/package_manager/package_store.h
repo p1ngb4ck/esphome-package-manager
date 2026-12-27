@@ -17,13 +17,15 @@ namespace esphome::package_manager {
 enum class SettingsTarget : uint8_t { PREFERENCES };
 
 static constexpr size_t STORE_SECTOR = 0x1000;
-static constexpr uint32_t STORE_MAGIC = 0x50534b33;
+static constexpr size_t STORE_BLOCK = 0x10000;
+static constexpr uint32_t STORE_MAGIC = 0x50534b36;
+static constexpr uint32_t STORE_MAGIC_FULL = 0x50534b35;
 static constexpr uint32_t FIRST_REGION_SECTOR = 2;
 
 struct StoreEntry {
-  char name[24];
+  char name[40];
   char version[16];
-  char depends[92];
+  char depends[492];
   uint32_t abi;
   uint32_t offset;
   uint32_t size;
@@ -36,7 +38,7 @@ struct StoreEntry {
   SettingsTarget settings;
 };
 
-static_assert(sizeof(StoreEntry) == 160, "StoreEntry is the flash index layout");
+static_assert(sizeof(StoreEntry) == 576, "StoreEntry is the flash index layout");
 
 struct StoreHead {
   uint32_t magic;
@@ -45,6 +47,11 @@ struct StoreHead {
   uint32_t length;
   uint32_t crc;
   uint32_t head_crc;
+};
+
+struct StoreRegion {
+  uint32_t first;
+  uint32_t count;
 };
 
 struct StoreEntries {
@@ -64,9 +71,16 @@ struct StoreIndex {
   uint32_t length{0};
   uint32_t offset{0};
   uint32_t stored{0};
+  StoreRegion *kept{nullptr};
+  uint32_t kept_count{0};
 
   bool init(uint32_t sector_count);
   bool adopt(uint8_t *blob, uint32_t blob_length);
+  bool take(const StoreHead &head, uint8_t *blob);
+  uint32_t packed_length() const;
+  void pack(uint8_t *out) const;
+  StoreRegion *regions(uint32_t *count) const;
+  void keep(StoreRegion *regions, uint32_t count);
   int add();
   void release();
   void serialize();
@@ -78,6 +92,7 @@ struct StoreIndex {
 
  protected:
   void bind_(uint32_t entry_count);
+  bool unpack_(const uint8_t *blob, uint32_t blob_length);
 };
 
 StoreIndex *new_index();
@@ -87,7 +102,10 @@ class PartitionRaw : public storage::RawStorage {
  public:
   void set_partition(const esp_partition_t *partition) { this->partition_ = partition; }
   storage::StorageError get_info(storage::StorageInfo *info) override;
-  uint8_t get_capabilities() const override { return storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE; }
+  uint8_t get_capabilities() const override {
+    const void *chip = this->partition_ != nullptr ? this->partition_->flash_chip : nullptr;
+    return storage::flash_chip_task_safe(chip) ? storage::StorageCaps::STORAGE_CAP_IO_TASK_SAFE : 0;
+  }
   storage::StorageError read(uint64_t offset, uint8_t *buf, size_t len, size_t *bytes_transferred) override;
   storage::StorageError write(uint64_t offset, const uint8_t *buf, size_t len, size_t *bytes_transferred) override;
   storage::StorageError erase(uint64_t offset, size_t len) override;

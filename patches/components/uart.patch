@@ -1,0 +1,21 @@
+diff --git a/esphome/components/uart/__init__.py b/esphome/components/uart/__init__.py
+index 5cfd0e9b993d29240eacc29f7dab2234b680d6f4..1b13952489b757b4defe0fa29f40b7b77982cacb 100644
+--- a/esphome/components/uart/__init__.py
++++ b/esphome/components/uart/__init__.py
+@@ -1300,6 +1300,16 @@ async def bus_read_to_code(config: ConfigType, action_id: ID, template_arg: cg.T
+     return var
+ 
+ 
++def request_port_ids() -> None:
++    """Define UART_PORT_ID_TYPE, the type of a UART port in package_manager's runtime ids."""
++    import zlib
++
++    cg.add_define(
++        "UART_PORT_ID_TYPE",
++        cg.RawExpression(f"{zlib.crc32(b'esphome::uart::UARTComponent*') & 0xFFFFFFFF}u"),
++    )
++
++
+ def request_tx_break() -> None:
+     """Compile in UARTComponent::set_tx_break() for a component that holds the TX line low."""
+     cg.add_define("USE_UART_TX_BREAK")

@@ -1,0 +1,13 @@
+diff --git a/esphome/components/store_yaml/__init__.py b/esphome/components/store_yaml/__init__.py
+index 544f2e49f5f2ad8ebe21eb08bc03bc6df8b46178..ac6ab303e94557000215541564c03e68cd677edd 100644
+--- a/esphome/components/store_yaml/__init__.py
++++ b/esphome/components/store_yaml/__init__.py
+@@ -770,6 +770,8 @@ def write_recovered_files(files: dict[str, bytes], out_dir: Path) -> list[Path]:
+ 
+ async def to_code(config: ConfigType) -> None:
+     cg.add_define("USE_STORE_YAML")
++    if "package_manager" in CORE.loaded_integrations and "storage" in CORE.loaded_integrations:
++        cg.add_define("USE_STORE_YAML_EXPORT")
+ 
+     # A fresh parse captures only user files and refills the secret registry.
+     discovered = yaml_util.discover_user_yaml_files(CORE.config_path)

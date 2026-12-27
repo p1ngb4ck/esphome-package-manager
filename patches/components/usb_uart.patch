@@ -1,0 +1,170 @@
+diff --git a/esphome/components/usb_uart/__init__.py b/esphome/components/usb_uart/__init__.py
+index 32835947b25a5b360bd8a75d370acdb550dff19f..bf720a4e461917ea5c21aa204228e03b2c6233cd 100644
+--- a/esphome/components/usb_uart/__init__.py
++++ b/esphome/components/usb_uart/__init__.py
+@@ -13,6 +13,7 @@ from esphome.components.uart import (
+     UARTComponent,
+     UARTParityOptions,
+     mark_unclocked,
++    request_port_ids,
+     restore_line_settings,
+ )
+ from esphome.components.usb_host import (
+@@ -435,6 +436,7 @@ FINAL_VALIDATE_SCHEMA = _final_validate
+ 
+ 
+ async def to_code(config: ConfigType) -> None:
++    request_port_ids()
+     devices = config.get(CONF_DEVICES) or []
+     # The output chunk pool/queue are compile-time-sized templates shared by all channel
+     # instances. Add one extra slot because LockFreeQueue<T,N> is a ring buffer that wastes
+diff --git a/esphome/components/usb_uart/usb_uart.cpp b/esphome/components/usb_uart/usb_uart.cpp
+index 98bc04dfa9e5e7aebaca1a7268fef79d156f8935..6ef79080bd3475174cbe4ccdd67256669375d454 100644
+--- a/esphome/components/usb_uart/usb_uart.cpp
++++ b/esphome/components/usb_uart/usb_uart.cpp
+@@ -993,6 +993,40 @@ USBUartClient::USBUartClient(uint16_t vid, uint16_t pid) : usb_host::USBClient(v
+ void USBUartClient::register_driver(UartType type, USBUartDriverFactory factory) {
+   const auto index = static_cast<uint8_t>(type);
+   this->drivers_[index] = factory;
++  note_registration(&USBUartClient::undo_driver_, this, reinterpret_cast<void *>(static_cast<uintptr_t>(index)),
++                    reinterpret_cast<void *>(factory));
++  if (App.is_setup_complete() && this->host_ != nullptr)
++    this->host_->forget_declined(this);
++}
++
++bool USBUartClient::retire_driver(UartType type) {
++  const auto index = static_cast<uint8_t>(type);
++  if (this->drivers_[index] != nullptr) {
++    this->drivers_[index] = nullptr;
++    for (size_t i = this->adapters_.size(); i > 0; i--) {
++      USBUartComponent *adapter = this->adapters_[i - 1];
++      if (adapter->type_ == type)
++        adapter->disconnect();
++    }
++  }
++  for (auto *adapter : this->adapters_) {
++    if (adapter->type_ == type)
++      return false;
++  }
++  return true;
++}
++
++void USBUartClient::undo_driver_(void *target, void *type, void *factory) {
++  auto *self = static_cast<USBUartClient *>(target);
++  const auto index = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(type));
++  if (reinterpret_cast<void *>(self->drivers_[index]) != factory)
++    return;
++  self->drivers_[index] = nullptr;
++  for (size_t i = self->adapters_.size(); i > 0; i--) {
++    USBUartComponent *adapter = self->adapters_[i - 1];
++    if (static_cast<uint8_t>(adapter->type_) == index)
++      adapter->disconnect();
++  }
+ }
+ 
+ void USBUartClient::loop() {
+@@ -1077,6 +1111,7 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
+     return;
+   }
+   USBUartComponent *adapter = factory(this, &dev);
++  adapter->type_ = type;
+   if (entry != nullptr) {
+     for (auto *channel : entry->channels) {
+       channel->set_parent(adapter);
+@@ -1089,6 +1124,16 @@ void USBUartClient::on_device_connected(usb_host::UsbDevice &dev) {
+   dev.context = adapter;
+   this->adapters_.push_back(adapter);
+   adapter->on_connected();  // on failure the adapter is closed again (on_device_disconnected follows)
++#ifdef USE_PACKAGE_MANAGER
++  for (auto *channel : adapter->channels_) {
++    if (!adapter->own_channels_ || !channel->is_connected())
++      continue;
++    snprintf(channel->port_name_, sizeof(channel->port_name_), "usb_%04x_%04x_%u", vid, pid,
++             channel->get_interface_number());
++    channel->port_id_ = package_manager::IdEntry{channel->port_name_, channel, UART_PORT_ID_TYPE};
++    package_manager::register_ids(channel, &channel->port_id_, 1);
++  }
++#endif
+   this->read_next_interface_string_();
+ }
+ 
+@@ -1122,6 +1167,10 @@ void USBUartClient::on_device_disconnected(usb_host::UsbDevice &dev) {
+   if (adapter == nullptr)
+     return;
+   adapter->connected_ = false;
++#ifdef USE_PACKAGE_MANAGER
++  for (auto *channel : adapter->channels_)
++    package_manager::unregister_ids(channel);
++#endif
+   adapter->on_disconnected();
+   for (auto *channel : adapter->channels_) {
+     if (channel == this->string_channel_)
+diff --git a/esphome/components/usb_uart/usb_uart.h b/esphome/components/usb_uart/usb_uart.h
+index a683fa106847646a57c757841356044eab9004ae..4f8a60498ec3ff5a71946b01c7f900bba9cc1b50 100644
+--- a/esphome/components/usb_uart/usb_uart.h
++++ b/esphome/components/usb_uart/usb_uart.h
+@@ -8,6 +8,9 @@
+ #include "esphome/core/string_ref.h"
+ #include "esphome/components/uart/uart_component.h"
+ #include "esphome/components/usb_host/usb_host.h"
++#ifdef USE_PACKAGE_MANAGER
++#include "esphome/components/package_manager/ids.h"
++#endif
+ #include "esphome/core/lock_free_queue.h"
+ #include "esphome/core/event_pool.h"
+ #include "esphome/core/log.h"
+@@ -287,9 +290,16 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
+         Callback<void()>::fits_inline<F>(),
+         "pass a non-mutable lambda capturing at most one pointer, such as [this]; keep other state in members");
+     this->rx_callback_ = Callback<void()>::create(std::forward<F>(callback));
++    note_registration(&USBUartChannelBase::undo_callback_, this, nullptr, nullptr);
+   }
+   void set_connection_callback(std::function<void(bool)> cb) {
+     this->connection_callback_ = std::move(cb);
++    note_registration(&USBUartChannelBase::undo_callback_, this, nullptr, nullptr);
++  }
++  static void undo_callback_(void *target, void *, void *) {
++    auto *self = static_cast<USBUartChannelBase *>(target);
++    self->rx_callback_ = Callback<void()>{};
++    self->connection_callback_ = nullptr;
+   }
+ 
+   /// Register a callback for the end of each run that sends this channel's line settings:
+@@ -366,6 +376,10 @@ class USBUartChannelBase : public uart::UARTComponent, public Parented<USBUartCo
+ #ifdef UART_DEBUGGER_ADD_SETTINGS
+   bool debug_add_settings_{false};
+ #endif
++#endif
++#ifdef USE_PACKAGE_MANAGER
++  package_manager::IdEntry port_id_{};
++  char port_name_[20]{};
+ #endif
+   // 4-byte fields
+   uint32_t flush_timeout_ms_{100};
+@@ -520,6 +534,7 @@ class USBUartComponent {
+   uint16_t pid_;
+   bool connected_{true};
+   bool own_channels_{false};  // made by add_default_channels_(), deleted with the adapter
++  UartType type_{UartType::CDC_ACM};
+ 
+   std::vector<USBUartChannelBase *> channels_{};
+ 
+@@ -575,8 +590,10 @@ class USBUartClient : public usb_host::USBClient {
+   }
+   void add_entry_channel(USBUartChannelBase *channel) { this->entries_.back().channels.push_back(channel); }
+   void register_driver(UartType type, USBUartDriverFactory factory);
++  bool retire_driver(UartType type);
+ 
+  protected:
++  static void undo_driver_(void *target, void *type, void *factory);
+   bool accepts_more_devices_() const override { return true; }
+   uint32_t skipped_endpoints_(const usb_device_desc_t *desc, const usb_config_desc_t *config,
+                               const usb_intf_desc_t *alt) const override;
+@@ -600,6 +617,7 @@ class USBUartClient : public usb_host::USBClient {
+ class USBUartDriverLink : public Component {
+  public:
+   USBUartDriverLink(USBUartClient *client, UartType type) : client_(client), type_(type) {}
++  bool teardown() override { return registration_hook == nullptr || this->client_->retire_driver(this->type_); }
+ 
+  protected:
+   USBUartClient *client_;

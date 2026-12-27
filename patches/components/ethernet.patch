@@ -1,0 +1,273 @@
+diff --git a/esphome/components/ethernet/__init__.py b/esphome/components/ethernet/__init__.py
+index 7fad3ac1f93fb50a0ff893b3f1dc17bf43fb5719..99e9e1419c0596d33919f5a54f679e13d0f7abeb 100644
+--- a/esphome/components/ethernet/__init__.py
++++ b/esphome/components/ethernet/__init__.py
+@@ -69,6 +69,7 @@ DOMAIN = "ethernet"
+ 
+ # Key for tracking configured ethernet type
+ ETHERNET_TYPE_KEY = "ethernet_type"
++ALL_PHYS_KEY = "ethernet_all_phys"
+ 
+ _request_ip_state_slot = cg.slot_counter("ESPHOME_ETHERNET_IP_STATE_LISTENERS")
+ _request_connect_state_slot = cg.slot_counter(
+@@ -776,13 +777,22 @@ async def to_code(config: ConfigType) -> None:
+             cg.add_define(define)
+             cg.add(setter(await automation.build_trigger_callback([], conf, params=[])))
+ 
++    CORE.add_job(final_step)
++
++
++def _option_pass() -> bool:
++    from esphome.components.package_manager import build as package_build
++
++    return package_build.package_pass()
++
+ 
+ def _add_mdio_setters(var: cg.MockObj, config: ConfigType) -> None:
+-    if (phy_addr := config[CONF_PHY_ADDR]) != DEFAULT_PHY_ADDR:
++    every = _option_pass()
++    if (phy_addr := config[CONF_PHY_ADDR]) != DEFAULT_PHY_ADDR or every:
+         cg.add(var.set_phy_addr(phy_addr))
+-    if (mdc_pin := config[CONF_MDC_PIN]) != DEFAULT_MDC_PIN:
++    if (mdc_pin := config[CONF_MDC_PIN]) != DEFAULT_MDC_PIN or every:
+         cg.add(var.set_mdc_pin(mdc_pin))
+-    if (mdio_pin := config[CONF_MDIO_PIN]) != DEFAULT_MDIO_PIN:
++    if (mdio_pin := config[CONF_MDIO_PIN]) != DEFAULT_MDIO_PIN or every:
+         cg.add(var.set_mdio_pin(mdio_pin))
+ 
+ 
+@@ -869,9 +879,9 @@ async def _to_code_esp32(var: cg.MockObj, config: ConfigType) -> None:
+         _add_phy_registers(var, config)
+     else:
+         _add_mdio_setters(var, config)
+-        if (clk_mode := config[CONF_CLK][CONF_MODE]) != DEFAULT_CLK_MODE:
++        if (clk_mode := config[CONF_CLK][CONF_MODE]) != DEFAULT_CLK_MODE or _option_pass():
+             cg.add(var.set_clk_mode(clk_mode))
+-        if (clk_pin := config[CONF_CLK][CONF_PIN]) != DEFAULT_CLK_PIN:
++        if (clk_pin := config[CONF_CLK][CONF_PIN]) != DEFAULT_CLK_PIN or _option_pass():
+             cg.add(var.set_clk_pin(clk_pin))
+         cg.add_optional(var.set_power_pin, config.get(CONF_POWER_PIN))
+         _add_phy_registers(var, config)
+@@ -885,13 +895,39 @@ async def _to_code_esp32(var: cg.MockObj, config: ConfigType) -> None:
+     include_builtin_idf_component("esp_eth")
+     add_idf_sdkconfig_option("CONFIG_ETH_IRAM_OPTIMIZATION", True)
+ 
+-    if config[CONF_TYPE] in _ALWAYS_EXTERNAL_IDF_COMPONENTS:
+-        _add_registry_component(_IDF6_ETHERNET_COMPONENTS[config[CONF_TYPE]])
+-    elif idf_version() >= cv.Version(6, 0, 0) and (
+-        # IDF 6.0 moved per-chip PHY/MAC drivers to the Espressif Component Registry
+-        component := _IDF6_ETHERNET_COMPONENTS.get(config[CONF_TYPE])
+-    ):
+-        _add_registry_component(component)
++    from esphome.components.package_manager import build as package_build
++
++    phys = _internal_mac_types()
++    if package_build.package_pass() and config[CONF_TYPE] in phys:
++        CORE.data.setdefault(DOMAIN, {})[ALL_PHYS_KEY] = True
++        for phy in phys:
++            cg.add_define(_PHY_TYPE_TO_DEFINE[phy])
++    else:
++        phys = [config[CONF_TYPE]]
++    for phy in phys:
++        if phy in _ALWAYS_EXTERNAL_IDF_COMPONENTS:
++            _add_registry_component(_IDF6_ETHERNET_COMPONENTS[phy])
++        elif idf_version() >= cv.Version(6, 0, 0) and (
++            # IDF 6.0 moved per-chip PHY/MAC drivers to the Espressif Component Registry
++            component := _IDF6_ETHERNET_COMPONENTS.get(phy)
++        ):
++            _add_registry_component(component)
++
++
++def _internal_mac_types() -> list[str]:
++    from esphome.components.esp32 import (
++        VARIANT_ESP32,
++        VARIANT_ESP32P4,
++        VARIANT_ESP32S31,
++        get_esp32_variant,
++    )
++
++    variant = get_esp32_variant()
++    if variant in (VARIANT_ESP32, VARIANT_ESP32P4):
++        return ["LAN8720", "RTL8201", "DP83848", "IP101", "JL1101", "KSZ8081", "KSZ8081RNA", "LAN8670"]
++    if variant == VARIANT_ESP32S31:
++        return ["GENERIC", "YT8531"]
++    return []
+ 
+ 
+ async def _to_code_rp2040(var: cg.MockObj, config: ConfigType) -> None:
+@@ -973,6 +1009,14 @@ def _final_validate(config: ConfigType) -> None:
+ FINAL_VALIDATE_SCHEMA = _final_validate
+ 
+ 
++@coroutine_with_priority(CoroPriority.FINAL)
++async def final_step() -> None:
++    # Slots requested by packages arrive as counts only
++    for name in ("IP_STATE", "CONNECT_STATE"):
++        if cg.get_slot_count(f"ESPHOME_ETHERNET_{name}_LISTENERS"):
++            cg.add_define(f"USE_ETHERNET_{name}_LISTENERS")
++
++
+ _platform_filter = filter_source_files_from_platform(
+     {
+         "ethernet_component_esp32.cpp": {
+@@ -1005,7 +1049,7 @@ def _filter_source_files() -> list[str]:
+     eth_type = eth_data.get(ETHERNET_TYPE_KEY)
+     # Only compile the custom JL1101 driver when JL1101 is configured
+     # and pioarduino doesn't have it builtin (it does before IDF 6.0)
+-    if eth_type != "JL1101":
++    if eth_type != "JL1101" and not eth_data.get(ALL_PHYS_KEY):
+         excluded.append("esp_eth_phy_jl1101.c")
+     elif CORE.is_esp32 and not CORE.using_toolchain_esp_idf:
+         from esphome.components.esp32 import idf_version
+diff --git a/esphome/components/ethernet/ethernet_component.h b/esphome/components/ethernet/ethernet_component.h
+index 114afee8964a99ea7a98c6ff11566a9256be8fd3..3c74e16d3effb42d5312370574ccb56c82547adf 100644
+--- a/esphome/components/ethernet/ethernet_component.h
++++ b/esphome/components/ethernet/ethernet_component.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "esphome/core/component.h"
++#include "esphome/core/entity_list.h"
+ #include "esphome/core/defines.h"
+ #include "esphome/core/hal.h"
+ #include "esphome/core/helpers.h"
+@@ -339,6 +340,7 @@ class EthernetComponent final : public Component
+   void ethernet_lazy_init_();
+   bool stop_driver_();
+   void driver_uninstall_();
++  void release_();
+   void hold_(bool held);
+ #ifdef USE_ETHERNET_LINK_DETECT_TRIGGER
+   // Polls the PHY link bit while the driver is not installed; see w5500_link_probe_start().
+diff --git a/esphome/components/ethernet/ethernet_component_esp32.cpp b/esphome/components/ethernet/ethernet_component_esp32.cpp
+index 790d0b912fd77438e2b79e42fa4803ac77cd8065..9d207907add49205850581faa17961edaf6f8fe5 100644
+--- a/esphome/components/ethernet/ethernet_component_esp32.cpp
++++ b/esphome/components/ethernet/ethernet_component_esp32.cpp
+@@ -90,10 +90,37 @@
+ #endif
+ #endif
+ 
++#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) || defined(USE_ETHERNET_LAN8670)
++extern "C" {
++#ifdef USE_ETHERNET_LAN8720
++esp_eth_phy_t *esp_eth_phy_new_lan87xx(const eth_phy_config_t *config) __attribute__((weak));
++#endif
++#ifdef USE_ETHERNET_RTL8201
++esp_eth_phy_t *esp_eth_phy_new_rtl8201(const eth_phy_config_t *config) __attribute__((weak));
++#endif
++#ifdef USE_ETHERNET_DP83848
++esp_eth_phy_t *esp_eth_phy_new_dp83848(const eth_phy_config_t *config) __attribute__((weak));
++#endif
++#ifdef USE_ETHERNET_IP101
++esp_eth_phy_t *esp_eth_phy_new_ip101(const eth_phy_config_t *config) __attribute__((weak));
++#endif
++#ifdef USE_ETHERNET_KSZ8081
++esp_eth_phy_t *esp_eth_phy_new_ksz80xx(const eth_phy_config_t *config) __attribute__((weak));
++#endif
++#ifdef USE_ETHERNET_LAN8670
++esp_eth_phy_t *esp_eth_phy_new_lan867x(const eth_phy_config_t *config) __attribute__((weak));
++#endif
++}
++#endif
++
+ namespace esphome::ethernet {
+ 
+ ESPHOME_LOG_TAG(TAG, "ethernet");
+ 
++template<typename F> static esp_eth_phy_t *phy_new(F *make, const eth_phy_config_t *config) {
++  return make != nullptr ? make(config) : nullptr;
++}
++
+ // PHY register size for hex logging
+ static constexpr size_t PHY_REG_SIZE = 2;
+ 
+@@ -445,6 +472,13 @@ void EthernetComponent::setup() {
+       [](bool held) { global_eth_component->hold_(held); },
+   };
+   network::addon_ethernet = &ADDON;
++  note_registration(
++      [](void *target, void *, void *) {
++        network::addon_ethernet = nullptr;
++        static_cast<EthernetComponent *>(target)->release_();
++        global_eth_component = nullptr;
++      },
++      this, nullptr, nullptr);
+ #ifdef USE_ETHERNET_MANUAL_IP
+   this->load_settings_();
+ #endif
+@@ -691,25 +725,25 @@ void EthernetComponent::ethernet_lazy_init_() {
+ #if CONFIG_ETH_USE_ESP32_EMAC
+ #ifdef USE_ETHERNET_LAN8720
+     case ETHERNET_TYPE_LAN8720: {
+-      this->phy_ = esp_eth_phy_new_lan87xx(&phy_config);
++      this->phy_ = phy_new(esp_eth_phy_new_lan87xx, &phy_config);
+       break;
+     }
+ #endif
+ #ifdef USE_ETHERNET_RTL8201
+     case ETHERNET_TYPE_RTL8201: {
+-      this->phy_ = esp_eth_phy_new_rtl8201(&phy_config);
++      this->phy_ = phy_new(esp_eth_phy_new_rtl8201, &phy_config);
+       break;
+     }
+ #endif
+ #ifdef USE_ETHERNET_DP83848
+     case ETHERNET_TYPE_DP83848: {
+-      this->phy_ = esp_eth_phy_new_dp83848(&phy_config);
++      this->phy_ = phy_new(esp_eth_phy_new_dp83848, &phy_config);
+       break;
+     }
+ #endif
+ #ifdef USE_ETHERNET_IP101
+     case ETHERNET_TYPE_IP101: {
+-      this->phy_ = esp_eth_phy_new_ip101(&phy_config);
++      this->phy_ = phy_new(esp_eth_phy_new_ip101, &phy_config);
+       break;
+     }
+ #endif
+@@ -724,13 +758,13 @@ void EthernetComponent::ethernet_lazy_init_() {
+ #ifdef USE_ETHERNET_KSZ8081
+     case ETHERNET_TYPE_KSZ8081:
+     case ETHERNET_TYPE_KSZ8081RNA: {
+-      this->phy_ = esp_eth_phy_new_ksz80xx(&phy_config);
++      this->phy_ = phy_new(esp_eth_phy_new_ksz80xx, &phy_config);
+       break;
+     }
+ #endif
+ #ifdef USE_ETHERNET_LAN8670
+     case ETHERNET_TYPE_LAN8670: {
+-      this->phy_ = esp_eth_phy_new_lan867x(&phy_config);
++      this->phy_ = phy_new(esp_eth_phy_new_lan867x, &phy_config);
+       break;
+     }
+ #endif
+@@ -931,6 +965,29 @@ void EthernetComponent::driver_uninstall_() {
+   this->link_up_ = false;
+ }
+ 
++void EthernetComponent::release_() {
++  if (this->handlers_registered_) {
++    esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, &EthernetComponent::eth_event_handler);
++    esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, &EthernetComponent::got_ip_event_handler);
++#if USE_NETWORK_IPV6
++    esp_event_handler_unregister(IP_EVENT, IP_EVENT_GOT_IP6, &EthernetComponent::got_ip6_event_handler);
++#endif
++    this->handlers_registered_ = false;
++  }
++#ifdef USE_ETHERNET_EMAC_PROBE
++  this->probe_stop_(false);
++  if (this->probe_timer_ != nullptr) {
++    esp_timer_delete(this->probe_timer_);
++    this->probe_timer_ = nullptr;
++  }
++#endif
++  this->driver_uninstall_();
++  if (this->eth_netif_ != nullptr) {
++    esp_netif_destroy(this->eth_netif_);
++    this->eth_netif_ = nullptr;
++  }
++}
++
+ #ifdef USE_ETHERNET_EMAC_PROBE
+ static constexpr uint32_t PHY_REG_BMCR = 0;
+ static constexpr uint32_t PHY_REG_BMSR = 1;

@@ -1,0 +1,12 @@
+diff --git a/esphome/components/audio_codec_mp3/__init__.py b/esphome/components/audio_codec_mp3/__init__.py
+index d7348861aa1c38894b48f603edbc1c9c5aa019c3..103c064b070718e73bea3ab06c6bfb4805fd1cb1 100644
+--- a/esphome/components/audio_codec_mp3/__init__.py
++++ b/esphome/components/audio_codec_mp3/__init__.py
+@@ -6,6 +6,7 @@ from esphome.types import ConfigType
+ 
+ AUTO_LOAD = ["audio"]
+ CODEOWNERS = ["@p1ngb4ck"]
++PACKAGE_CORE_DEFINES = ("USE_AUDIO_MP3_SUPPORT",)
+ 
+ CONFIG_SCHEMA = audio.codec_schema(audio.CONF_MP3)
+ 

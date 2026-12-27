@@ -1,0 +1,11 @@
+diff --git a/esphome/components/light/__init__.py b/esphome/components/light/__init__.py
+index 5b7e0c774edf18f36beea69e15835b060f33e448..d67356fd15bb38f5e95e678b47f01483196dc555 100644
+--- a/esphome/components/light/__init__.py
++++ b/esphome/components/light/__init__.py
+@@ -829,5 +829,5 @@ async def to_code(config):
+ # light_json_schema.cpp is only used by mqtt and web_server, which both
+ # auto load json; USE_JSON alone is too broad since other components load it.
+ FILTER_SOURCE_FILES = filter_source_files_from_defines(
+-    {"light_json_schema.cpp": ("USE_MQTT", "USE_WEBSERVER")}
++    {"light_json_schema.cpp": ("USE_MQTT", "USE_WEBSERVER", "USE_PACKAGE_MANAGER")}
+ )

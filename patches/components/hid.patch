@@ -1,0 +1,20 @@
+diff --git a/esphome/components/hid/gamepad_drivers.cpp b/esphome/components/hid/gamepad_drivers.cpp
+index c53965f3cf5c9224c6a80e252b405b9a88822a91..c286d238453dee9f8548c1a45a76a35b45b47e9d 100644
+--- a/esphome/components/hid/gamepad_drivers.cpp
++++ b/esphome/components/hid/gamepad_drivers.cpp
+@@ -20,8 +20,15 @@ static const char *const TAG = "hid.gamepad";
+ 
+ static BluetoothAddressSource s_bt_address = nullptr;
+ 
++static void clear_bluetooth_address_source(void *, void *source, void *) {
++  if (reinterpret_cast<void *>(s_bt_address) == source)
++    s_bt_address = nullptr;
++}
++
+ void set_bluetooth_address_source(BluetoothAddressSource source) {
+   s_bt_address = source;
++  if (source != nullptr)
++    note_registration(clear_bluetooth_address_source, nullptr, reinterpret_cast<void *>(source), nullptr);
+ }
+ 
+ static inline uint16_t le16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }

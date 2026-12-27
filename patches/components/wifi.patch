@@ -1,0 +1,109 @@
+diff --git a/esphome/components/wifi/__init__.py b/esphome/components/wifi/__init__.py
+index 5b7effdb27ecc075f0715f684e111da5f8f0fb4c..f9d45e2cdd90255503202074ac1aeee32c1f5283 100644
+--- a/esphome/components/wifi/__init__.py
++++ b/esphome/components/wifi/__init__.py
+@@ -1289,6 +1289,14 @@ _request_connect_state_slot = cg.slot_counter("ESPHOME_WIFI_CONNECT_STATE_LISTEN
+ _request_power_save_slot = cg.slot_counter("ESPHOME_WIFI_POWER_SAVE_LISTENERS")
+ 
+ 
++PACKAGE_CORE_DEFINES = (
++    "USE_WIFI_CONNECT_TRIGGER",
++    "USE_WIFI_DISCONNECT_TRIGGER",
++    "USE_WIFI_SCAN_RESULTS_TRIGGER",
++)
++PACKAGE_CORE_COUNTS = (KEEP_SCAN_RESULTS_KEY,)
++
++
+ async def _scan_results_to_code(var, config):
+     if on_scan_results := config.get(CONF_ON_SCAN_RESULTS):
+         cg.add_define("USE_WIFI_SCAN_RESULTS_TRIGGER")
+@@ -1301,6 +1309,17 @@ async def _scan_results_to_code(var, config):
+             await automation.build_automation(trigger, [], conf)
+ 
+ 
++async def package_triggers_to_code(var, config):
++    for conf_key, define, setter in (
++        (CONF_ON_CONNECT, "USE_WIFI_CONNECT_TRIGGER", var.set_on_connect),
++        (CONF_ON_DISCONNECT, "USE_WIFI_DISCONNECT_TRIGGER", var.set_on_disconnect),
++    ):
++        if (conf := config.get(conf_key)) is not None:
++            cg.add_define(define)
++            cg.add(setter(await automation.build_trigger_callback([], conf, params=[])))
++    await _scan_results_to_code(var, config)
++
++
+ def request_wifi_scan_results():
+     """Request that WiFi scan results be kept in memory after connection.
+ 
+@@ -1478,6 +1497,11 @@ async def final_step():
+             f"more than the {MAX_WIFI_NETWORKS} allowed"
+         )
+ 
++    # Slots requested by packages arrive as counts only
++    for name in ("IP_STATE", "SCAN_RESULTS", "CONNECT_STATE", "POWER_SAVE"):
++        if cg.get_slot_count(f"ESPHOME_WIFI_{name}_LISTENERS"):
++            cg.add_define(f"USE_WIFI_{name}_LISTENERS")
++
+ 
+ @automation.register_action(
+     "wifi.configure",
+diff --git a/esphome/components/wifi/wifi_component.h b/esphome/components/wifi/wifi_component.h
+index 72be574911d5532d0216404803c8d5a356dd95d6..91d89f84456925b96cc7ca9a497cc5ad28218eca 100644
+--- a/esphome/components/wifi/wifi_component.h
++++ b/esphome/components/wifi/wifi_component.h
+@@ -8,6 +8,7 @@
+ #endif
+ #include "esphome/core/automation.h"
+ #include "esphome/core/component.h"
++#include "esphome/core/entity_list.h"
+ #include "esphome/core/helpers.h"
+ #include "esphome/core/progmem.h"
+ #ifdef USE_ESP32
+@@ -695,10 +696,10 @@ class WiFiComponent final : public Component {
+   void force_roam_check();
+ 
+ #ifdef USE_WIFI_CONNECT_TRIGGER
+-  void set_on_connect(void (*callback)()) { this->on_connect_ = callback; }
++  void set_on_connect(void (*callback)()) { set_slot_(this->on_connect_, callback); }
+ #endif
+ #ifdef USE_WIFI_DISCONNECT_TRIGGER
+-  void set_on_disconnect(void (*callback)()) { this->on_disconnect_ = callback; }
++  void set_on_disconnect(void (*callback)()) { set_slot_(this->on_disconnect_, callback); }
+ #endif
+ #ifdef USE_WIFI_AP_START_TRIGGER
+   void set_on_ap_start(void (*callback)()) { this->on_ap_start_ = callback; }
+@@ -1107,6 +1108,17 @@ class WiFiComponent final : public Component {
+   std::vector<WiFiSTAPriority> sta_priorities_;
+   // Guarded by ScanResultsLock (see below this class)
+   wifi_scan_vector_t<WiFiScanResult> scan_result_;
++  // A package's automation leaves the slot when the package stops
++  static void set_slot_(void (*&slot)(), void (*callback)()) {
++    slot = callback;
++    note_registration(
++        [](void *target, void *fn, void *) {
++          auto *slot = static_cast<void (**)()>(target);
++          if (reinterpret_cast<void *>(*slot) == fn)
++            *slot = nullptr;
++        },
++        &slot, reinterpret_cast<void *>(callback), nullptr);
++  }
+ #ifdef WIFI_SCAN_RESULTS_LOCK_ENABLED
+   Mutex scan_result_lock_;
+ #endif
+diff --git a/esphome/components/wifi/wifi_component_esp_idf.cpp b/esphome/components/wifi/wifi_component_esp_idf.cpp
+index a8d169529eebd58ed0fd9f01da403a714354b828..df03df737857c0a7328cb194675fd5e64c416518 100644
+--- a/esphome/components/wifi/wifi_component_esp_idf.cpp
++++ b/esphome/components/wifi/wifi_component_esp_idf.cpp
+@@ -259,6 +259,12 @@ void WiFiComponent::register_addon_() {
+     global_wifi_component->enable();
+   });
+ #endif
++  note_registration(
++      [](void *, void *, void *) {
++        network::addon_wifi = nullptr;
++        network::wifi_addon = nullptr;
++      },
++      this, nullptr, nullptr);
+ }
+ 
+ #ifdef USE_WIFI_DPP

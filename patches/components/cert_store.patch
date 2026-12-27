@@ -1,0 +1,245 @@
+diff --git a/esphome/components/cert_store/__init__.py b/esphome/components/cert_store/__init__.py
+index e5e478424a9dcc7057c7897bfa9a0e31a46d3bc3..16266c922b2b57160512cf915beaa7a42fe8bd93 100644
+--- a/esphome/components/cert_store/__init__.py
++++ b/esphome/components/cert_store/__init__.py
+@@ -20,8 +20,8 @@ CONF_CA = "ca"
+ 
+ def AUTO_LOAD(config=None) -> list[str]:
+     if isinstance(config, dict) and (config.get(CONF_RELAY) or config.get(CONF_HTTP_SOURCES)):
+-        return ["relay_link"]
+-    return []
++        return ["json", "relay_link"]
++    return ["json"]
+ 
+ 
+ cert_store_ns = cg.esphome_ns.namespace("cert_store")
+@@ -99,7 +99,12 @@ def tls_refs(config):
+ 
+ 
+ async def to_code(config):
+-    var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(CertStore), "::").create())
++    from esphome.components.package_manager import build as package_build
++
++    if package_build.package_pass():
++        var = cg.new_Pvariable(config[CONF_ID])
++    else:
++        var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(CertStore), "::").create())
+     await cg.register_component(var, config)
+     request_storage_worker()
+     cg.add_define("USE_CERT_STORE")
+diff --git a/esphome/components/cert_store/cert_store.cpp b/esphome/components/cert_store/cert_store.cpp
+index dbdc8ba0c18c6632a173ab064de94fa718df4a3d..c82e9834ce211364ed9301764cfed4d1a308ab54 100644
+--- a/esphome/components/cert_store/cert_store.cpp
++++ b/esphome/components/cert_store/cert_store.cpp
+@@ -3,6 +3,10 @@
+ #ifdef USE_ESP_IDF
+ 
+ #include "esphome/core/log.h"
++#include "esphome/core/commands.h"
++#ifdef USE_JSON
++#include "esphome/components/json/json_util.h"
++#endif
+ #ifdef USE_ESP32_PREFERENCES_STORAGE
+ #include "esphome/components/preferences/preferences_store.h"
+ #endif
+@@ -11,6 +15,7 @@
+ #include "esp_crt_bundle.h"
+ #endif
+ 
++#include <algorithm>
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -51,7 +56,125 @@ void CertStore::free_pem(char *pem) {
+     RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(pem, 0);
+ }
+ 
+-void CertStore::setup() { global_cert_store = this; }
++#ifdef USE_JSON
++struct CertCommand {
++  const char *name;
++  const char *args[3];
++  uint8_t count;
++};
++
++static constexpr CertCommand CERT_COMMANDS[] = {
++    {"cert_list", {}, 0},
++    {"cert_add", {"name", "certificate", "key"}, 3},
++    {"cert_remove", {"name"}, 1},
++};
++static constexpr uint16_t CERT_COMMAND_COUNT = sizeof(CERT_COMMANDS) / sizeof(CERT_COMMANDS[0]);
++
++static size_t copy_command_text(const char *text, char *buffer, size_t size) {
++  if (size == 0)
++    return 0;
++  const size_t length = std::min<size_t>(std::strlen(text), size - 1);
++  std::memcpy(buffer, text, length);
++  buffer[length] = '\0';
++  return length;
++}
++
++static void answer_error(uint32_t call_id, StorageError err) {
++  if (err == StorageError::STORAGE_ERROR_OK) {
++    global_commands.finish(call_id);
++  } else {
++    global_commands.respond(call_id, false,
++                            err == StorageError::STORAGE_ERROR_NOT_READY ? "the certificate store is busy"
++                                                                        : storage::error_to_string(err));
++  }
++}
++
++class CertCommands final : public CommandProvider {
++ public:
++  CertStore *store{nullptr};
++
++  uint16_t command_count() const override { return CERT_COMMAND_COUNT; }
++  size_t command_name(uint16_t index, char *buffer, size_t size) const override {
++    return copy_command_text(index < CERT_COMMAND_COUNT ? CERT_COMMANDS[index].name : "", buffer, size);
++  }
++  uint8_t command_arg_count(uint16_t index) const override {
++    return index < CERT_COMMAND_COUNT ? CERT_COMMANDS[index].count : 0;
++  }
++  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override {
++    const bool known = index < CERT_COMMAND_COUNT && arg < CERT_COMMANDS[index].count;
++    return copy_command_text(known ? CERT_COMMANDS[index].args[arg] : "", buffer, size);
++  }
++
++  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
++                   const char **problem) override {
++    uint16_t index = 0;
++    while (index < CERT_COMMAND_COUNT && std::strcmp(CERT_COMMANDS[index].name, name) != 0)
++      index++;
++    if (index >= CERT_COMMAND_COUNT)
++      return false;
++    if (this->store == nullptr) {
++      *problem = "no certificate store";
++      return false;
++    }
++    JsonDocument document;
++    if (args != nullptr && length != 0)
++      document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
++    const JsonObjectConst root = document.as<JsonObjectConst>();
++    const auto text = [&root](const char *key) {
++      const char *value = root[key].as<const char *>();
++      return std::string(value != nullptr ? value : "");
++    };
++    if (index == 0) {
++      this->store->list_names([call_id](StorageError err, const char *names) {
++        if (err != StorageError::STORAGE_ERROR_OK) {
++          answer_error(call_id, err);
++          return;
++        }
++        json::JsonBuilder builder;
++        JsonArray list = builder.root()["certificates"].to<JsonArray>();
++        for (const char *at = names != nullptr ? names : ""; *at != '\0';) {
++          const char *comma = std::strchr(at, ',');
++          list.add(std::string(at, comma != nullptr ? static_cast<size_t>(comma - at) : std::strlen(at)));
++          if (comma == nullptr)
++            break;
++          at = comma + 1;
++        }
++        auto out = builder.serialize();
++        global_commands.respond(call_id, true, "", reinterpret_cast<const uint8_t *>(out.data()), out.size());
++      });
++    } else if (index == 1) {
++      const std::string cert_name = text("name");
++      const std::string cert = text("certificate");
++      const std::string key = text("key");
++      this->store->import_files(cert_name.c_str(), cert.c_str(), key.empty() ? nullptr : key.c_str(),
++                                [call_id](StorageError err) { answer_error(call_id, err); });
++    } else {
++      const std::string cert_name = text("name");
++      this->store->remove(cert_name.c_str(), [call_id](StorageError err) { answer_error(call_id, err); });
++    }
++    return true;
++  }
++};
++
++static CertCommands cert_commands;
++#endif
++
++void CertStore::setup() {
++  global_cert_store = this;
++#ifdef USE_JSON
++  cert_commands.store = this;
++  global_commands.add_provider(&cert_commands);
++#endif
++}
++
++bool CertStore::teardown() {
++  if (package_stopping && this->op_ != OP_NONE)
++    return false;
++  decltype(this->idle_waiters_)(this->idle_waiters_.get_allocator()).swap(this->idle_waiters_);
++  if (global_cert_store == this)
++    global_cert_store = nullptr;
++  return true;
++}
+ 
+ void CertStore::dump_config() {
+   ESP_LOGCONFIG(TAG, "Cert store:\n  Store: %s\n  Directory: %s", YESNO(this->nvs_ready_()),
+diff --git a/esphome/components/cert_store/cert_store.h b/esphome/components/cert_store/cert_store.h
+index 3b9cfd9b2b9febbbf2387de54abc52ac430f4bc7..4b654fad808ff2832968000096aebc117a867bf9 100644
+--- a/esphome/components/cert_store/cert_store.h
++++ b/esphome/components/cert_store/cert_store.h
+@@ -71,6 +71,7 @@ class CertStore : public Component {
+   static void free_pem(char *pem);
+ 
+   void setup() override;
++  bool teardown() override;
+   void dump_config() override;
+   float get_setup_priority() const override { return setup_priority::LATE; }
+ 
+@@ -223,7 +224,22 @@ class CertStore : public Component {
+ 
+ extern CertStore *global_cert_store;
+ 
+-template<typename... Ts> class ListAction : public Action<Ts...>, public Parented<CertStore> {
++class CertPending {
++ public:
++  CertPending() {
++    note_registration(
++        [](void *target, void *, void *) {
++          if (static_cast<CertPending *>(target)->pending_ > 0)
++            retry_registration_undo();
++        },
++        this, nullptr, nullptr);
++  }
++
++ protected:
++  uint16_t pending_{0};
++};
++
++template<typename... Ts> class ListAction : public Action<Ts...>, public Parented<CertStore>, public CertPending {
+  public:
+   using TextFn = const char *(*) ();
+   TEMPLATABLE_VALUE(std::string, current)
+@@ -241,7 +257,9 @@ template<typename... Ts> class ListAction : public Action<Ts...>, public Parente
+     }
+     std::string current = this->current_.value_or(x..., std::string());
+     const int offset = std::max(0, this->offset_.value_or(x..., 0));
++    this->pending_++;
+     this->parent_->list_names([this, current, offset](storage::StorageError err, const char *names) {
++      this->pending_--;
+       if (err != storage::StorageError::STORAGE_ERROR_OK) {
+         this->error_trigger_.trigger(std::string(storage::error_to_string(err)));
+         this->list_trigger_.trigger(this->options_(std::string(), 0), 0, 0);
+@@ -321,7 +339,7 @@ template<typename... Ts> class ChoiceAction : public Action<Ts...> {
+   Trigger<> add_trigger_;
+ };
+ 
+-template<typename... Ts> class ImportAction : public Action<Ts...>, public Parented<CertStore> {
++template<typename... Ts> class ImportAction : public Action<Ts...>, public Parented<CertStore>, public CertPending {
+  public:
+   TEMPLATABLE_VALUE(std::string, name)
+   TEMPLATABLE_VALUE(std::string, certificate)
+@@ -343,8 +361,10 @@ template<typename... Ts> class ImportAction : public Action<Ts...>, public Paren
+       return;
+     }
+     this->start_trigger_.trigger();
++    this->pending_++;
+     this->parent_->import_files(name.c_str(), cert.c_str(), key.empty() ? nullptr : key.c_str(),
+                                 [this](storage::StorageError err) {
++                                  this->pending_--;
+                                   if (err == storage::StorageError::STORAGE_ERROR_OK)
+                                     this->done_trigger_.trigger();
+                                   else

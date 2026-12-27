@@ -1,0 +1,12 @@
+diff --git a/esphome/components/audio_dac/__init__.py b/esphome/components/audio_dac/__init__.py
+index 346f1be798aeb51e407b5df0e4536c5f3ef5e46b..5df533287a8a96fb66d79f6ff2afa2e885dc56b8 100644
+--- a/esphome/components/audio_dac/__init__.py
++++ b/esphome/components/audio_dac/__init__.py
+@@ -9,6 +9,7 @@ from esphome.types import ConfigType
+ CODEOWNERS = ["@kbx81"]
+ DOMAIN = "audio_dac"
+ IS_PLATFORM_COMPONENT = True
++PACKAGE_CORE_DEFINES = ("USE_AUDIO_DAC",)
+ 
+ audio_dac_ns = cg.esphome_ns.namespace("audio_dac")
+ AudioDac = audio_dac_ns.class_("AudioDac")

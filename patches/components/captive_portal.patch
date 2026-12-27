@@ -1,0 +1,37 @@
+diff --git a/esphome/components/captive_portal/captive_portal.cpp b/esphome/components/captive_portal/captive_portal.cpp
+index c2896bb34433b2a303eaab96938eccc992cc2c6b..3df54a69891f95ccc13539d502561d357cf93055 100644
+--- a/esphome/components/captive_portal/captive_portal.cpp
++++ b/esphome/components/captive_portal/captive_portal.cpp
+@@ -80,6 +80,18 @@ void CaptivePortal::setup() {
+   // Disable loop by default - will be enabled when captive portal starts
+   this->disable_loop();
+ }
++#ifdef USE_ESP32
++bool CaptivePortal::teardown() {
++  if (callback_change_begin == nullptr)
++    return true;
++  this->base_->remove_handler(this);
++  if (this->base_->handler_busy(this))
++    return false;
++  if (this->active_)
++    this->end();
++  return true;
++}
++#endif
+ void CaptivePortal::start() {
+   if (!this->base_->has_handler(this)) {
+     this->base_->add_handler_without_auth(this);
+diff --git a/esphome/components/captive_portal/captive_portal.h b/esphome/components/captive_portal/captive_portal.h
+index d357868990da626d301437a4b1f0701fe5b6df14..5df1b792e3558573fea1214097f9c268d35bdb68 100644
+--- a/esphome/components/captive_portal/captive_portal.h
++++ b/esphome/components/captive_portal/captive_portal.h
+@@ -13,6 +13,9 @@ class CaptivePortal final : public AsyncWebHandler, public Component {
+  public:
+   CaptivePortal(web_server_base::WebServerBase *base);
+   void setup() override;
++#ifdef USE_ESP32
++  bool teardown() override;
++#endif
+   void dump_config() override;
+   void loop() override { this->dns_.loop(); }
+   float get_setup_priority() const override;

@@ -1,0 +1,204 @@
+diff --git a/esphome/components/http_request/http_request.h b/esphome/components/http_request/http_request.h
+index c05d129316f09768d9b8993b8b6b735d39f27ad0..22f7161b1a9a32c2ac1f52a2e34f062afe2de943 100644
+--- a/esphome/components/http_request/http_request.h
++++ b/esphome/components/http_request/http_request.h
+@@ -262,6 +262,7 @@ class HttpContainer : public Parented<HttpRequestComponent> {
+   /// Like read(), but returns 0 at once when no data has arrived yet, where read() may wait for it.
+   virtual int read_available(uint8_t *buf, size_t max_len) { return this->read(buf, max_len); }
+   virtual void end() = 0;
++  virtual bool reopen(const char *url) { return false; }
+ 
+   /// Advance a request started with HttpRequestComponent::begin(); call from the main loop until it is no
+   /// longer pending. Containers from start() are already done. Most calls return quickly, but on ESP-IDF the
+diff --git a/esphome/components/http_request/http_request_idf.cpp b/esphome/components/http_request/http_request_idf.cpp
+index e7b0e8f1611f296a24f2e00a0f6b655e1cdc5f67..ed33f332b049fc23a99ea18a9f74f0daa9ba03e0 100644
+--- a/esphome/components/http_request/http_request_idf.cpp
++++ b/esphome/components/http_request/http_request_idf.cpp
+@@ -503,6 +503,34 @@ void HttpContainerIDF::end() {
+   this->client_ = nullptr;
+ }
+ 
++bool HttpContainerIDF::reopen(const char *url) {
++#ifdef HTTP_CLIENT_HAS_PERSISTENT_CHECK
++  if (this->client_ == nullptr || this->async_ || this->stage_ != Stage::STAGE_DONE || !this->is_read_complete() ||
++      this->secure_ != (ESPHOME_strncasecmp_P(url, ESPHOME_PSTR("https:"), 6) == 0) ||
++      !esp_http_client_is_persistent_connection(this->client_) || esp_http_client_set_url(this->client_, url) != ESP_OK)
++    return false;
++  this->status_code = -1;
++  this->content_length = 0;
++  this->bytes_read_ = 0;
++  this->is_chunked_ = false;
++  this->response_headers_.clear();
++  this->start_time_ = millis();
++  this->progress_time_ = this->start_time_;
++  this->redirects_left_ = this->idf_parent_()->follow_redirects_ ? this->idf_parent_()->redirect_limit_ : 0;
++  this->connecting_ = false;
++  this->stage_ = Stage::STAGE_CONNECT;
++  watchdog::WatchdogManager wdm(this->get_watchdog_timeout());
++  HttpRequestProgress progress;
++  while ((progress = this->poll()) == HttpRequestProgress::HTTP_REQUEST_PROGRESS_PENDING) {
++    this->feed_wdt();
++    delay(1);
++  }
++  return progress == HttpRequestProgress::HTTP_REQUEST_PROGRESS_DONE;
++#else
++  return false;
++#endif
++}
++
+ void HttpContainerIDF::feed_wdt() { App.feed_wdt_if_watched(); }
+ 
+ }  // namespace esphome::http_request
+diff --git a/esphome/components/http_request/http_request_idf.h b/esphome/components/http_request/http_request_idf.h
+index 7e5b3c4e0a866a9542fadd4e3a219849ae4ab192..fd6ecf04d0f89083e30b6785ae1a9c17fc2d9ea4 100644
+--- a/esphome/components/http_request/http_request_idf.h
++++ b/esphome/components/http_request/http_request_idf.h
+@@ -25,6 +25,7 @@ class HttpContainerIDF : public HttpContainer {
+   int read(uint8_t *buf, size_t max_len) override;
+   int read_available(uint8_t *buf, size_t max_len) override;
+   void end() override;
++  bool reopen(const char *url) override;
+   bool is_read_complete() const override;
+   HttpRequestProgress poll() override;
+ 
+diff --git a/esphome/components/http_request/update/http_request_update.cpp b/esphome/components/http_request/update/http_request_update.cpp
+index 4440658e2dbb4b5c501612e4b7a109787b626422..e9ff53613518af39aae2027b982c3968ed51a85b 100644
+--- a/esphome/components/http_request/update/http_request_update.cpp
++++ b/esphome/components/http_request/update/http_request_update.cpp
+@@ -3,6 +3,7 @@
+ #include <cstring>
+ 
+ #include "esphome/core/application.h"
++#include "esphome/core/hal.h"
+ #include "esphome/core/version.h"
+ 
+ #include "esphome/components/json/json_util.h"
+@@ -42,7 +43,9 @@ void HttpRequestUpdate::arm_boot_check_() {
+     this->initial_check_remaining_ = INITIAL_CHECK_MAX_ATTEMPTS;
+     // The retry makes the boot check; the first poll, staggered by its own random offset, could otherwise land
+     // right after it and fetch the same manifest again
+-    this->arm_poller_(App.get_loop_component_start_time() + poll_deadline_interval(this->get_update_interval()));
++    // Not armed in a package, which polls through the scheduler
++    if (this->is_poller_armed_())
++      this->arm_poller_(App.get_loop_component_start_time() + poll_deadline_interval(this->get_update_interval()));
+     this->set_interval(INITIAL_CHECK_INTERVAL_ID, INITIAL_CHECK_INTERVAL_MS, [this]() {
+       bool connected = network::is_connected();
+       if (--this->initial_check_remaining_ == 0 || connected) {
+@@ -116,10 +119,12 @@ void HttpRequestUpdate::update() {
+ #endif
+   // Allocated once per check; every path in the task returns via its single defer, which frees it.
+   auto *result = new TaskResult();
++  result->flash_frequency_mhz = this->flash_frequency_mhz_;
+   this->begin_check_(result);
+ #ifdef USE_ESP32
+   this->task_result_ = result;
+-  if (xTaskCreate(HttpRequestUpdate::update_task, "update_task", 8192, result, 1, nullptr) != pdPASS) {
++  if (xTaskCreatePinnedToCore(HttpRequestUpdate::update_task, "update_task", 8192, result, 1, nullptr,
++                              LOOP_TASK_CORE) != pdPASS) {
+     this->task_result_ = nullptr;
+     this->end_check_(result);
+     delete result;
+@@ -177,7 +182,8 @@ void HttpRequestUpdate::update_task(void *params) {
+ 
+     bool valid = false;
+     {  // Scope to ensure JsonDocument is destroyed before deallocating buffer
+-      valid = json::parse_json(data, read_index, [info](JsonObject root) -> bool {
++      const uint8_t wanted_mhz = result->flash_frequency_mhz;
++      valid = json::parse_json(data, read_index, [info, wanted_mhz](JsonObject root) -> bool {
+         if (!root[ESPHOME_F("name")].is<const char *>() || !root[ESPHOME_F("version")].is<const char *>() ||
+             !root[ESPHOME_F("builds")].is<JsonArray>()) {
+           ESP_LOGE(TAG, "Manifest does not contain required fields");
+@@ -187,33 +193,43 @@ void HttpRequestUpdate::update_task(void *params) {
+         info->latest_version = root[ESPHOME_F("version")].as<std::string>();
+ 
+         auto builds_array = root[ESPHOME_F("builds")].as<JsonArray>();
++        JsonObject chosen;
+         for (auto build : builds_array) {
+           if (!build[ESPHOME_F("chipFamily")].is<const char *>()) {
+             ESP_LOGE(TAG, "Manifest does not contain required fields");
+             return false;
+           }
+-          if (build[ESPHOME_F("chipFamily")] == ESPHOME_VARIANT) {
+-            if (!build[ESPHOME_F("ota")].is<JsonObject>()) {
+-              ESP_LOGE(TAG, "Manifest does not contain required fields");
+-              return false;
+-            }
+-            JsonObject ota = build[ESPHOME_F("ota")].as<JsonObject>();
+-            if (!ota[ESPHOME_F("path")].is<const char *>() || !ota[ESPHOME_F("md5")].is<const char *>()) {
+-              ESP_LOGE(TAG, "Manifest does not contain required fields");
+-              return false;
+-            }
+-            info->firmware_url = ota[ESPHOME_F("path")].as<std::string>();
+-            info->md5 = ota[ESPHOME_F("md5")].as<std::string>();
+-
+-            if (ota[ESPHOME_F("summary")].is<const char *>())
+-              info->summary = ota[ESPHOME_F("summary")].as<std::string>();
+-            if (ota[ESPHOME_F("release_url")].is<const char *>())
+-              info->release_url = ota[ESPHOME_F("release_url")].as<std::string>();
+-
+-            return true;
++          if (build[ESPHOME_F("chipFamily")] != ESPHOME_VARIANT)
++            continue;
++          const int build_mhz =
++              build[ESPHOME_F("flash_frequency_mhz")].is<int>() ? build[ESPHOME_F("flash_frequency_mhz")].as<int>() : 0;
++          if (chosen.isNull())
++            chosen = build.as<JsonObject>();
++          if (wanted_mhz == 0 || build_mhz == wanted_mhz) {
++            chosen = build.as<JsonObject>();
++            break;
+           }
+         }
+-        return false;
++        if (chosen.isNull())
++          return false;
++        if (!chosen[ESPHOME_F("ota")].is<JsonObject>()) {
++          ESP_LOGE(TAG, "Manifest does not contain required fields");
++          return false;
++        }
++        JsonObject ota = chosen[ESPHOME_F("ota")].as<JsonObject>();
++        if (!ota[ESPHOME_F("path")].is<const char *>() || !ota[ESPHOME_F("md5")].is<const char *>()) {
++          ESP_LOGE(TAG, "Manifest does not contain required fields");
++          return false;
++        }
++        info->firmware_url = ota[ESPHOME_F("path")].as<std::string>();
++        info->md5 = ota[ESPHOME_F("md5")].as<std::string>();
++
++        if (ota[ESPHOME_F("summary")].is<const char *>())
++          info->summary = ota[ESPHOME_F("summary")].as<std::string>();
++        if (ota[ESPHOME_F("release_url")].is<const char *>())
++          info->release_url = ota[ESPHOME_F("release_url")].as<std::string>();
++
++        return true;
+       });
+     }
+     allocator.deallocate(data, content_length);
+diff --git a/esphome/components/http_request/update/http_request_update.h b/esphome/components/http_request/update/http_request_update.h
+index 8b38ce783b1d5b5a520bef5c1db79a2772d94d62..0384ba95bd3cabf4e9ce98d9f5ec0b211a50c3e9 100644
+--- a/esphome/components/http_request/update/http_request_update.h
++++ b/esphome/components/http_request/update/http_request_update.h
+@@ -26,6 +26,7 @@ struct TaskResult {
+   update::UpdateInfo info;
+   const LogString *error_str{nullptr};  // set on failure, nullptr on success
+   bool owns_source_url{false};          // the check holds the buffer until it ends, see begin_check_()
++  uint8_t flash_frequency_mhz{0};
+ };
+ 
+ class HttpRequestUpdate final : public update::UpdateEntity,
+@@ -51,6 +52,9 @@ class HttpRequestUpdate final : public update::UpdateEntity,
+   void set_source_url(const char *source_url, size_t len);
+   const char *get_source_url() const { return this->source_url_; }
+ 
++  void set_flash_frequency_mhz(uint8_t mhz) { this->flash_frequency_mhz_ = mhz; }
++  uint8_t get_flash_frequency_mhz() const { return this->flash_frequency_mhz_; }
++
+   void set_request_parent(HttpRequestComponent *request_parent) { this->request_parent_ = request_parent; }
+   void set_ota_parent(OtaHttpRequestComponent *ota_parent) { this->ota_parent_ = ota_parent; }
+ 
+@@ -67,6 +71,7 @@ class HttpRequestUpdate final : public update::UpdateEntity,
+   TaskResult *task_result_{nullptr};  // set while a check runs on the update task
+ #endif
+   uint8_t initial_check_remaining_{0};
++  uint8_t flash_frequency_mhz_{0};
+ 
+  private:
+   friend class testing::HttpRequestUpdateTest;

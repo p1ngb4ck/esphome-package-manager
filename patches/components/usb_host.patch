@@ -1,0 +1,536 @@
+diff --git a/esphome/components/usb_host/__init__.py b/esphome/components/usb_host/__init__.py
+index 855ab07e0a3027ae0e9186c40459a39598a8411b..b703bad955023cc45974c012ed46b2e7b8c589af 100644
+--- a/esphome/components/usb_host/__init__.py
++++ b/esphome/components/usb_host/__init__.py
+@@ -192,11 +192,16 @@ def note_usb_whitelist_used() -> None:
+ @coroutine_with_priority(CoroPriority.FINAL)
+ async def _usb_match_guards() -> None:
+     data = CORE.data.get(DOMAIN, {})
+-    cg.add_define("USB_HOST_WHITELIST", 1 if data.get(KEY_WHITELIST_USED) else 0)
+-    cg.add_define("USB_HOST_BLACKLIST", 1 if data.get(KEY_BLACKLIST_USED) else 0)
++    packaged = "package_manager" in CORE.config
++    cg.add_define(
++        "USB_HOST_WHITELIST", 1 if packaged or data.get(KEY_WHITELIST_USED) else 0
++    )
++    cg.add_define(
++        "USB_HOST_BLACKLIST", 1 if packaged or data.get(KEY_BLACKLIST_USED) else 0
++    )
+     cg.add_define(
+         "USB_HOST_INTERFACE_BLACKLIST",
+-        1 if data.get(KEY_INTERFACE_BLACKLIST_USED) else 0,
++        1 if packaged or data.get(KEY_INTERFACE_BLACKLIST_USED) else 0,
+     )
+ 
+ 
+diff --git a/esphome/components/usb_host/usb_host.h b/esphome/components/usb_host/usb_host.h
+index 97787e54520d42ac314c205f9f9d09c7283a213a..c42d0830c2fb47d4bcb55d3c5c9b3fe9b2a46bfd 100644
+--- a/esphome/components/usb_host/usb_host.h
++++ b/esphome/components/usb_host/usb_host.h
+@@ -272,6 +272,7 @@ struct RoutedDevice {
+   // on an unplug) once its transfers are back, and the taker gets it when all have let go.
+   bool taking{false};
+   uint32_t taking_ms{0};
++  bool retiring{false};
+   std::vector<USBClient *> leaving{};
+ };
+ 
+@@ -395,6 +396,7 @@ class USBClient : public Component {
+   USBClient(uint16_t vid, uint16_t pid) : trq_in_use_(0), vid_(vid), pid_(pid) {}
+   void setup() override;
+   void loop() override;
++  bool teardown() override;
+   float get_setup_priority() const override { return setup_priority::IO; }
+   virtual void on_removed(usb_device_handle_t handle);
+   void dump_config() override;
+@@ -423,6 +425,12 @@ class USBClient : public Component {
+     this->interface_blacklist_ = entries;
+     this->interface_blacklist_count_ = count;
+   }
++  void set_whitelist(const uint32_t *entries, uint8_t count) {
++    this->whitelist_ = entries;
++    this->whitelist_count_ = count;
++    this->vid_ = 0;
++    this->pid_ = 0;
++  }
+   void set_manufacturer_filter(const char16_t *manufacturer) { this->manufacturer_filter_ = manufacturer; }
+   void set_product_filter(const char16_t *product) { this->product_filter_ = product; }
+   /// A device matches when any of its interfaces carries exactly this iInterface string.
+@@ -546,8 +554,21 @@ class USBClient : public Component {
+  protected:
+   // Routing, called by USBHost on the main loop.
+   bool has_id_filter_() const {
+-    return this->vid_ != 0 || this->pid_ != 0 || this->manufacturer_filter_ != nullptr ||
+-           this->product_filter_ != nullptr;
++    return this->vid_ != 0 || this->pid_ != 0 || this->whitelist_count_ != 0 ||
++           this->manufacturer_filter_ != nullptr || this->product_filter_ != nullptr;
++  }
++  bool whitelisted_(const usb_device_desc_t *desc, uint32_t &interfaces) const {
++    interfaces = 0;
++    bool found = false;
++    for (uint8_t i = 0; i < this->whitelist_count_; i++) {
++      const uint32_t key = this->whitelist_[2 * i];
++      const uint16_t pid = key & 0xFFFF;
++      if ((key >> 16) == desc->idVendor && (pid == 0 || pid == desc->idProduct)) {
++        interfaces |= this->whitelist_[2 * i + 1];
++        found = true;
++      }
++    }
++    return found;
+   }
+   bool is_free_() const { return this->accepts_more_devices_() || this->state_ == USB_CLIENT_INIT; }
+   /// A driver that serves any number of devices at once (no device-specific configuration needed or one
+@@ -694,6 +715,8 @@ class USBClient : public Component {
+   uint8_t blacklist_count_{0};
+   const uint32_t *interface_blacklist_{nullptr};  // vid << 16 | pid, interface mask (set_interface_blacklist)
+   uint8_t interface_blacklist_count_{0};
++  const uint32_t *whitelist_{nullptr};
++  uint8_t whitelist_count_{0};
+   std::vector<UsbMatch> class_matches_{};
+   std::vector<UsbMatch> vendor_matches_{};
+   uint32_t routed_interfaces_{0};
+@@ -751,6 +774,8 @@ class USBHost final : public Component {
+   float get_setup_priority() const override { return setup_priority::BUS; }
+   void loop() override;
+   void setup() override;
++  void on_safe_shutdown() override { this->rebooting_ = true; }
++  bool teardown() override;
+ 
+   // Which ESP32-P4 controllers run as host (controllers option): usb_host_config_t's
+   // peripheral_map, BIT0 high-speed, BIT1 full-speed. Only the patched espressif/usb component
+@@ -835,6 +860,8 @@ class USBHost final : public Component {
+   // Every driver registers in its setup(). USBHost opens each new device once, reads its
+   // descriptors and hands it, interface by interface, to the drivers that match it.
+   void register_client(USBClient *client);
++  bool retire_client(USBClient *client);
++  void forget_declined(USBClient *client);
+ #ifdef USE_USB_HOST_SHARED_TASK
+   bool attach_client(USBClient *client);
+   void release_client(USBClient *client);
+@@ -871,6 +898,7 @@ class USBHost final : public Component {
+                             bool need_response) {
+     this->mode_switches_.push_back({vid, pid, 0, 0, 0, 0, {}, std::move(messages), need_response, 0});
+   }
++  void set_mode_switches(const char *text);
+   void set_mode_switch_enabled(uint16_t vid, uint16_t pid, bool enabled);
+   bool is_mode_switch_enabled(uint16_t vid, uint16_t pid) const;
+ 
+@@ -895,15 +923,19 @@ class USBHost final : public Component {
+   void forget_device_(usb_device_handle_t handle);
+   void continue_take_(RoutedDevice &dev);
+   void boot_settle_step_();
++  enum class StopStep : uint8_t { NONE, CLIENTS, DEVICES, TASK, FREE, FREE_WAIT, DONE };
++  bool clients_left_() const;
+ #ifdef USE_USB_HOST_SHARED_TASK
+   static void client_task_fn(void *arg);
+   [[noreturn]] void client_task_loop_();
+   TaskHandle_t client_task_{nullptr};
+   std::atomic<USBClient *> active_[MAX_ACTIVE_CLIENTS]{};
++  std::atomic<bool> task_stop_{false};
+ #endif
+ 
+   std::vector<USBClient *> clients_{};
+   std::vector<ModeSwitch> mode_switches_{};
++  const char *mode_switches_pending_{nullptr};
+   ESPPreferenceObject mode_switch_pref_;
+   usb_host_client_handle_t client_handle_{nullptr};
+   std::vector<RoutedDevice> devices_{};
+@@ -913,6 +945,9 @@ class USBHost final : public Component {
+   uint32_t boot_enum_events_{0};
+   bool boot_settled_{false};
+   bool reroute_{false};
++  bool installed_{false};
++  bool rebooting_{false};
++  StopStep stop_{StopStep::NONE};
+   uint8_t peripheral_map_{0};  // 0: ESP-IDF's default, the high-speed controller
+   uint8_t fs_phy_index_{1};
+ #ifdef USE_USB_HOST_NVS_FS_PINS
+diff --git a/esphome/components/usb_host/usb_host_client.cpp b/esphome/components/usb_host/usb_host_client.cpp
+index 7a9c0eb33c94781524c864c7a41465dd08a4e385..c70ed9de01d74998aa97b7fa6d00da3f92fe1995 100644
+--- a/esphome/components/usb_host/usb_host_client.cpp
++++ b/esphome/components/usb_host/usb_host_client.cpp
+@@ -751,8 +751,14 @@ MatchTier USBClient::match_all_(const RoutedDevice &dev, uint32_t &interfaces) c
+   if constexpr (USB_WHITELIST_USED) {
+     if (this->has_id_filter_()) {
+       // Named (whitelist): this device and no other, whatever its class says.
+-      if ((this->vid_ != 0 && dev.desc->idVendor != this->vid_) || (this->pid_ != 0 && dev.desc->idProduct != this->pid_))
++      uint32_t named = 0;
++      if (this->whitelist_count_ != 0) {
++        if (!this->whitelisted_(dev.desc, named))
++          return MatchTier::NONE;
++      } else if ((this->vid_ != 0 && dev.desc->idVendor != this->vid_) ||
++                 (this->pid_ != 0 && dev.desc->idProduct != this->pid_)) {
+         return MatchTier::NONE;
++      }
+       if (dev.strings_known && this->manufacturer_filter_ != nullptr &&
+           !descriptor_string_equals(dev.info.str_desc_manufacturer, this->manufacturer_filter_))
+         return MatchTier::NONE;
+@@ -761,6 +767,10 @@ MatchTier USBClient::match_all_(const RoutedDevice &dev, uint32_t &interfaces) c
+         return MatchTier::NONE;
+       // Its own interfaces where its tables say which those are, so two drivers named to one
+       // composite device (sound card with buttons) each get theirs; the whole device otherwise.
++      if (named != 0 && named != UINT32_MAX) {
++        interfaces = named & all;
++        return interfaces != 0 ? MatchTier::NAMED : MatchTier::NONE;
++      }
+       interfaces = (by_class | by_vendor) != 0 ? (by_class | by_vendor) : all;
+       return MatchTier::NAMED;
+     }
+@@ -809,6 +819,35 @@ void USBClient::bind_(uint8_t addr, uint32_t interfaces) {
+   this->enable_loop();
+ }
+ 
++bool USBClient::teardown() {
++  if (registration_hook == nullptr || this->host_ == nullptr)
++    return true;
++  this->process_usb_events_();
++  if (!this->host_->retire_client(this))
++    return false;
++  this->host_->forget_declined(this);
++#ifdef USE_USB_HOST_SHARED_TASK
++  if (!this->registered_)
++    return true;
++  this->release_if_idle_();
++  const uint8_t release = this->release_.load(std::memory_order_acquire);
++  if (release == RELEASE_FAILED)
++    this->release_.store(RELEASE_NONE, std::memory_order_release);
++  if (release != RELEASE_DONE)
++    return false;
++  this->registered_ = false;
++  this->release_.store(RELEASE_NONE, std::memory_order_release);
++#else
++  if (this->usb_task_handle_ != nullptr) {
++    vTaskDelete(this->usb_task_handle_);
++    this->usb_task_handle_ = nullptr;
++    usb_host_client_deregister(this->handle_);
++    this->handle_ = nullptr;
++  }
++#endif
++  return true;
++}
++
+ void USBClient::on_removed(usb_device_handle_t handle) {
+   if (this->accepts_more_devices_()) {
+     for (auto &dev : this->devices_) {
+diff --git a/esphome/components/usb_host/usb_host_component.cpp b/esphome/components/usb_host/usb_host_component.cpp
+index 09da64586b047f80b8d244726ee2bf7c94e5f034..78c37f1c7a8c8aaac3aa9d0c8ac9182c32e649c0 100644
+--- a/esphome/components/usb_host/usb_host_component.cpp
++++ b/esphome/components/usb_host/usb_host_component.cpp
+@@ -3,7 +3,9 @@
+     defined(USE_ESP32_VARIANT_ESP32S31) || defined(USE_ESP32_VARIANT_ESP32H4)
+ #include "usb_host.h"
+ #include <algorithm>
++#include <cctype>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <cstring>
+ #include "esphome/core/application.h"
+ #include "esphome/core/hal.h"
+@@ -129,6 +131,7 @@ void USBHost::setup() {
+     this->boot_settled_ = true;
+     return;
+   }
++  this->installed_ = true;
+   // The routing client: it opens every new device to read its descriptors, and its events
+   // are handled from loop(), so it needs no task of its own.
+   usb_host_client_config_t client_config{
+@@ -182,6 +185,8 @@ void USBHost::client_task_fn(void *arg) { static_cast<USBHost *>(arg)->client_ta
+ void USBHost::client_task_loop_() {
+   while (true) {
+     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++    if (this->task_stop_.load(std::memory_order_acquire))
++      break;
+     for (auto &slot : this->active_) {
+       USBClient *client = slot.load(std::memory_order_acquire);
+       if (client == nullptr)
+@@ -199,6 +204,8 @@ void USBHost::client_task_loop_() {
+       client->enable_loop_soon_any_context();
+     }
+   }
++  while (true)
++    vTaskSuspend(nullptr);
+ }
+ 
+ bool USBHost::attach_client(USBClient *client) {
+@@ -240,6 +247,105 @@ void USBHost::loop() {
+   }
+ }
+ 
++bool USBHost::clients_left_() const {
++  if (!this->clients_.empty())
++    return true;
++  for (const auto &dev : this->devices_) {
++    if (!dev.bound.empty() || !dev.leaving.empty())
++      return true;
++  }
++#ifdef USE_USB_HOST_SHARED_TASK
++  for (const auto &slot : this->active_) {
++    if (slot.load(std::memory_order_acquire) != nullptr)
++      return true;
++  }
++#endif
++  return false;
++}
++
++bool USBHost::teardown() {
++  if (registration_hook == nullptr || this->rebooting_ || this->stop_ == StopStep::DONE)
++    return true;
++  if (this->stop_ < StopStep::DEVICES) {
++    if (this->clients_left_()) {
++      if (this->stop_ == StopStep::NONE)
++        ESP_LOGW(TAG, "Stop waits: a driver is still registered");
++      this->stop_ = StopStep::CLIENTS;
++      this->loop();
++      return false;
++    }
++    if (usb_host_ref() == this)
++      usb_host_ref() = nullptr;
++    for (auto &dev : this->devices_) {
++      if (dev.switch_xfer == nullptr || dev.mode_switch == nullptr || dev.mode_switch->messages.empty())
++        continue;
++      const uint8_t ep = dev.switch_xfer->bEndpointAddress;
++      if (usb_host_endpoint_halt(dev.handle, ep) == ESP_OK)
++        usb_host_endpoint_flush(dev.handle, ep);
++    }
++    this->stop_ = StopStep::DEVICES;
++  }
++  uint32_t event_flags = 0;
++  if (this->installed_) {
++    usb_host_lib_handle_events(0, &event_flags);
++    if (this->client_handle_ != nullptr)
++      usb_host_client_handle_events(this->client_handle_, 0);
++  }
++  if (this->stop_ == StopStep::DEVICES) {
++    for (auto it = this->devices_.begin(); it != this->devices_.end();) {
++      if (it->switch_xfer == nullptr) {
++        if (it->switch_intf != 0xFF &&
++            usb_host_interface_release(this->client_handle_, it->handle, it->switch_intf) == ESP_OK)
++          it->switch_intf = 0xFF;
++        if (it->switch_intf == 0xFF && usb_host_device_close(this->client_handle_, it->handle) == ESP_OK) {
++          it = this->devices_.erase(it);
++          continue;
++        }
++      }
++      ++it;
++    }
++    if (!this->devices_.empty())
++      return false;
++    std::vector<RoutedDevice>().swap(this->devices_);
++    if (this->client_handle_ != nullptr) {
++      if (usb_host_client_deregister(this->client_handle_) != ESP_OK)
++        return false;
++      this->client_handle_ = nullptr;
++    }
++    this->stop_ = StopStep::TASK;
++  }
++  if (this->stop_ == StopStep::TASK) {
++#ifdef USE_USB_HOST_SHARED_TASK
++    if (this->client_task_ != nullptr) {
++      if (!this->task_stop_.exchange(true, std::memory_order_acq_rel)) {
++        usb_host_client_set_wake_task(nullptr);
++        xTaskNotifyGive(this->client_task_);
++      }
++      if (eTaskGetState(this->client_task_) != eSuspended)
++        return false;
++      vTaskDelete(this->client_task_);
++      this->client_task_ = nullptr;
++    }
++#endif
++    this->stop_ = this->installed_ ? StopStep::FREE : StopStep::DONE;
++  }
++  if (this->stop_ == StopStep::FREE_WAIT) {
++    if ((event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) == 0)
++      return false;
++    this->stop_ = StopStep::FREE;
++  }
++  if (this->stop_ == StopStep::FREE) {
++    const esp_err_t err = usb_host_device_free_all();
++    if (err == ESP_ERR_NOT_FINISHED)
++      this->stop_ = StopStep::FREE_WAIT;
++    if (err != ESP_OK || usb_host_uninstall() != ESP_OK)
++      return false;
++    this->installed_ = false;
++    this->stop_ = StopStep::DONE;
++  }
++  return this->stop_ == StopStep::DONE;
++}
++
+ // -- Routing -------------------------------------------------------------------
+ 
+ void USBHost::register_client(USBClient *client) {
+@@ -248,9 +354,72 @@ void USBHost::register_client(USBClient *client) {
+   this->reroute_ = true;
+ }
+ 
++void USBHost::forget_declined(USBClient *client) {
++  for (auto &dev : this->devices_)
++    std::erase(dev.declined, client);
++  this->reroute_ = true;
++}
++
++bool USBHost::retire_client(USBClient *client) {
++  std::erase(this->clients_, client);
++  bool held = false;
++  for (auto &dev : this->devices_) {
++    if (std::find(dev.bound.begin(), dev.bound.end(), client) == dev.bound.end())
++      continue;
++    held = true;
++    if (client->state_ == USB_CLIENT_OPEN) {
++      client->state_ = USB_CLIENT_INIT;
++      client->device_addr_ = -1;
++      client->routed_interfaces_ = 0;
++      this->client_released(client, dev.addr);
++      return false;
++    }
++    if (!dev.retiring) {
++      dev.retiring = true;
++      dev.taking_ms = millis();
++      dev.leaving.clear();
++      const bool alone = dev.bound.size() == 1;
++      const uint32_t own = client->routed_interfaces_;
++      uint8_t interface = 0;
++      int offset = 0;
++      const auto *next = reinterpret_cast<const usb_standard_desc_t *>(dev.config);
++      while ((next = usb_parse_next_descriptor(next, dev.config->wTotalLength, &offset)) != nullptr) {
++        if (next->bDescriptorType == USB_W_VALUE_DT_INTERFACE) {
++          interface = reinterpret_cast<const usb_intf_desc_t *>(next)->bInterfaceNumber;
++        } else if (next->bDescriptorType == USB_W_VALUE_DT_ENDPOINT &&
++                   (alone || (interface < 32 && (own & (1u << interface)) != 0))) {
++          const uint8_t ep = reinterpret_cast<const usb_ep_desc_t *>(next)->bEndpointAddress;
++          if (usb_host_endpoint_halt(dev.handle, ep) == ESP_OK)
++            usb_host_endpoint_flush(dev.handle, ep);
++        }
++      }
++    }
++    if (std::find(dev.leaving.begin(), dev.leaving.end(), client) != dev.leaving.end())
++      continue;
++    if (client->trq_in_use_.load(std::memory_order_acquire) != 0)
++      continue;
++    UsbEvent *event = client->event_pool.allocate();
++    if (event == nullptr)
++      continue;
++    event->type = EVENT_DEVICE_GONE;
++    event->data.device_gone.handle = dev.handle;
++    client->event_queue.push(event);
++    client->enable_loop_soon_any_context();
++    dev.leaving.push_back(client);
++  }
++  if (!held) {
++    for (auto &dev : this->devices_)
++      dev.retiring = false;
++    this->reroute_ = true;
++  }
++  return !held;
++}
++
+ // Main loop: called from usb_host_client_handle_events() in loop().
+ void USBHost::host_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg) {
+   auto *host = static_cast<USBHost *>(arg);
++  if (host->stop_ >= StopStep::DEVICES)
++    return;
+   switch (event_msg->event) {
+     case USB_HOST_CLIENT_EVENT_NEW_DEV:
+       host->device_new_(event_msg->new_dev.address);
+@@ -334,6 +503,85 @@ void USBHost::load_mode_switch_state_() {
+     this->mode_switches_[i].enabled = (disabled & (1u << i)) == 0;
+ }
+ 
++static bool parse_hex_bytes(const char *&p, std::vector<uint8_t> &out) {
++  out.clear();
++  while (std::isxdigit(static_cast<unsigned char>(p[0])) && std::isxdigit(static_cast<unsigned char>(p[1]))) {
++    const char pair[3] = {p[0], p[1], '\0'};
++    out.push_back(static_cast<uint8_t>(std::strtoul(pair, nullptr, 16)));
++    p += 2;
++  }
++  return !std::isxdigit(static_cast<unsigned char>(*p));
++}
++
++void USBHost::set_mode_switches(const char *text) {
++  for (const auto &dev : this->devices_) {
++    if (dev.mode_switch != nullptr) {
++      this->mode_switches_pending_ = text;
++      return;
++    }
++  }
++  this->mode_switches_pending_ = nullptr;
++  this->mode_switches_.clear();
++  const char *p = text;
++  while (*p != '\0') {
++    char *e = nullptr;
++    const uint32_t vid = std::strtoul(p, &e, 16);
++    if (e == p || *e != ':')
++      break;
++    const char *q = e + 1;
++    const uint32_t pid = std::strtoul(q, &e, 16);
++    if (e == q || *e != ':' || (e[1] != 'b' && e[1] != 'c') || e[2] != ':')
++      break;
++    const char kind = e[1];
++    p = e + 3;
++    if (kind == 'b') {
++      if ((*p != '0' && *p != '1') || p[1] != ':')
++        break;
++      const bool need_response = *p == '1';
++      p += 2;
++      std::vector<std::vector<uint8_t>> messages;
++      while (messages.size() < 3) {
++        std::vector<uint8_t> message;
++        if (!parse_hex_bytes(p, message) || message.empty())
++          break;
++        messages.push_back(std::move(message));
++        if (*p != '/')
++          break;
++        p++;
++      }
++      if (messages.empty())
++        break;
++      this->add_mode_switch_bulk(vid, pid, std::move(messages), need_response);
++    } else {
++      uint32_t fields[4];
++      bool ok = true;
++      for (auto &field : fields) {
++        const char *s = p;
++        field = std::strtoul(s, &e, 16);
++        if (e == s || *e != ':') {
++          ok = false;
++          break;
++        }
++        p = e + 1;
++      }
++      std::vector<uint8_t> data;
++      if (!ok || !parse_hex_bytes(p, data))
++        break;
++      this->add_mode_switch_control(vid, pid, fields[0], fields[1], fields[2], fields[3], std::move(data));
++    }
++    if (*p != ',')
++      break;
++    p++;
++  }
++  if (!this->is_ready())
++    return;
++  this->load_mode_switch_state_();
++  for (auto &dev : this->devices_) {
++    if (dev.bound.empty() && dev.taken_by == nullptr && !dev.gone && dev.switched_ms == 0)
++      this->start_mode_switch_(dev);
++  }
++}
++
+ void USBHost::set_mode_switch_enabled(uint16_t vid, uint16_t pid, bool enabled) {
+   uint32_t disabled = 0;
+   bool found = false;
+@@ -497,6 +745,8 @@ void USBHost::switch_cb(usb_transfer_t *xfer) {
+     return;
+   dev->switch_xfer = nullptr;
+   host->cancel_timeout(dev->addr);
++  if (host->stop_ >= StopStep::DEVICES)
++    return;
+   const ModeSwitch &ms = *dev->mode_switch;
+   const size_t steps = ms.messages.empty() ? 1 : ms.messages.size() * (ms.need_response ? 2 : 1);
+   // A control switch usually ends with the device dropping off the bus, which is success.
+@@ -526,6 +776,8 @@ void USBHost::finish_mode_switch_(usb_device_handle_t handle) {
+     // Still here once it had time to leave: route it as it is.
+     this->set_timeout(MODE_SWITCH_SETTLE_MS, [this]() { this->reroute_ = true; });
+   }
++  if (this->mode_switches_pending_ != nullptr)
++    this->set_mode_switches(this->mode_switches_pending_);
+ }
+ 
+ void USBHost::client_released(USBClient *client, int addr) {

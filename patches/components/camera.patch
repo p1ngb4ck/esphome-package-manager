@@ -1,0 +1,77 @@
+diff --git a/esphome/components/camera/camera.cpp b/esphome/components/camera/camera.cpp
+index f2201bb22a4daed1f774cfdda3ba0244aa7673d7..a53cc837a448445c7ce11866c637cd763a4eebf2 100644
+--- a/esphome/components/camera/camera.cpp
++++ b/esphome/components/camera/camera.cpp
+@@ -1,5 +1,10 @@
+ #include "camera.h"
+ 
++#include "esphome/core/helpers.h"
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++#include "esphome/core/component_iterator.h"
++#endif
++
+ namespace esphome::camera {
+ 
+ // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+@@ -15,6 +20,20 @@ Camera::Camera(bool second) {
+   }
+ 
+   *slot = this;
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++  ComponentIterator::camera_step_hook = &ComponentIterator::camera_step;
++#endif
++  note_registration(
++      [](void *target, void *, void *camera) {
++        auto **held = static_cast<Camera **>(target);
++        if (*held == camera)
++          *held = nullptr;
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++        if (instance() == nullptr)
++          ComponentIterator::camera_step_hook = nullptr;
++#endif
++      },
++      slot, nullptr, this);
+ }
+ 
+ Camera *Camera::instance() { return global_camera != nullptr ? global_camera : second_camera; }
+@@ -33,3 +52,18 @@ void Camera::listen(CameraListener *listener) {
+ }
+ 
+ }  // namespace esphome::camera
++
++#ifdef USE_COMPONENT_ITERATOR_CAMERA
++namespace esphome {
++
++bool ComponentIterator::camera_step(ComponentIterator *iterator) {
++  camera::Camera *camera_instance = camera::Camera::instance();
++  if (camera_instance != nullptr && (!camera_instance->is_internal() || iterator->include_internal_) &&
++      !iterator->on_camera(camera_instance))
++    return false;
++  iterator->advance_platform_();
++  return true;
++}
++
++}
++#endif
+diff --git a/esphome/components/camera/camera.h b/esphome/components/camera/camera.h
+index 0a2192ac0b9a44c2d39bbcadb05e661d2cdd9f9c..837b833b7ebe207cb906e03e17d47d7a35f4b304 100644
+--- a/esphome/components/camera/camera.h
++++ b/esphome/components/camera/camera.h
+@@ -87,6 +87,17 @@ template<typename V> bool has_listener(const V &listeners, const CameraListener
+   return std::find(listeners.begin(), listeners.end(), listener) != listeners.end();
+ }
+ 
++template<typename V> void note_listener(V &listeners, CameraListener *listener) {
++  note_registration(
++      [](void *target, void *removed, void *unused) {
++        auto &list = *static_cast<V *>(target);
++        auto it = std::find(list.begin(), list.end(), static_cast<CameraListener *>(removed));
++        if (it != list.end())
++          list.erase(it);
++      },
++      &listeners, listener, nullptr);
++}
++
+ /** Abstract camera image base class.
+  *  Encapsulates the JPEG encoded data and it is shared among
+  *  all connected clients.

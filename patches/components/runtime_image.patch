@@ -1,0 +1,22 @@
+diff --git a/esphome/components/runtime_image/__init__.py b/esphome/components/runtime_image/__init__.py
+index 666e5bef02c18d515e2cb8bf4dd86c5d53aeba55..4208f76810cb425ab57e3f6eb620e5f72e028f9e 100644
+--- a/esphome/components/runtime_image/__init__.py
++++ b/esphome/components/runtime_image/__init__.py
+@@ -23,6 +23,17 @@ CONF_DOUBLE_BUFFER = "double_buffer"
+ CONF_PLACEHOLDER = "placeholder"
+ CONF_TRANSPARENCY = "transparency"
+ 
++
++
++def _require_jpeg_backend() -> None:
++    if CORE.is_esp32:
++        from esphome.components.esp32 import require_hw_jpeg
++
++        require_hw_jpeg()
++
++
++PACKAGE_CORE_REQUIRES = (_require_jpeg_backend,)
++
+ runtime_image_ns = cg.esphome_ns.namespace("runtime_image")
+ 
+ # Base decoder classes

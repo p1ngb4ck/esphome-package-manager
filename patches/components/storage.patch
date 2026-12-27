@@ -1,0 +1,109 @@
+diff --git a/esphome/components/storage/__init__.py b/esphome/components/storage/__init__.py
+index 26f6d0001f897cc691ea4907c53586c8c81da47a..99cc94236b4f213f89d40cc5f3dd992e42906190 100644
+--- a/esphome/components/storage/__init__.py
++++ b/esphome/components/storage/__init__.py
+@@ -313,6 +313,10 @@ def request_storage_device() -> None:
+     _get_data().device_count += 1
+ 
+ 
++def requested_storage_devices() -> int:
++    return _get_data().device_count
++
++
+ def request_path_length(length: int) -> None:
+     """Called by each storage driver's to_code() with the longest relative path it can carry.
+ 
+@@ -335,6 +339,23 @@ def request_fatfs_path_length() -> None:
+     _get_data().fatfs_path_bound = True
+ 
+ 
++_FATFS_SD_SOURCES = ["diskio/diskio_sdmmc.c", "vfs/vfs_fat_sdmmc.c"]
++_FATFS_FLASH_SOURCES = [
++    "diskio/diskio_bdl.c",
++    "diskio/diskio_rawflash.c",
++    "diskio/diskio_wl.c",
++    "vfs/vfs_fat_bdl.c",
++    "vfs/vfs_fat_spiflash.c",
++]
++
++
++def fatfs_package_libs(sd_card: bool) -> list[dict]:
++    libs = [{"lib": "fatfs", "exclude": [*_FATFS_SD_SOURCES, *_FATFS_FLASH_SOURCES]}]
++    if sd_card:
++        libs.append({"lib": "fatfs", "package": "fatfs_sd", "sources": _FATFS_SD_SOURCES})
++    return libs
++
++
+ def validate_mount_path(value: str) -> str:
+     """Validate a storage device's mount point. Drivers use this in place of cv.string.
+ 
+diff --git a/esphome/components/storage/storage.cpp b/esphome/components/storage/storage.cpp
+index 9a130b4ca4359b64e003583f3b7e9d978760bcf7..683b8ae5dd5c0370609f4e5f7c3a7ef43205ca85 100644
+--- a/esphome/components/storage/storage.cpp
++++ b/esphome/components/storage/storage.cpp
+@@ -24,6 +24,8 @@ void note_flash_chip(FlashChipNote *note) {
+   }
+   note->next = flash_chip_notes;
+   flash_chip_notes = note;
++  note_registration([](void *, void *noted, void *) { forget_flash_chip(static_cast<FlashChipNote *>(noted)); },
++                    nullptr, note, nullptr);
+ }
+ 
+ void forget_flash_chip(FlashChipNote *note) {
+@@ -139,6 +141,11 @@ StorageError StorageRegistry::register_storage(Storage *s) {
+ 
+     this->storages_.push_back(s);
+   }
++  note_registration(
++      [](void *registry, void *storage, void *) {
++        static_cast<StorageRegistry *>(registry)->unregister_storage(static_cast<Storage *>(storage));
++      },
++      this, s, nullptr);
+ 
+   // Log regardless of get_info()'s result -- an unmounted-but-registered device (e.g. before
+   // its medium is mounted) must still show up, per the get_info() contract on Storage above.
+diff --git a/esphome/components/storage/storage_worker.cpp b/esphome/components/storage/storage_worker.cpp
+index b7c88202c561ce1c7da42c7062912cae4257972f..4647735052233f2088784e78b660cb0c239acc73 100644
+--- a/esphome/components/storage/storage_worker.cpp
++++ b/esphome/components/storage/storage_worker.cpp
+@@ -350,6 +350,28 @@ bool StorageWorker::has_active_task_io(const storage::Storage *storage) const {
+   return false;
+ }
+ 
++static bool callback_owned(const CompletionCallback &callback, bool (*owns)(const void *, void *), void *ctx) {
++  if (!callback)
++    return false;
++  const void *code = nullptr;
++  const void *held = nullptr;
++  std::memcpy(&code, reinterpret_cast<const uint8_t *>(&callback) + sizeof(std::_Any_data), sizeof(code));
++  std::memcpy(&held, &callback, sizeof(held));
++  return (code != nullptr && owns(code, ctx)) || (held != nullptr && owns(held, ctx));
++}
++
++bool StorageWorker::has_pending_callbacks(bool (*owns)(const void *address, void *ctx), void *ctx) const {
++  for (const auto &req : this->pool_) {
++    if (req.state.load() != RequestState::FREE && callback_owned(req.callback, owns, ctx))
++      return true;
++  }
++  for (const auto &sreq : this->stream_pool_) {
++    if (callback_owned(sreq.callback, owns, ctx))
++      return true;
++  }
++  return false;
++}
++
+ StorageError StorageWorker::submit_(RequestOp op, PathStorage *src, const char *src_path, PathStorage *dst,
+                                     const char *dst_path, CompletionCallback &&on_done, TransferJob *job_out,
+                                     bool overwrite) {
+diff --git a/esphome/components/storage/storage_worker.h b/esphome/components/storage/storage_worker.h
+index 965c1aa2454636e2ff86ac58eb90f846a98783c7..361dec05ba74fbce91e84d52f7cfa771d865d3e7 100644
+--- a/esphome/components/storage/storage_worker.h
++++ b/esphome/components/storage/storage_worker.h
+@@ -624,6 +624,7 @@ class StorageWorker : public PollingComponent {
+   // so while this is true would put two threads into one medium -- the corruption the cross-engine
+   // serialization prevents. Always false without the task.
+   bool has_active_task_io(const storage::Storage *storage) const;
++  bool has_pending_callbacks(bool (*owns)(const void *address, void *ctx), void *ctx) const;
+ 
+   // Opens `path` for writing (create/truncate, like OpenMode::OPEN_MODE_WRITE) and returns a handle
+   // immediately if a slot was available -- StorageError::STORAGE_ERROR_NOT_READY (pool full) or

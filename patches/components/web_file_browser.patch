@@ -1,0 +1,87 @@
+diff --git a/esphome/components/web_file_browser/file_explorer.cpp b/esphome/components/web_file_browser/file_explorer.cpp
+index e4f2291c618c132020384985bfa46df12e4a013f..c4a438e03b64ccb552e9a3f984b122e069665317 100644
+--- a/esphome/components/web_file_browser/file_explorer.cpp
++++ b/esphome/components/web_file_browser/file_explorer.cpp
+@@ -76,6 +76,44 @@ void FileExplorerAssets::loop() {
+   this->finish_if_complete_();
+ }
+ 
++bool FileExplorerAssets::teardown() {
++  if (callback_change_begin == nullptr)
++    return true;
++  if (this->web_server_ != nullptr)
++    this->web_server_->remove_tab(&this->tab_);
++  if (this->file_api_ != nullptr)
++    this->file_api_->remove_asset_source(this);
++  if (this->rebooting_)
++    return true;
++#ifdef USE_STORAGE_WORKER
++  if (this->loading_ != NO_LOAD || this->closing_ != 0)
++    return false;
++#endif
++  if (this->web_server_ != nullptr && this->web_server_->tab_busy(&this->tab_))
++    return false;
++  if (this->file_api_ != nullptr && !this->file_api_->asset_source_idle())
++    return false;
++  RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
++#ifdef USE_STORAGE_WORKER
++  if (this->pending_buf_ != nullptr) {
++    allocator.deallocate(this->pending_buf_, this->pending_len_);
++    this->pending_buf_ = nullptr;
++    this->pending_len_ = 0;
++    this->pending_off_ = 0;
++  }
++#endif
++  for (size_t i = 0; i < this->asset_count_; i++) {
++    Asset &asset = this->assets_[i];
++    if (asset.psram == nullptr)
++      continue;
++    allocator.deallocate(asset.psram, asset.len);
++    asset.psram = nullptr;
++    asset.len = 0;
++  }
++  this->ready_ = false;
++  return true;
++}
++
+ bool FileExplorerAssets::load_from_flash_(Asset &asset) {
+   RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
+   uint8_t *buf = allocator.allocate(asset.flash_len);
+@@ -207,7 +245,9 @@ void FileExplorerAssets::abandon_load_(const char *reason, storage::StorageError
+   }
+   if (this->stream_open_) {
+     // Release the pool slot even after a failed chunk, as end_read()'s contract demands.
+-    storage::global_storage_worker->end_read(this->stream_, [](storage::StorageError) {});
++    if (storage::global_storage_worker->end_read(this->stream_, [this](storage::StorageError) { this->closing_--; }) ==
++        storage::StorageError::STORAGE_ERROR_OK)
++      this->closing_++;
+     this->stream_open_ = false;
+   }
+   if (this->pending_buf_ != nullptr) {
+diff --git a/esphome/components/web_file_browser/file_explorer.h b/esphome/components/web_file_browser/file_explorer.h
+index aae21da74e979df8e562b322f922e9705ecd4d01..adbbb5bb5b01c90117e6b06dc5b9fa677a06a906 100644
+--- a/esphome/components/web_file_browser/file_explorer.h
++++ b/esphome/components/web_file_browser/file_explorer.h
+@@ -52,6 +52,8 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
+ 
+   void setup() override;
+   void loop() override;
++  bool teardown() override;
++  void on_safe_shutdown() override { this->rebooting_ = true; }
+   float get_setup_priority() const override { return setup_priority::LATE; }
+   void dump_config() override;
+   void set_file_api(web_file_api::WebServerFileApi *api) { this->file_api_ = api; }
+@@ -105,11 +107,13 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
+   void abandon_load_(const char *reason, storage::StorageError err);
+ #endif
+ 
++  bool rebooting_{false};
+   Asset *assets_{nullptr};
+   size_t asset_count_{0};
+   web_file_api::WebServerFileApi *file_api_{nullptr};
+   web_server::WebServer *web_server_{nullptr};
+   web_server::WebTab tab_{};
++  uint8_t closing_{0};
+   bool ready_{false};
+   // Only set once, so a storage that never appears does not log on every loop.
+   bool warned_pending_{false};

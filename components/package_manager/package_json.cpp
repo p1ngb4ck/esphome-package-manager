@@ -22,11 +22,19 @@ void PackageManager::dump_installed(JsonObject root) {
     e["psram_used"] = p.module.data_bytes();
     e["recovery"] = (p.recovery & RECOVERY_BIT) != 0;
     e["hold"] = (p.recovery & HOLD_BIT) != 0;
+    e["core"] = this->is_core_(p, 0);
     e["abi"] = p.abi;
     e["enabled"] = p.enabled != 0;
     e["running"] = p.module.ok();
-    e["store"] = this->store_path(p.store);
-    e["available"] = this->store_open(p.store);
+    if (p.size == 0 && this->install_dir() != nullptr) {
+      char folder[64 + sizeof(StoreEntry::name) + 2];
+      snprintf(folder, sizeof(folder), "%s/%s", this->install_dir(), p.name);
+      e["store"] = folder;
+      e["available"] = true;
+    } else {
+      e["store"] = this->store_path(p.store);
+      e["available"] = this->store_open(p.store);
+    }
   });
   JsonArray stores = root["stores"].to<JsonArray>();
   for (uint8_t s = 0; s <= DISK_MAX; s++) {
@@ -35,7 +43,7 @@ void PackageManager::dump_installed(JsonObject root) {
     uint32_t used = 0;
     uint32_t count = 0;
     for (size_t i = 0; i < this->package_count_; i++) {
-      if (this->packages_[i]->store != s || !this->packages_[i]->used)
+      if (this->packages_[i]->store != s || !this->packages_[i]->used || this->packages_[i]->size == 0)
         continue;
       used += this->packages_[i]->size;
       count++;
@@ -51,7 +59,12 @@ void PackageManager::dump_installed(JsonObject root) {
   }
   root["directory"] = this->directory_ != nullptr ? this->directory_ : "";
   root["download_folder"] = this->download_folder() != nullptr ? this->download_folder() : "";
+  root["install_dir"] = this->install_dir() != nullptr ? this->install_dir() : "";
+  root["download_override"] = this->download_override();
+  root["download_keep"] = this->download_keep();
+  root["auto_restore"] = this->auto_restore();
   root["installing"] = this->installing_name();
+  root["restoring"] = this->restore_pending();
   root["last_error"] = this->last_error();
 }
 
@@ -98,6 +111,7 @@ void PackageManager::dump_info(const std::string &name, JsonObject root) {
     e["running"] = p.module.ok();
     e["recovery"] = (p.recovery & RECOVERY_BIT) != 0;
     e["hold"] = (p.recovery & HOLD_BIT) != 0;
+    e["core"] = this->is_core_(p, 0);
   });
 #ifdef USE_PACKAGE_MANAGER_HTTP
   this->for_each_available([&](const AvailablePackage &p, const Repository &r) {

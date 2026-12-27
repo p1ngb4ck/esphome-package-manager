@@ -1,0 +1,372 @@
+diff --git a/esphome/components/runtime_language/__init__.py b/esphome/components/runtime_language/__init__.py
+index dbb5ae791db4c1b60504c79c2b4c9eb680e11b55..f74d844069d584c8ce71b88c7989689e942186a0 100644
+--- a/esphome/components/runtime_language/__init__.py
++++ b/esphome/components/runtime_language/__init__.py
+@@ -13,7 +13,7 @@ DEPENDENCIES = ["storage"]
+ 
+ 
+ def AUTO_LOAD(config=None) -> list[str]:
+-    loads = ["binary_storage"]
++    loads = ["binary_storage", "json"]
+     if config and (config.get("relay") or config.get("http_sources")):
+         loads.append("relay_link")
+     return loads
+@@ -79,9 +79,19 @@ def register_text(text: str) -> int | None:
+ 
+ 
+ def key_expression(key: int):
++    if "package_manager" in CORE.config:
++        from esphome.components.package_manager.build import package_pass
++
++        if package_pass() and not _table_in_pass():
++            return cg.MockObj(str(runtime_language_ns.global_runtime_language), "->").english(key)
+     return cg.MockObj(KEYS_SYMBOL)[key]
+ 
+ 
++def _table_in_pass() -> bool:
++    owned = {item.id for item in CORE.data.get("package_manager_owned", ())}
++    return CORE.config[DOMAIN][CONF_ID].id in owned
++
++
+ def bind_expression(label, key: int, copy: bool = False):
+     if copy:
+         return runtime_language_ns.bind_label_copy(label, key)
+@@ -135,6 +145,27 @@ def _scan(value):
+             _scan(item)
+ 
+ 
++async def _directory_saver(var) -> None:
++    if "package_manager" not in CORE.config:
++        return
++    from esphome.components.package_manager.build import _value_key, pass_name
++
++    package = pass_name()
++    if not package:
++        return
++    manager = await cg.get_variable(CORE.config["package_manager"][CONF_ID])
++    key = _value_key(f"{DOMAIN}.0.{CONF_DIRECTORY}")
++    cg.add(
++        var.set_directory_saver(
++            cg.RawExpression(
++                "[](const char *dir) { "
++                f"{manager}->for_each([dir](const esphome::package_manager::Package &p) {{ "
++                f'if (strcmp(p.name, "{package}") == 0) {manager}->setting_set(p, "{key}", dir); }}); }}'
++            )
++        )
++    )
++
++
+ async def to_code(config):
+     request_storage_worker()
+     var = cg.new_Pvariable(config[CONF_ID])
+@@ -144,6 +175,7 @@ async def to_code(config):
+     CORE.data.setdefault("binary_storage_device_types", set()).add("nvs")
+     cg.add(var.set_max_file_size(config[CONF_MAX_FILE_SIZE]))
+     cg.add(var.set_directory(config[CONF_DIRECTORY]))
++    await _directory_saver(var)
+     if config[CONF_RELAY] or config[CONF_HTTP_SOURCES]:
+         from esphome.components import relay_link
+ 
+diff --git a/esphome/components/runtime_language/runtime_language.cpp b/esphome/components/runtime_language/runtime_language.cpp
+index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa26f98dce 100644
+--- a/esphome/components/runtime_language/runtime_language.cpp
++++ b/esphome/components/runtime_language/runtime_language.cpp
+@@ -3,6 +3,7 @@
+ #ifdef USE_RUNTIME_LANGUAGE
+ 
+ #include "esphome/core/log.h"
++#include "esphome/components/json/json_util.h"
+ #ifdef USE_STORAGE_TRANSFER_BUFFER
+ #include "esphome/components/storage/transfer_buffer.h"
+ #endif
+@@ -26,6 +27,9 @@ static const char *const TAG = "runtime_language";
+ static constexpr size_t READ_CHUNK = 32 * 1024;
+ static constexpr size_t TEMPLATE_CHUNK = 16 * 1024;
+ static const char *const LANGUAGE_SUFFIX = ".yaml";
++static const char *const COMMAND_LOAD = "language_load";
++static const char *const COMMAND_LOAD_ARG = "path";
++static const char *const COMMAND_LOAD_NVS = "nvs";
+ static const char *const NEW_SUFFIX = ".new";
+ static const char *const NOT_KEPT = "not kept for the next start";
+ static const char *const NO_FOLDER = "the storage of the language folder is not there";
+@@ -59,7 +63,7 @@ static std::vector<Binding, RAMAllocator<Binding>> &bindings() {
+   return list;
+ }
+ 
+-static void unbind_label(const void *label) {
++static void unbind_label(void *, void *label, void *) {
+   auto &list = bindings();
+   list.erase(std::remove_if(list.begin(), list.end(), [label](const Binding &b) { return b.label == label; }), list.end());
+ }
+@@ -70,18 +74,22 @@ static const char *loaded_text(uint16_t key) {
+ 
+ void bind_label(lv_obj_t *label, uint16_t key) {
+   bindings().push_back(Binding{label, key, false});
++  note_registration(unbind_label, nullptr, label, nullptr);
+   if (const char *text = loaded_text(key))
+     lv_label_set_text_static(label, text);
+ }
+ 
+ void bind_label_copy(lv_obj_t *label, uint16_t key) {
+   bindings().push_back(Binding{label, key, true});
++  note_registration(unbind_label, nullptr, label, nullptr);
+   if (const char *text = loaded_text(key))
+     lv_label_set_text(label, text);
+ }
+ 
+ void label_deleted(lv_event_t *event) {
+-  unbind_label(lv_event_get_current_target(event));
++  void *label = lv_event_get_current_target(event);
++  undo_registration_scope(label);
++  unbind_label(nullptr, label, nullptr);
+ }
+ 
+ static bool shows(const char *now, const char *text) {
+@@ -152,6 +160,7 @@ void RuntimeLanguage::setup() {
+     return;
+   }
+   strncpy(this->names_->dir, this->dir_, PATH_MAX_LEN - 1);
++  global_commands.add_provider(this);
+   if (this->list_pending_) {
+     this->list_pending_ = false;
+     this->list_fetch();
+@@ -171,6 +180,16 @@ void RuntimeLanguage::setup() {
+     this->retry_saved_();
+ }
+ 
++bool RuntimeLanguage::teardown() {
++  if (!package_stopping)
++    return true;
++  if (this->kv_busy_)
++    return false;
++  if (this->rtl_switch_ != nullptr)
++    this->rtl_switch_(false);
++  return true;
++}
++
+ void RuntimeLanguage::dump_config() {
+   ESP_LOGCONFIG(TAG,
+                 "runtime_language:\n"
+@@ -278,9 +297,18 @@ void RuntimeLanguage::fail_(const char *why) {
+   this->buf_ = nullptr;
+   this->busy_ = BUSY_NONE;
+   this->change_callbacks_.call();
++  this->answer_(false, this->names_->error);
+   this->saved_finished_();
+ }
+ 
++void RuntimeLanguage::answer_(bool success, const char *error) {
++  const uint32_t call_id = this->call_;
++  this->call_ = 0;
++  this->nvs_allowed_ = false;
++  if (call_id != 0)
++    global_commands.respond(call_id, success, error);
++}
++
+ bool RuntimeLanguage::wait_kept_(const char *what) {
+   if (!this->kept_reading_)
+     return false;
+@@ -328,7 +356,8 @@ void RuntimeLanguage::kept_known_() {
+     char wanted[PATH_MAX_LEN];
+     strncpy(wanted, this->names_->wanted, PATH_MAX_LEN);
+     this->names_->wanted[0] = '\0';
+-    this->request_(wanted);
++    if (!this->request_(wanted))
++      this->answer_(false, this->names_->error[0] != '\0' ? this->names_->error : "failed");
+   } else {
+     this->retry_saved_();
+   }
+@@ -479,7 +508,11 @@ void RuntimeLanguage::place_mounted_() {
+ }
+ 
+ void RuntimeLanguage::place_missing_() {
+-  this->fail_(NO_FOLDER);
++  if (!this->nvs_allowed_) {
++    this->fail_(NO_FOLDER);
++  } else if (!this->keep_()) {
++    this->show_();
++  }
+ }
+ 
+ storage::PathStorage *RuntimeLanguage::place_path_(char *path, const char *suffix, const char **rel) const {
+@@ -723,6 +756,10 @@ void RuntimeLanguage::show_() {
+   ESP_LOGI(TAG, "Language %s", this->names_->path);
+   this->apply();
+   this->change_callbacks_.call();
++  char note[sizeof(Names::error) + 32] = "";
++  if (this->not_kept_)
++    snprintf(note, sizeof(note), "%s: %s", NOT_KEPT, this->names_->error);
++  this->answer_(true, note);
+   this->saved_finished_();
+ }
+ 
+@@ -742,7 +779,7 @@ bool RuntimeLanguage::load_now_(const char *path) {
+   this->names_->error[0] = '\0';
+   this->not_kept_ = false;
+   this->crc_ = 0;
+-  this->origin_ = ORIGIN_FILE;
++  this->origin_ = this->call_ != 0 ? ORIGIN_NEW : ORIGIN_FILE;
+   this->busy_ = BUSY_LOAD;
+   const char *rel = nullptr;
+   storage::PathStorage *ps = storage::global_storage_registry != nullptr
+@@ -1024,6 +1061,7 @@ void RuntimeLanguage::unload_now_() {
+   this->names_->error[0] = '\0';
+   this->names_->wanted[0] = '\0';
+   this->not_kept_ = false;
++  this->answer_(false, "failed: English was chosen meanwhile");
+   this->save_path_();
+   this->apply();
+   this->change_callbacks_.call();
+@@ -1417,6 +1455,63 @@ void RuntimeLanguage::get_job_(void *ctx, uint16_t index) {
+ }
+ #endif
+ 
++static size_t copy_text(const char *text, char *buffer, size_t size) {
++  if (size == 0)
++    return 0;
++  const size_t length = std::min(strlen(text), size - 1);
++  memcpy(buffer, text, length);
++  buffer[length] = '\0';
++  return length;
++}
++
++size_t RuntimeLanguage::command_name(uint16_t index, char *buffer, size_t size) const {
++  return copy_text(index == 0 ? COMMAND_LOAD : "", buffer, size);
++}
++
++size_t RuntimeLanguage::command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const {
++  const bool known = index == 0 && arg < 2;
++  return copy_text(!known ? "" : arg == 0 ? COMMAND_LOAD_ARG : COMMAND_LOAD_NVS, buffer, size);
++}
++
++bool RuntimeLanguage::run_command(const char *name, const char *args, size_t length, uint32_t call_id,
++                                  const char **problem) {
++  if (strcmp(name, COMMAND_LOAD) != 0)
++    return false;
++  JsonDocument document;
++  if (args != nullptr && length != 0)
++    document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
++  const JsonObjectConst root = document.as<JsonObjectConst>();
++  const char *path = root[COMMAND_LOAD_ARG].as<const char *>();
++  if (path == nullptr || path[0] == '\0') {
++    *problem = "missing argument";
++    return false;
++  }
++  if (path[0] != '/' || strlen(path) >= PATH_MAX_LEN) {
++    *problem = "not a file path";
++    return false;
++  }
++  if (this->call_ != 0 || this->is_busy() || this->names_->wanted[0] != '\0') {
++    *problem = "busy";
++    return false;
++  }
++  const JsonVariantConst flag = root[COMMAND_LOAD_NVS];
++  const char *flag_text = flag.as<const char *>();
++  const bool nvs = flag_text != nullptr ? strcmp(flag_text, "true") == 0 || strcmp(flag_text, "1") == 0
++                                        : flag.as<bool>();
++  const char *rel = nullptr;
++  if (!nvs && this->names_->dir[0] != '\0' &&
++      (storage::global_storage_registry == nullptr ||
++       storage::global_storage_registry->resolve_path(this->names_->dir, &rel) == nullptr)) {
++    *problem = NO_FOLDER;
++    return false;
++  }
++  this->call_ = call_id;
++  this->nvs_allowed_ = nvs;
++  if (!this->request_(path))
++    this->answer_(false, this->names_->error[0] != '\0' ? this->names_->error : "failed");
++  return true;
++}
++
+ void RuntimeLanguage::set_directory(const std::string &dir) {
+   if (this->names_ == nullptr || dir == this->names_->dir)
+     return;
+@@ -1438,6 +1533,8 @@ void RuntimeLanguage::save_directory(const std::string &dir) {
+   }
+   this->names_->error[0] = '\0';
+   this->not_kept_ = false;
++  if (this->directory_saver_ != nullptr)
++    this->directory_saver_(dir.c_str());
+   this->set_directory(dir);
+ }
+ 
+diff --git a/esphome/components/runtime_language/runtime_language.h b/esphome/components/runtime_language/runtime_language.h
+index 61a60a7b86f716bceb41afe9461125250450c4a7..5950dc587ed3b97c0ccdddc1e0b3249ef6669761 100644
+--- a/esphome/components/runtime_language/runtime_language.h
++++ b/esphome/components/runtime_language/runtime_language.h
+@@ -5,6 +5,7 @@
+ #ifdef USE_RUNTIME_LANGUAGE
+ 
+ #include "esphome/core/automation.h"
++#include "esphome/core/commands.h"
+ #include "esphome/core/component.h"
+ #include "esphome/core/helpers.h"
+ #include "esphome/core/preferences.h"
+@@ -29,11 +30,12 @@ namespace esphome::runtime_language {
+ static constexpr size_t PATH_MAX_LEN = 128;
+ static constexpr uint32_t NO_TEXT = UINT32_MAX;
+ 
+-class RuntimeLanguage : public Component {
++class RuntimeLanguage : public Component, public CommandProvider {
+  public:
+   RuntimeLanguage();
+   void setup() override;
+   void dump_config() override;
++  bool teardown() override;
+   float get_setup_priority() const override { return setup_priority::LATE; }
+ 
+   void set_keys(const char *const *keys, const uint16_t *sorted, uint16_t count);
+@@ -44,6 +46,7 @@ class RuntimeLanguage : public Component {
+   void set_rtl_switch(void (*rtl_switch)(bool on)) { this->rtl_switch_ = rtl_switch; }
+   void set_directory(const char *dir) { this->dir_ = dir; }
+   void set_directory(const std::string &dir);
++  void set_directory_saver(void (*saver)(const char *dir)) { this->directory_saver_ = saver; }
+   void save_directory(const std::string &dir);
+ #ifdef USE_RUNTIME_LANGUAGE_LINK
+   void set_relay(relay_link::RelayLink *relay) {
+@@ -97,6 +100,15 @@ class RuntimeLanguage : public Component {
+   uint16_t key_count() const { return this->count_; }
+   template<typename F> void add_on_change_callback(F &&cb) { this->change_callbacks_.add(std::forward<F>(cb)); }
+ 
++  uint16_t command_count() const override { return 1; }
++  size_t command_name(uint16_t index, char *buffer, size_t size) const override;
++  uint8_t command_arg_count(uint16_t index) const override { return index == 0 ? 2 : 0; }
++  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override;
++  CommandArgType command_arg_type(uint16_t index, uint8_t arg) const override {
++    return arg == 1 ? COMMAND_ARG_BOOL : COMMAND_ARG_STRING;
++  }
++  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id, const char **problem) override;
++
+  protected:
+   enum Busy : uint8_t { BUSY_NONE, BUSY_LOAD, BUSY_TEMPLATE };
+   enum Origin : uint8_t { ORIGIN_FILE, ORIGIN_KEPT, ORIGIN_NEW };
+@@ -132,6 +144,7 @@ class RuntimeLanguage : public Component {
+   size_t get_len_{0};
+ #endif
+   const char *dir_{""};
++  void (*directory_saver_)(const char *dir){nullptr};
+   void (*rtl_switch_)(bool on){nullptr};
+   Entry *list_{nullptr};
+   size_t list_count_{0};
+@@ -156,6 +169,7 @@ class RuntimeLanguage : public Component {
+   void place_end_(storage::StorageError written);
+   void place_move_();
+   void place_failed_(storage::StorageError err);
++  void answer_(bool success, const char *error);
+   bool wait_kept_(const char *what);
+   bool kept_read_();
+   void kept_known_();
+@@ -225,11 +239,13 @@ class RuntimeLanguage : public Component {
+   size_t buf_cap_{0};
+   size_t got_{0};
+   uint32_t crc_{0};
++  uint32_t call_{0};
+   void *kv_block_{nullptr};
+   bool kv_busy_{false};
+   char keep_slot_{0};
+   bool kept_reading_{false};
+   bool not_kept_{false};
++  bool nvs_allowed_{false};
+   uint16_t template_key_{0};
+   bool template_header_{false};
+ #ifdef USE_STORAGE_WORKER

@@ -1,0 +1,242 @@
+diff --git a/esphome/components/web_file_api/__init__.py b/esphome/components/web_file_api/__init__.py
+index 05a37734ae767c51e154b410095ecd20e0124941..b16f8e2d59fd5be095594537b295caa35895f7b4 100644
+--- a/esphome/components/web_file_api/__init__.py
++++ b/esphome/components/web_file_api/__init__.py
+@@ -13,6 +13,8 @@ DEPENDENCIES = ["web_server"]
+ AUTO_LOAD = ["storage"]
+ DOMAIN = "web_file_api"
+ 
++PACKAGE_CORE_DEFINES = ("USE_STORAGE_CHANGE_FEED",)
++
+ CONF_WEB_FILE_API_ID = "web_file_api_id"
+ 
+ web_file_api_ns = cg.esphome_ns.namespace("web_file_api")
+diff --git a/esphome/components/web_file_api/file_api.cpp b/esphome/components/web_file_api/file_api.cpp
+index 5905e9613d7f937a68cefbb40179e7136e8e14a6..b83fd866f916e30cbf80a23fefb11256700d94cf 100644
+--- a/esphome/components/web_file_api/file_api.cpp
++++ b/esphome/components/web_file_api/file_api.cpp
+@@ -43,8 +43,31 @@ void WebServerFileApi::add_asset_source(WebAssetSource *source) {
+     if (known == source)
+       return;
+   }
++  if (callback_change_begin != nullptr)
++    callback_change_begin(true);
+   source->next_source_ = this->asset_sources_;
+   this->asset_sources_ = source;
++  if (callback_change_end != nullptr)
++    callback_change_end();
++  note_registration(&WebServerFileApi::undo_asset_source_, this, source, nullptr);
++}
++
++void WebServerFileApi::remove_asset_source(WebAssetSource *source) {
++  for (WebAssetSource **link = &this->asset_sources_; *link != nullptr; link = &(*link)->next_source_) {
++    if (*link != source)
++      continue;
++    if (callback_change_begin != nullptr)
++      callback_change_begin(true);
++    *link = source->next_source_;
++    source->next_source_ = nullptr;
++    if (callback_change_end != nullptr)
++      callback_change_end();
++    return;
++  }
++}
++
++void WebServerFileApi::undo_asset_source_(void *api, void *source, void *) {
++  static_cast<WebServerFileApi *>(api)->remove_asset_source(static_cast<WebAssetSource *>(source));
+ }
+ 
+ bool WebServerFileApi::find_asset_(StringRef url, WebAsset &asset) const {
+@@ -66,11 +89,48 @@ void WebServerFileApi::setup() {
+     this->dl_task_.create(WebServerFileApi::download_task_trampoline_, "fileapi_dl", 6144, this, 3, true,
+                           LOOP_TASK_CORE);
+   }
+-  if (storage::global_storage_registry != nullptr)
+-    storage::global_storage_registry->change_feed_acquire();
++  if (storage::global_storage_registry != nullptr && !this->change_feed_held_)
++    this->change_feed_held_ = storage::global_storage_registry->change_feed_acquire();
+   this->base_->add_handler(this);
+ }
+ 
++bool WebServerFileApi::teardown() {
++  if (callback_change_begin == nullptr)
++    return true;
++  this->base_->remove_handler(this);
++  this->run_loop_ops_();
++  if (this->rebooting_)
++    return true;
++  if (this->base_->handler_busy(this))
++    return false;
++  bool flushing = false;
++#ifdef USE_STORAGE_TRANSFER_BUFFER
++  flushing = this->flush_.active && !this->flush_.finished;
++  if (flushing)
++    this->loop();
++#endif
++  if (this->dl_jobs_.load() != 0 || this->pending_ops_ != 0 || flushing)
++    return false;
++  if (this->dl_task_.is_created()) {
++    if (!this->dl_stop_.load()) {
++      this->dl_stop_.store(true);
++      DownloadJob *wake = nullptr;
++      xQueueSend(this->dl_queue_, &wake, 0);
++    }
++    if (!this->dl_parked_.load() || !this->dl_task_.deallocate())
++      return false;
++  }
++  if (this->dl_queue_ != nullptr) {
++    vQueueDelete(this->dl_queue_);
++    this->dl_queue_ = nullptr;
++  }
++  if (this->change_feed_held_) {
++    this->change_feed_held_ = false;
++    storage::global_storage_registry->change_feed_release();
++  }
++  return true;
++}
++
+ bool WebServerFileApi::swap_refused_(AsyncWebServerRequest *from, AsyncWebServerRequest *to) {
+   for (auto &slot : this->upload_refused_) {
+     AsyncWebServerRequest *expected = from;
+@@ -162,7 +222,11 @@ void WebServerFileApi::handleRequest(AsyncWebServerRequest *request) {
+           return;
+         }
+         job->req = async_req;
++        this->dl_jobs_.fetch_add(1);
++        this->asset_jobs_.fetch_add(1);
+         if (xQueueSend(this->dl_queue_, &job, 0) != pdTRUE) {
++          this->asset_jobs_.fetch_sub(1);
++          this->dl_jobs_.fetch_sub(1);
+           httpd_resp_send_err(async_req, HTTPD_500_INTERNAL_SERVER_ERROR, "transfer queue full");
+           httpd_req_async_handler_complete(async_req);
+           delete job;  // NOLINT(cppcoreguidelines-owning-memory)
+@@ -769,11 +833,14 @@ void WebServerFileApi::handle_mount_(AsyncWebServerRequest *request, bool mount)
+       if (storage::global_storage_worker != nullptr) {
+         err = storage::global_storage_worker->async_mount(
+             ps,
+-            [](storage::StorageError r) {
++            [this](storage::StorageError r) {
+               if (r == storage::StorageError::STORAGE_ERROR_OK && storage::global_storage_registry != nullptr)
+                 storage::global_storage_registry->note_dir_changed("");  // roots level: a mount arrived
++              this->pending_ops_--;
+             },
+             nullptr);
++        if (err == storage::StorageError::STORAGE_ERROR_OK)
++          this->pending_ops_++;
+         return;
+       }
+ #endif
+@@ -916,6 +983,7 @@ void WebServerFileApi::handle_copy_move_(AsyncWebServerRequest *request, bool is
+     auto on_done = [this, job_slot](storage::StorageError result) {
+       this->cache_job_result_(*job_slot, result);
+       delete job_slot;  // NOLINT(cppcoreguidelines-owning-memory)
++      this->pending_ops_--;
+     };
+     storage::StorageWorker *w = storage::global_storage_worker;
+     err = is_move ? w->async_move(src, src_rel, dst, dst_rel, on_done, &job, overwrite)
+@@ -924,6 +992,7 @@ void WebServerFileApi::handle_copy_move_(AsyncWebServerRequest *request, bool is
+       delete job_slot;  // NOLINT(cppcoreguidelines-owning-memory) -- callback will not fire
+     } else {
+       *job_slot = job;
++      this->pending_ops_++;
+     }
+   });
+   if (!ok) {
+@@ -1346,7 +1415,9 @@ void WebServerFileApi::start_download_(AsyncWebServerRequest *request, const std
+     return;
+   }
+   job->req = async_req;
++  this->dl_jobs_.fetch_add(1);
+   if (xQueueSend(this->dl_queue_, &job, 0) != pdTRUE) {
++    this->dl_jobs_.fetch_sub(1);
+     // Pipeline full: report on the async copy, then release socket and handle.
+     httpd_resp_send_err(async_req, HTTPD_500_INTERNAL_SERVER_ERROR, "transfer queue full");
+     httpd_req_async_handler_complete(async_req);
+@@ -1520,17 +1591,26 @@ void WebServerFileApi::download_task_() {
+     DownloadJob *job = nullptr;
+     if (xQueueReceive(this->dl_queue_, &job, portMAX_DELAY) != pdTRUE)
+       continue;
++    if (this->dl_stop_.load())
++      break;
+     if (job == nullptr) {
+ #ifdef USE_STORAGE_TRANSFER_BUFFER
+       if (this->flush_.on_task)
+         this->pump_flush_();
+ #endif
++      this->dl_jobs_.fetch_sub(1);
+       continue;
+     }
++    const bool asset = job->mem != nullptr;
+     this->pump_download_(job);
+     httpd_req_async_handler_complete(job->req);
+     delete job;  // NOLINT(cppcoreguidelines-owning-memory)
++    if (asset)
++      this->asset_jobs_.fetch_sub(1);
++    this->dl_jobs_.fetch_sub(1);
+   }
++  this->dl_parked_.store(true);
++  vTaskSuspend(nullptr);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1748,7 +1828,9 @@ void WebServerFileApi::handleUpload(AsyncWebServerRequest *request, const std::s
+         this->upload_.stream_open = false;    // the flush owns and closes the stream now
+         this->upload_.staged_handoff = true;  // the change note fires at flush completion
+         if (this->flush_.on_task) {
++          this->dl_jobs_.fetch_add(1);
+           if (xQueueSend(this->dl_queue_, &flush_job, 0) != pdTRUE) {
++            this->dl_jobs_.fetch_sub(1);
+             this->flush_.on_task = false;
+             this->loop_requester_.start();
+           }
+diff --git a/esphome/components/web_file_api/file_api.h b/esphome/components/web_file_api/file_api.h
+index c6088b2cb57b3e5100f9ffdbc4645571b26a2972..f214c488dc2367657acff0348ef77855abf68666 100644
+--- a/esphome/components/web_file_api/file_api.h
++++ b/esphome/components/web_file_api/file_api.h
+@@ -69,11 +69,17 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
+   // body may be received on the web server's async upload task instead of the httpd task.
+   bool supportsAsyncUpload() const override { return true; }
+   void loop() override;
++  bool teardown() override;
++  void on_safe_shutdown() override { this->rebooting_ = true; }
+   void dump_config() override;
+   float get_setup_priority() const override { return setup_priority::WIFI - 1.0f; }
+ 
+   void set_web_server_base(web_server_base::WebServerBase *base) { this->base_ = base; }
+   void add_asset_source(WebAssetSource *source);
++  void remove_asset_source(WebAssetSource *source);
++  bool asset_source_idle() const {
++    return !this->base_->handler_busy(this) && this->asset_jobs_.load() == 0;
++  }
+   void set_max_dir_entries(uint16_t n) { this->max_dir_entries_ = n; }
+   // Optional single-storage scoping (mirrors http_file_api's storage_id option): when set,
+   // only paths under this storage's mount path are served.
+@@ -136,6 +142,7 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
+   static int http_status_for_(storage::StorageError err);
+ 
+   bool find_asset_(StringRef url, WebAsset &asset) const;
++  static void undo_asset_source_(void *api, void *source, void *unused);
+ 
+   web_server_base::WebServerBase *base_{nullptr};
+   WebAssetSource *asset_sources_{nullptr};
+@@ -150,6 +157,7 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
+   bool enable_mount_{true};
+   bool enable_format_{false};
+   bool enable_unmount_{true};
++  bool rebooting_{false};
+   struct LoopOp {
+     std::function<void()> *op;
+     TaskHandle_t waiter;
+@@ -243,6 +251,12 @@ class WebServerFileApi : public Component, public AsyncWebHandler {
+   bool swap_refused_(AsyncWebServerRequest *from, AsyncWebServerRequest *to);
+   QueueHandle_t dl_queue_{nullptr};
+   StaticTask dl_task_;
++  std::atomic<uint8_t> dl_jobs_{0};
++  std::atomic<uint8_t> asset_jobs_{0};
++  std::atomic<bool> dl_stop_{false};
++  std::atomic<bool> dl_parked_{false};
++  std::atomic<uint8_t> pending_ops_{0};
++  bool change_feed_held_{false};
+ 
+   SafeSave saves_;
+ 

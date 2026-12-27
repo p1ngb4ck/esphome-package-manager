@@ -1,0 +1,67 @@
+diff --git a/esphome/components/audio/__init__.py b/esphome/components/audio/__init__.py
+index efa00eef0b427542bd6339fae461dfcd85b28c4f..b7cf89bd4ead120eb6aa864bc10b370332554239 100644
+--- a/esphome/components/audio/__init__.py
++++ b/esphome/components/audio/__init__.py
+@@ -33,9 +33,19 @@ DOMAIN = "audio"
+ audio_ns = cg.esphome_ns.namespace("audio")
+ 
+ 
++def _package_system() -> bool:
++    manager = (CORE.raw_config or {}).get("package_manager")
++    return isinstance(manager, dict) and bool(manager.get("packages"))
++
++
+ def AUTO_LOAD(config: ConfigType) -> list[str]:
+     loads = ["ring_buffer"]
+-    return loads + list(CODEC_COMPONENTS.values())
++    if not _package_system():
++        return loads + list(CODEC_COMPONENTS.values())
++    codecs = (config or {}).get(CONF_CODECS) or {}
++    return loads + [
++        component for codec, component in CODEC_COMPONENTS.items() if codec in codecs
++    ]
+ 
+ 
+ AudioCodec = audio_ns.class_("AudioCodec", cg.Component)
+diff --git a/esphome/components/audio/audio_codec.cpp b/esphome/components/audio/audio_codec.cpp
+index 5f4e6b10459fc44b97cc6c21dbf62c028f0a0c3c..7634b422f12f51fc85e85fcf68d2a88219896543 100644
+--- a/esphome/components/audio/audio_codec.cpp
++++ b/esphome/components/audio/audio_codec.cpp
+@@ -115,6 +115,7 @@ void AudioCodec::setup() {
+     return;
+   }
+   this->registered_ = true;
++  note_registration(&AudioCodec::undo_, this, nullptr, nullptr);
+ }
+ 
+ bool AudioCodec::teardown() {
+@@ -127,6 +128,16 @@ bool AudioCodec::teardown() {
+   return true;
+ }
+ 
++void AudioCodec::undo_(void *target, void *first, void *second) {
++  auto *self = static_cast<AudioCodec *>(target);
++  if (!self->registered_)
++    return;
++  audio_codec_unregister(self->info_);
++  if (codec_busy(self->info_->type) && retry_registration_undo())
++    return;
++  self->registered_ = false;
++}
++
+ }
+ 
+ #endif
+diff --git a/esphome/components/audio/audio_codec.h b/esphome/components/audio/audio_codec.h
+index 7205e8646f18662b3fc695966ab4b8d5fbfd55f7..92eb840b1af9fc7c40b9eea77612d4cfd6a462ec 100644
+--- a/esphome/components/audio/audio_codec.h
++++ b/esphome/components/audio/audio_codec.h
+@@ -83,6 +83,8 @@ class AudioCodec : public Component {
+   float get_setup_priority() const override { return setup_priority::BUS; }
+ 
+  protected:
++  static void undo_(void *target, void *first, void *second);
++
+   const AudioCodecInfo *info_;
+   bool registered_{false};
+ };

@@ -1,0 +1,576 @@
+diff --git a/esphome/components/esp32/__init__.py b/esphome/components/esp32/__init__.py
+index 00057d6bbcf9d85136fa9a8aec826896115a3210..c326560c91a4f8ff71d0d0947cb3dd32bbb13d05 100644
+--- a/esphome/components/esp32/__init__.py
++++ b/esphome/components/esp32/__init__.py
+@@ -112,6 +112,7 @@ from .const import (
+     VARIANT_ESP32S31,
+     VARIANT_FRIENDLY,
+     VARIANTS,
++    esp32_ns,
+     variant_has_wifi,
+ )
+ 
+@@ -3258,6 +3259,16 @@ def has_coredump_partition(config: ConfigType) -> bool:
+     return False
+ 
+ 
++@coroutine_with_priority(CoroPriority.FINAL)
++async def _add_commands() -> None:
++    if "json" not in CORE.loaded_integrations:
++        return
++    cg.add_define("USE_ESP32_COMMANDS")
++    if has_coredump_partition(CORE.config[PLATFORM_ESP32]):
++        cg.add_define("USE_ESP32_COREDUMP_ACTIONS")
++    cg.add(esp32_ns.register_commands())
++
++
+ @coroutine_with_priority(CoroPriority.FINAL)
+ async def _write_exclude_components() -> None:
+     """Write EXCLUDE_COMPONENTS cmake arg after all components have registered exclusions."""
+@@ -4733,6 +4744,7 @@ async def to_code(config):
+     # esp32_hw_jpeg_required flag and no-ops if nothing requested it.
+     CORE.add_job(_init_hw_jpeg)
+     CORE.add_job(_init_h264_encoder)
++    CORE.add_job(_add_commands)
+ 
+     # Write EXCLUDE_COMPONENTS at FINAL priority after all components have had
+     # a chance to call include_builtin_idf_component() to re-enable components they need.
+diff --git a/esphome/components/esp32/chip_revision.h b/esphome/components/esp32/chip_revision.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0a90334c9f7877fbce1cc67911cdcd397842504
+--- /dev/null
++++ b/esphome/components/esp32/chip_revision.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include "esphome/core/defines.h"
++
++#ifdef USE_ESP32_COMMANDS
++
++#include "esphome/core/commands.h"
++
++#include <esp_chip_info.h>
++
++#include <cstdint>
++#include <cstdio>
++
++namespace esphome::esp32 {
++
++inline void chip_revision_command(uint32_t call_id) {
++  esp_chip_info_t info;
++  esp_chip_info(&info);
++  char json[24];
++  const int len = snprintf(json, sizeof(json), "{\"revision\":%u}", static_cast<unsigned>(info.revision));
++  global_commands.respond(call_id, true, "", reinterpret_cast<const uint8_t *>(json), static_cast<size_t>(len));
++}
++
++}
++
++#endif
+diff --git a/esphome/components/esp32/commands.cpp b/esphome/components/esp32/commands.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b816177b10ebcdffd1b183763e6eada20d0331d
+--- /dev/null
++++ b/esphome/components/esp32/commands.cpp
+@@ -0,0 +1,149 @@
++#include "commands.h"
++
++#ifdef USE_ESP32_COMMANDS
++
++#include "chip_revision.h"
++#include "coredump_actions.h"
++#include "flash_actions.h"
++#include "nvs_actions.h"
++
++#include "esphome/components/json/json_util.h"
++#include "esphome/core/commands.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace esphome::esp32 {
++
++enum Esp32Run : uint8_t {
++  RUN_CHIP_REVISION,
++  RUN_FLASH_INFO,
++  RUN_FLASH_VERIFY,
++  RUN_NVS_LIST,
++  RUN_NVS_ERASE,
++  RUN_COREDUMP_INFO,
++  RUN_COREDUMP_READ,
++  RUN_COREDUMP_ERASE,
++};
++
++static constexpr uint8_t COMMAND_ARGS_MAX = 2;
++
++struct Esp32Command {
++  const char *name;
++  const char *args[COMMAND_ARGS_MAX];
++  CommandArgType types[COMMAND_ARGS_MAX];
++  uint8_t count;
++  uint8_t run;
++};
++
++static constexpr Esp32Command COMMANDS[] = {
++    {"chip_revision", {}, {}, 0, RUN_CHIP_REVISION},
++    {"flash_info", {}, {}, 0, RUN_FLASH_INFO},
++    {"flash_verify", {}, {}, 0, RUN_FLASH_VERIFY},
++    {"nvs_list", {"namespace", "page"}, {COMMAND_ARG_STRING, COMMAND_ARG_INT}, 2, RUN_NVS_LIST},
++    {"nvs_erase", {"namespace", "key"}, {COMMAND_ARG_STRING, COMMAND_ARG_STRING}, 2, RUN_NVS_ERASE},
++#ifdef USE_ESP32_COREDUMP_ACTIONS
++    {"coredump_info", {}, {}, 0, RUN_COREDUMP_INFO},
++    {"coredump_read", {"offset"}, {COMMAND_ARG_INT}, 1, RUN_COREDUMP_READ},
++    {"coredump_erase", {}, {}, 0, RUN_COREDUMP_ERASE},
++#endif
++};
++
++static constexpr uint16_t COMMAND_COUNT = sizeof(COMMANDS) / sizeof(COMMANDS[0]);
++
++static size_t copy_text(const char *text, char *buffer, size_t size) {
++  if (size == 0)
++    return 0;
++  const size_t length = std::min<size_t>(strlen(text), size - 1);
++  std::memcpy(buffer, text, length);
++  buffer[length] = '\0';
++  return length;
++}
++
++class Esp32Commands final : public CommandProvider {
++ public:
++  uint16_t command_count() const override { return COMMAND_COUNT; }
++
++  size_t command_name(uint16_t index, char *buffer, size_t size) const override {
++    return copy_text(index < COMMAND_COUNT ? COMMANDS[index].name : "", buffer, size);
++  }
++
++  uint8_t command_arg_count(uint16_t index) const override {
++    return index < COMMAND_COUNT ? COMMANDS[index].count : 0;
++  }
++
++  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override {
++    const bool known = index < COMMAND_COUNT && arg < COMMANDS[index].count;
++    return copy_text(known ? COMMANDS[index].args[arg] : "", buffer, size);
++  }
++
++  CommandArgType command_arg_type(uint16_t index, uint8_t arg) const override {
++    const bool known = index < COMMAND_COUNT && arg < COMMANDS[index].count;
++    return known ? COMMANDS[index].types[arg] : COMMAND_ARG_STRING;
++  }
++
++  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
++                   const char **problem) override {
++    const Esp32Command *command = nullptr;
++    for (const Esp32Command &candidate : COMMANDS) {
++      if (strcmp(candidate.name, name) == 0) {
++        command = &candidate;
++        break;
++      }
++    }
++    if (command == nullptr)
++      return false;
++    JsonDocument document;
++    if (command->count != 0 && args != nullptr && length != 0)
++      document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
++    const JsonObjectConst root = document.as<JsonObjectConst>();
++    for (uint8_t i = 0; i < command->count; i++) {
++      if (root[command->args[i]].isNull()) {
++        *problem = "missing argument";
++        return false;
++      }
++    }
++    const auto text = [&](uint8_t index) {
++      const char *value = root[command->args[index]].as<const char *>();
++      return value != nullptr ? value : "";
++    };
++    switch (command->run) {
++      case RUN_CHIP_REVISION:
++        chip_revision_command(call_id);
++        return true;
++      case RUN_FLASH_INFO:
++        flash_info_command(call_id);
++        return true;
++      case RUN_FLASH_VERIFY:
++        flash_verify_command(call_id);
++        return true;
++      case RUN_NVS_LIST:
++        nvs_list_command(call_id, text(0), root[command->args[1]].as<int32_t>());
++        return true;
++      case RUN_NVS_ERASE:
++        nvs_erase_command(call_id, text(0), text(1));
++        return true;
++#ifdef USE_ESP32_COREDUMP_ACTIONS
++      case RUN_COREDUMP_INFO:
++        coredump_info_command(call_id);
++        return true;
++      case RUN_COREDUMP_READ:
++        coredump_read_command(call_id, root[command->args[0]].as<int32_t>());
++        return true;
++      case RUN_COREDUMP_ERASE:
++        coredump_erase_command(call_id);
++        return true;
++#endif
++      default:
++        return false;
++    }
++  }
++};
++
++static Esp32Commands provider;
++
++void register_commands() { global_commands.add_provider(&provider); }
++
++}
++
++#endif
+diff --git a/esphome/components/esp32/commands.h b/esphome/components/esp32/commands.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a4fd99fb822149e3bb67cbbe553cb700569f1f1
+--- /dev/null
++++ b/esphome/components/esp32/commands.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include "esphome/core/defines.h"
++
++#ifdef USE_ESP32_COMMANDS
++
++namespace esphome::esp32 {
++
++void register_commands();
++
++}
++
++#endif
+diff --git a/esphome/components/esp32/coredump_actions.h b/esphome/components/esp32/coredump_actions.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd0b1fb6526c6ba2b1268d7613b03e70eb9e0906
+--- /dev/null
++++ b/esphome/components/esp32/coredump_actions.h
+@@ -0,0 +1,118 @@
++#pragma once
++
++#include "esphome/core/defines.h"
++
++#ifdef USE_ESP32_COREDUMP_ACTIONS
++
++#include "esphome/core/alloc_helpers.h"
++#include "esphome/core/commands.h"
++#include "esphome/core/helpers.h"
++
++#include <esp_core_dump.h>
++#include <esp_flash.h>
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <string>
++
++namespace esphome::esp32 {
++
++static constexpr size_t COREDUMP_CHUNK_SIZE = 32 * 1024;
++static constexpr size_t COREDUMP_JSON_HEAD = 64;
++static constexpr size_t COREDUMP_BASE64_STEP = 9;
++
++inline void coredump_answer(uint32_t call_id, bool success, const char *error, const uint8_t *data, size_t len) {
++  global_commands.respond(call_id, success, error, data, len);
++}
++
++inline void coredump_info_command(uint32_t call_id) {
++  size_t address = 0;
++  size_t size = 0;
++  char json[256];
++  if (esp_core_dump_image_get(&address, &size) != ESP_OK || size == 0) {
++    const int len = snprintf(json, sizeof(json), "{\"present\":false}");
++    coredump_answer(call_id, true, "", reinterpret_cast<const uint8_t *>(json), static_cast<size_t>(len));
++    return;
++  }
++  RAMAllocator<esp_core_dump_summary_t> allocator(RAMAllocator<esp_core_dump_summary_t>::ALLOC_EXTERNAL);
++  esp_core_dump_summary_t *summary = allocator.allocate(1);
++  char reason[64] = "";
++  esp_core_dump_get_panic_reason(reason, sizeof(reason));
++  for (char *c = reason; *c != '\0'; c++) {
++    if (*c == '"' || *c == '\\' || static_cast<unsigned char>(*c) < 0x20)
++      *c = ' ';
++  }
++  int len;
++  if (summary != nullptr && esp_core_dump_get_summary(summary) == ESP_OK) {
++    summary->exc_task[sizeof(summary->exc_task) - 1] = '\0';
++    len = snprintf(json, sizeof(json),
++                   "{\"present\":true,\"size\":%u,\"elf_sha256\":\"%.64s\",\"task\":\"%s\",\"pc\":\"0x%08" PRIx32
++                   "\",\"reason\":\"%s\"}",
++                   static_cast<unsigned>(size), reinterpret_cast<const char *>(summary->app_elf_sha256),
++                   summary->exc_task, summary->exc_pc, reason);
++  } else {
++    len = snprintf(json, sizeof(json), "{\"present\":true,\"size\":%u,\"reason\":\"%s\"}",
++                   static_cast<unsigned>(size), reason);
++  }
++  if (summary != nullptr)
++    allocator.deallocate(summary, 1);
++  coredump_answer(call_id, true, "", reinterpret_cast<const uint8_t *>(json), static_cast<size_t>(len));
++}
++
++inline void coredump_read_command(uint32_t call_id, int32_t offset) {
++  size_t address = 0;
++  size_t size = 0;
++  if (esp_core_dump_image_get(&address, &size) != ESP_OK || offset < 0 || static_cast<size_t>(offset) > size) {
++    coredump_answer(call_id, false, "No crash dump at this offset", nullptr, 0);
++    return;
++  }
++  const size_t len = std::min(COREDUMP_CHUNK_SIZE, size - static_cast<size_t>(offset));
++  RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
++  uint8_t *chunk = allocator.allocate(len == 0 ? 1 : len);
++  if (chunk == nullptr) {
++    coredump_answer(call_id, false, "No PSRAM for the chunk", nullptr, 0);
++    return;
++  }
++  if (len > 0 && esp_flash_read(nullptr, chunk, address + offset, len) != ESP_OK) {
++    allocator.deallocate(chunk, len);
++    coredump_answer(call_id, false, "Reading the crash dump failed", nullptr, 0);
++    return;
++  }
++  const size_t text_size = COREDUMP_JSON_HEAD + 4 * ((len + 2) / 3) + 2;
++  uint8_t *text = allocator.allocate(text_size);
++  if (text == nullptr) {
++    allocator.deallocate(chunk, len == 0 ? 1 : len);
++    coredump_answer(call_id, false, "No PSRAM for the chunk", nullptr, 0);
++    return;
++  }
++  size_t used = snprintf(reinterpret_cast<char *>(text), COREDUMP_JSON_HEAD, "{\"offset\":%d,\"length\":%u,\"data\":\"",
++                         static_cast<int>(offset), static_cast<unsigned>(len));
++  for (size_t pos = 0; pos < len; pos += COREDUMP_BASE64_STEP) {
++    const std::string part = base64_encode(chunk + pos, std::min<size_t>(COREDUMP_BASE64_STEP, len - pos));
++    std::memcpy(text + used, part.data(), part.size());
++    used += part.size();
++  }
++  text[used++] = '"';
++  text[used++] = '}';
++  allocator.deallocate(chunk, len == 0 ? 1 : len);
++  coredump_answer(call_id, true, "", text, used);
++  allocator.deallocate(text, text_size);
++}
++
++inline void coredump_erase_command(uint32_t call_id) {
++  const bool erased = esp_core_dump_image_erase() == ESP_OK;
++  static constexpr char ANSWER[] = "{\"erased\":true}";
++  if (erased) {
++    coredump_answer(call_id, true, "", reinterpret_cast<const uint8_t *>(ANSWER), sizeof(ANSWER) - 1);
++  } else {
++    coredump_answer(call_id, false, "Erasing the crash dump failed", nullptr, 0);
++  }
++}
++
++}
++
++#endif
+diff --git a/esphome/components/esp32/flash_actions.h b/esphome/components/esp32/flash_actions.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2d4bf3aacb5d5d1a5481103e9b8a6baf027d0a7
+--- /dev/null
++++ b/esphome/components/esp32/flash_actions.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include "esphome/core/defines.h"
++
++#ifdef USE_ESP32_COMMANDS
++
++#include "esphome/core/commands.h"
++
++#include <esp_flash.h>
++#include <esp_image_format.h>
++#include <esp_ota_ops.h>
++#include <sdkconfig.h>
++
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++
++namespace esphome::esp32 {
++
++inline void flash_info_command(uint32_t call_id) {
++  uint32_t id = 0;
++  uint32_t size = 0;
++  if (esp_flash_read_id(esp_flash_default_chip, &id) != ESP_OK ||
++      esp_flash_get_physical_size(esp_flash_default_chip, &size) != ESP_OK) {
++    global_commands.respond(call_id, false, "Reading the flash ID failed");
++    return;
++  }
++  char json[80];
++  const int len = snprintf(json, sizeof(json), "{\"id\":\"%06" PRIx32 "\",\"size\":%" PRIu32 ",\"frequency\":\"%uMHZ\"}",
++                           id & 0xFFFFFF, size, static_cast<unsigned>(CONFIG_ESPTOOLPY_FLASHFREQ_VAL));
++  global_commands.respond(call_id, true, "", reinterpret_cast<const uint8_t *>(json), static_cast<size_t>(len));
++}
++
++inline void flash_verify_command(uint32_t call_id) {
++  const esp_partition_t *running = esp_ota_get_running_partition();
++  const esp_partition_pos_t position = {.offset = running->address, .size = running->size};
++  esp_image_metadata_t metadata{};
++  const bool ok = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &position, &metadata) == ESP_OK;
++  char json[96];
++  const int len = snprintf(json, sizeof(json), "{\"ok\":%s,\"frequency\":\"%uMHZ\",\"bytes\":%" PRIu32 "}",
++                           ok ? "true" : "false", static_cast<unsigned>(CONFIG_ESPTOOLPY_FLASHFREQ_VAL),
++                           ok ? metadata.image_len : 0);
++  global_commands.respond(call_id, true, "", reinterpret_cast<const uint8_t *>(json), static_cast<size_t>(len));
++}
++
++}
++
++#endif
+diff --git a/esphome/components/esp32/gpio.py b/esphome/components/esp32/gpio.py
+index df7b597ed7e28aa810adcc6037a3166bc6e9fd83..44778f6d06968d969b71134d9adb4f4596b0c1e9 100644
+--- a/esphome/components/esp32/gpio.py
++++ b/esphome/components/esp32/gpio.py
+@@ -51,7 +51,11 @@ from .gpio_esp32_h4 import ESP32_H4_PIN_SPEC
+ from .gpio_esp32_h21 import ESP32_H21_PIN_SPEC
+ from .gpio_esp32_p4 import ESP32_P4_PIN_SPEC
+ from .gpio_esp32_s2 import ESP32_S2_PIN_SPEC
+-from .gpio_esp32_s3 import ESP32_S3_PIN_SPEC, esp32_s3_final_validate_pins
++from .gpio_esp32_s3 import (
++    ESP32_S3_PIN_SPEC,
++    esp32_s3_final_validate_pins,
++    esp32_s3_octal_psram_pins,
++)
+ from .gpio_esp32_s31 import ESP32_S31_PIN_SPEC
+ 
+ ESP32InternalGPIOPin = esp32_ns.class_("ESP32InternalGPIOPin", cg.InternalGPIOPin)
+@@ -113,6 +117,23 @@ _final_validations: dict[str, Callable[[ConfigType], None]] = {
+ }
+ 
+ 
++def chip_pins() -> int:
++    variant = CORE.data[KEY_ESP32][KEY_VARIANT]
++    spec = _esp32_pin_specs[variant]
++    mask = 0
++    for number in (
++        *spec.error_pins,
++        *spec.fatal_pins,
++        *spec.warning_pins,
++        *spec.strapping_pins,
++        *spec.usb_jtag_pins,
++        *(esp32_s3_octal_psram_pins(CORE.config or {}) if variant == VARIANT_ESP32S3 else ()),
++    ):
++        if 0 <= number < 64:
++            mask |= 1 << number
++    return mask
++
++
+ def gpio_pin_number_validator(value):
+     value = _translate_pin(value)
+     board = CORE.data[KEY_ESP32][KEY_BOARD]
+diff --git a/esphome/components/esp32/gpio_esp32_s3.py b/esphome/components/esp32/gpio_esp32_s3.py
+index 15ecf04cf1cb3317fe50801e60bcdcb209797aa8..9d74dcbd19db28e7dd5407123653f9a94146a43a 100644
+--- a/esphome/components/esp32/gpio_esp32_s3.py
++++ b/esphome/components/esp32/gpio_esp32_s3.py
+@@ -25,6 +25,15 @@ ESP32_S3_PIN_SPEC = ESP32PinSpec(
+ )
+ 
+ 
++def esp32_s3_octal_psram_pins(full_config: ConfigType) -> list[int]:
++    from esphome.components.psram import DOMAIN as PSRAM_DOMAIN, TYPE_OCTAL
++
++    psram_config = full_config.get(PSRAM_DOMAIN, {})
++    if psram_config.get(CONF_DISABLED) or psram_config.get(CONF_MODE) != TYPE_OCTAL:
++        return []
++    return list(_ESP32S3R8_PSRAM_PINS)
++
++
+ def esp32_s3_final_validate_pins(full_config: ConfigType) -> None:
+     """Warn about GPIO33-37 usage, but only when octal PSRAM (which uses them) is set.
+ 
+diff --git a/esphome/components/esp32/nvs_actions.h b/esphome/components/esp32/nvs_actions.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6b772d2bdea5c53514b0fb5b927e7d5779d0545
+--- /dev/null
++++ b/esphome/components/esp32/nvs_actions.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include "esphome/core/defines.h"
++
++#ifdef USE_ESP32_COMMANDS
++
++#include "nvs_browse.h"
++
++#include "esphome/core/application.h"
++#include "esphome/core/commands.h"
++#include "esphome/core/helpers.h"
++
++#include <cstdio>
++#include <cstring>
++
++namespace esphome::esp32 {
++
++static constexpr size_t NVS_LIST_PAGE = 20;
++static constexpr size_t NVS_LIST_BUFFER = 4096;
++static constexpr char NVS_ERASE_EVERYTHING[] = "*";
++
++inline void nvs_list_command(uint32_t call_id, const char *name, int32_t page) {
++  RAMAllocator<char> allocator(RAMAllocator<char>::ALLOC_EXTERNAL);
++  char *json = allocator.allocate(NVS_LIST_BUFFER);
++  if (json == nullptr) {
++    global_commands.respond(call_id, false, "No PSRAM for the answer");
++    return;
++  }
++  size_t len = 0;
++  auto put = [&](const char *format, auto... args) {
++    if (len < NVS_LIST_BUFFER)
++      len += snprintf(json + len, NVS_LIST_BUFFER - len, format, args...);
++  };
++  char usage[48];
++  nvs_browse::usage_text(usage, sizeof(usage));
++  if (name[0] == '\0') {
++    nvs_browse::Namespace found[nvs_browse::MAX_NAMESPACES];
++    const size_t count = nvs_browse::namespaces(found, nvs_browse::MAX_NAMESPACES);
++    put("{\"usage\":\"%s\",\"namespaces\":[", usage);
++    for (size_t i = 0; i < count; i++)
++      put("%s{\"name\":\"%s\",\"count\":%u}", i == 0 ? "" : ",", found[i].name, static_cast<unsigned>(found[i].count));
++    put("]}");
++  } else {
++    const size_t skip = page > 0 ? static_cast<size_t>(page) * NVS_LIST_PAGE : 0;
++    bool first = true;
++    put("{\"namespace\":\"%s\",\"page\":%d,\"entries\":[", name, static_cast<int>(page > 0 ? page : 0));
++    const size_t total = nvs_browse::entries(name, skip, NVS_LIST_PAGE,
++                                             [&](const char *key, const char *type, const char *value) {
++                                               put("%s{\"key\":\"%s\",\"type\":\"%s\",\"value\":\"%s\"}",
++                                                   first ? "" : ",", key, type, value);
++                                               first = false;
++                                             });
++    put("],\"total\":%u}", static_cast<unsigned>(total));
++  }
++  const bool fits = len < NVS_LIST_BUFFER;
++  global_commands.respond(call_id, fits, fits ? "" : "Answer too long", reinterpret_cast<const uint8_t *>(json),
++                          fits ? len : 0);
++  allocator.deallocate(json, NVS_LIST_BUFFER);
++}
++
++inline void nvs_erase_command(uint32_t call_id, const char *name, const char *key) {
++  if (strcmp(name, NVS_ERASE_EVERYTHING) == 0) {
++    const bool erased = nvs_browse::erase_everything();
++    global_commands.respond(call_id, erased, erased ? "" : "Erasing NVS failed");
++    if (erased)
++      App.safe_reboot();
++    return;
++  }
++  const bool erased = name[0] != '\0' && nvs_browse::erase(name, key);
++  global_commands.respond(call_id, erased, erased ? "" : "Nothing erased");
++}
++
++}
++
++#endif
+diff --git a/esphome/components/esp32/preferences.cpp b/esphome/components/esp32/preferences.cpp
+index bb50e1a7f833c2bf5960c18071735e414c0f7af7..ce7cb9bc1f2f170e5fa77f740e13fe696e9ce87c 100644
+--- a/esphome/components/esp32/preferences.cpp
++++ b/esphome/components/esp32/preferences.cpp
+@@ -706,7 +706,7 @@ ESP32PreferenceBackend ESP32Preferences::make_backend_(uint32_t type) const {
+   backend.storage = PreferenceStorage::PREFERENCE_STORAGE_NVS;
+   backend.key = type;
+ #ifdef USE_ESP32_PREFERENCES_STORAGE
+-  backend.kv = s_kv == nullptr ? current_kv() : s_kv;
++  backend.kv = registration_hook != nullptr || s_kv == nullptr ? current_kv() : s_kv;
+ #endif
+   return backend;
+ }

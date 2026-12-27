@@ -1,0 +1,242 @@
+diff --git a/esphome/components/sip_phone/__init__.py b/esphome/components/sip_phone/__init__.py
+index 315eeea55f49cabb8deec3fd358538e8108ae443..02a9ef5bde6440a9128ee553a5d47df5fd937472 100644
+--- a/esphome/components/sip_phone/__init__.py
++++ b/esphome/components/sip_phone/__init__.py
+@@ -22,7 +22,7 @@ from esphome.const import (
+ from esphome.core import CORE
+ from esphome.types import ConfigType
+ 
+-AUTO_LOAD = ["audio", "md5", "ring_buffer"]
++AUTO_LOAD = ["audio", "json", "md5", "ring_buffer"]
+ DEPENDENCIES = ["network"]
+ 
+ CONF_SIP_PHONE_ID = "sip_phone_id"
+@@ -180,8 +180,15 @@ CONFIG_SCHEMA = cv.All(
+ 
+ 
+ async def to_code(config: ConfigType) -> None:
+-    create = cg.MockObj(str(SipPhone), "::").create()
+-    var = cg.Pvariable(config[CONF_ID], create)
++    try:
++        from esphome.components.package_manager.build import package_pass
++    except ImportError:
++        package_pass = None
++    if package_pass is not None and package_pass():
++        var = cg.new_Pvariable(config[CONF_ID])
++    else:
++        create = cg.MockObj(str(SipPhone), "::").create()
++        var = cg.Pvariable(config[CONF_ID], create)
+     await cg.register_component(var, config)
+ 
+     mic =await cg.get_variable(config[CONF_MICROPHONE])
+diff --git a/esphome/components/sip_phone/sip_phone.cpp b/esphome/components/sip_phone/sip_phone.cpp
+index f4e6cc4e603e211df1a1580310220fbefeacdaa5..10f14f8fad29be4d8f520780f200c18834874932 100644
+--- a/esphome/components/sip_phone/sip_phone.cpp
++++ b/esphome/components/sip_phone/sip_phone.cpp
+@@ -5,7 +5,9 @@
+ #include "g711.h"
+ #include "g722.h"
+ 
++#include "esphome/components/json/json_util.h"
+ #include "esphome/components/md5/md5.h"
++#include "esphome/core/commands.h"
+ #include "esphome/core/hal.h"
+ #include "esphome/core/log.h"
+ 
+@@ -28,6 +30,171 @@ namespace esphome::sip_phone {
+ 
+ static const char *const TAG = "sip_phone";
+ 
++enum class SipRun : uint8_t {
++  CALL,
++  ANSWER,
++  HANGUP,
++  DECLINE,
++  DTMF,
++  MESSAGE,
++  MUTE,
++  DND,
++  AUTO_ANSWER,
++  ACCOUNT,
++  CONTACTS,
++  ADD_CONTACT,
++  REMOVE_CONTACT,
++};
++
++struct SipCommand {
++  const char *name;
++  const char *args[6];
++  uint8_t count;
++  CommandArgType type;
++  SipRun run;
++};
++
++static constexpr SipCommand SIP_COMMANDS[] = {
++    {"sip_phone_call", {"destination"}, 1, COMMAND_ARG_STRING, SipRun::CALL},
++    {"sip_phone_answer", {}, 0, COMMAND_ARG_STRING, SipRun::ANSWER},
++    {"sip_phone_hangup", {}, 0, COMMAND_ARG_STRING, SipRun::HANGUP},
++    {"sip_phone_decline", {}, 0, COMMAND_ARG_STRING, SipRun::DECLINE},
++    {"sip_phone_send_dtmf", {"digits"}, 1, COMMAND_ARG_STRING, SipRun::DTMF},
++    {"sip_phone_send_message", {"destination", "text"}, 2, COMMAND_ARG_STRING, SipRun::MESSAGE},
++    {"sip_phone_mute", {"mute"}, 1, COMMAND_ARG_BOOL, SipRun::MUTE},
++    {"sip_phone_set_dnd", {"dnd"}, 1, COMMAND_ARG_BOOL, SipRun::DND},
++    {"sip_phone_set_auto_answer", {"auto_answer"}, 1, COMMAND_ARG_BOOL, SipRun::AUTO_ANSWER},
++    {"sip_phone_set_account",
++     {"server", "username", "password", "auth_username", "domain", "display_name"},
++     6,
++     COMMAND_ARG_STRING,
++     SipRun::ACCOUNT},
++    {"sip_phone_set_contacts", {"names", "uris"}, 2, COMMAND_ARG_STRING_ARRAY, SipRun::CONTACTS},
++    {"sip_phone_add_contact", {"name", "uri"}, 2, COMMAND_ARG_STRING, SipRun::ADD_CONTACT},
++    {"sip_phone_remove_contact", {"name"}, 1, COMMAND_ARG_STRING, SipRun::REMOVE_CONTACT},
++};
++
++static constexpr uint16_t SIP_COMMAND_COUNT = sizeof(SIP_COMMANDS) / sizeof(SIP_COMMANDS[0]);
++
++static size_t copy_command_text(const char *text, char *buffer, size_t size) {
++  if (size == 0)
++    return 0;
++  const size_t length = std::min<size_t>(std::strlen(text), size - 1);
++  std::memcpy(buffer, text, length);
++  buffer[length] = '\0';
++  return length;
++}
++
++class SipPhoneCommands final : public CommandProvider {
++ public:
++  SipPhone *phone{nullptr};
++
++  uint16_t command_count() const override { return SIP_COMMAND_COUNT; }
++
++  size_t command_name(uint16_t index, char *buffer, size_t size) const override {
++    return copy_command_text(index < SIP_COMMAND_COUNT ? SIP_COMMANDS[index].name : "", buffer, size);
++  }
++
++  uint8_t command_arg_count(uint16_t index) const override {
++    return index < SIP_COMMAND_COUNT ? SIP_COMMANDS[index].count : 0;
++  }
++
++  size_t command_arg_name(uint16_t index, uint8_t arg, char *buffer, size_t size) const override {
++    const bool known = index < SIP_COMMAND_COUNT && arg < SIP_COMMANDS[index].count;
++    return copy_command_text(known ? SIP_COMMANDS[index].args[arg] : "", buffer, size);
++  }
++
++  CommandArgType command_arg_type(uint16_t index, uint8_t) const override {
++    return index < SIP_COMMAND_COUNT ? SIP_COMMANDS[index].type : COMMAND_ARG_STRING;
++  }
++
++  bool run_command(const char *name, const char *args, size_t length, uint32_t call_id,
++                   const char **problem) override {
++    const SipCommand *command = nullptr;
++    for (const SipCommand &candidate : SIP_COMMANDS) {
++      if (std::strcmp(candidate.name, name) == 0) {
++        command = &candidate;
++        break;
++      }
++    }
++    if (command == nullptr)
++      return false;
++    if (this->phone == nullptr) {
++      *problem = "no phone";
++      return false;
++    }
++    JsonDocument document;
++    if (args != nullptr && length != 0)
++      document = json::parse_json(reinterpret_cast<const uint8_t *>(args), length);
++    const JsonObjectConst root = document.as<JsonObjectConst>();
++    for (uint8_t i = 0; i < command->count; i++) {
++      if (root[command->args[i]].isNull()) {
++        *problem = "missing argument";
++        return false;
++      }
++    }
++    const auto text = [&](uint8_t index) {
++      const char *value = root[command->args[index]].as<const char *>();
++      return std::string(value != nullptr ? value : "");
++    };
++    const auto flag = [&](uint8_t index) { return root[command->args[index]].as<bool>(); };
++    const auto list = [&](uint8_t index) {
++      std::vector<std::string> out;
++      for (const JsonVariantConst item : root[command->args[index]].as<JsonArrayConst>()) {
++        const char *value = item.as<const char *>();
++        out.emplace_back(value != nullptr ? value : "");
++      }
++      return out;
++    };
++    SipPhone *phone = this->phone;
++    switch (command->run) {
++      case SipRun::CALL:
++        phone->call(text(0));
++        break;
++      case SipRun::ANSWER:
++        phone->answer();
++        break;
++      case SipRun::HANGUP:
++        phone->hangup();
++        break;
++      case SipRun::DECLINE:
++        phone->decline();
++        break;
++      case SipRun::DTMF:
++        phone->send_dtmf(text(0));
++        break;
++      case SipRun::MESSAGE:
++        phone->send_message(text(0), text(1));
++        break;
++      case SipRun::MUTE:
++        phone->set_mute(flag(0));
++        break;
++      case SipRun::DND:
++        phone->set_dnd(flag(0));
++        break;
++      case SipRun::AUTO_ANSWER:
++        phone->set_auto_answer(flag(0));
++        break;
++      case SipRun::ACCOUNT:
++        phone->set_account(text(0), text(1), text(2), text(3), text(4), text(5));
++        break;
++      case SipRun::CONTACTS:
++        phone->set_contacts(list(0), list(1));
++        break;
++      case SipRun::ADD_CONTACT:
++        phone->add_contact(text(0), text(1));
++        break;
++      case SipRun::REMOVE_CONTACT:
++        phone->remove_contact(text(0));
++        break;
++    }
++    global_commands.finish(call_id);
++    return true;
++  }
++};
++
++static SipPhoneCommands sip_commands;
++
+ static constexpr uint32_t SIG_TASK_STACK = 8192;
+ static constexpr uint32_t TX_RING_MS = 100;
+ static constexpr uint16_t MAX_CONCEAL = 5;
+@@ -244,6 +411,9 @@ void SipPhone::setup() {
+     return;
+   }
+ 
++  sip_commands.phone = this;
++  global_commands.add_provider(&sip_commands);
++
+   this->set_state_(PhoneState::UNREGISTERED);
+   this->publish_peer_();
+   this->disable_loop();
+diff --git a/esphome/components/sip_phone/sip_phone.h b/esphome/components/sip_phone/sip_phone.h
+index 5e45e0a43a27a5b44867038914910436f77ffb20..cf2ccad10ea91392865ef0d8f9c21230da9c684f 100644
+--- a/esphome/components/sip_phone/sip_phone.h
++++ b/esphome/components/sip_phone/sip_phone.h
+@@ -308,8 +308,10 @@ class SipPhone final : public Component
+     char ok_buf[TX_BUFFER];
+   };
+ 
++ public:
+   SipPhone() = default;
+ 
++ protected:
+   static void sig_task_entry_(void *param);
+   void sig_run_();
+   void post_command_(CommandType type, const char *target, const char *text);

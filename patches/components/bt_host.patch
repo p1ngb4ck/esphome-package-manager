@@ -1,0 +1,259 @@
+diff --git a/esphome/components/bt_host/__init__.py b/esphome/components/bt_host/__init__.py
+index 2ad5e6f8f080a8b57eeb20381ef0f09b7c78a681..d93cdcf09f60beb6ddd043d483a036889d4e850d 100644
+--- a/esphome/components/bt_host/__init__.py
++++ b/esphome/components/bt_host/__init__.py
+@@ -58,6 +58,7 @@ def AUTO_LOAD(config=None) -> list[str]:
+ 
+ 
+ PAIRING_DRIVERS = ("bt_hid", "ble_client_hid", "ble_broadcast")
++PACKAGE_CONFIG_LOADS = PAIRING_DRIVERS
+ 
+ 
+ def _default_pairing(config):
+diff --git a/esphome/components/bt_host/bt_host.cpp b/esphome/components/bt_host/bt_host.cpp
+index a183a053ae5cb2922942fd353cdb772d56ca69f9..43400ed8b5867379787e6e0e6a97fe9f2d707c67 100644
+--- a/esphome/components/bt_host/bt_host.cpp
++++ b/esphome/components/bt_host/bt_host.cpp
+@@ -70,10 +70,17 @@ static Host *s_active_host = nullptr;
+ 
+ Host *active_host() { return s_active_host; }
+ 
++static void clear_active_host(void *, void *, void *host) {
++  if (s_active_host == host)
++    s_active_host = nullptr;
++}
++
+ void set_active_host(Host *host) {
+   if (s_active_host == host)
+     return;
+   s_active_host = host;
++  if (host != nullptr)
++    note_registration(clear_active_host, nullptr, nullptr, host);
+ }
+ 
+ static AudioHost *s_active_audio = nullptr;
+@@ -89,11 +96,17 @@ CallbackManager<void()> &audio_callbacks() { return s_audio_callbacks; }
+ 
+ void audio_changed() { s_audio_callbacks.call(); }
+ 
++static void clear_active_audio(void *, void *, void *audio) {
++  if (s_active_audio == audio)
++    s_active_audio = nullptr;
++}
++
+ void set_active_audio(AudioHost *audio) {
+   if (s_active_audio == audio)
+     return;
+   s_active_audio = audio;
+   if (audio != nullptr) {
++    note_registration(clear_active_audio, nullptr, nullptr, audio);
+     if (s_audio_paging_set)
+       audio->audio_set_paging(s_audio_paging);
+     if (s_audio_paging_interval != 0)
+@@ -124,7 +137,31 @@ void set_audio_reconnect_paused(bool paused) {
+ }
+ 
+ void BTHost::add_target(PairingTarget *target) {
++  if (callback_change_begin != nullptr)
++    callback_change_begin(true);
+   this->targets_.push_back(target);
++  if (callback_change_end != nullptr)
++    callback_change_end();
++  note_registration(BTHost::remove_target_, this, nullptr, target);
++}
++
++void BTHost::remove_target_(void *self, void *, void *target) {
++  if (callback_change_begin != nullptr && !callback_change_begin(false))
++    return;
++  auto &targets = static_cast<BTHost *>(self)->targets_;
++  for (auto it = targets.begin(); it != targets.end(); ++it) {
++    if (*it == target) {
++      targets.erase(it);
++      break;
++    }
++  }
++  auto *host = static_cast<BTHost *>(self);
++  if (host->pending_target_ == target)
++    host->pending_target_ = nullptr;
++  if (host->dispatched_target_ == target)
++    host->dispatched_target_ = nullptr;
++  if (callback_change_end != nullptr)
++    callback_change_end();
+ }
+ 
+ bool BTHost::host_active() const {
+@@ -189,6 +226,38 @@ void BTHost::setup() {
+ #endif
+ }
+ 
++bool BTHost::teardown() {
++  if (!package_stopping)
++    return true;
++  this->scanning_.store(false);
++  this->pending_target_ = nullptr;
++#ifdef USE_BT_CLASSIC
++  if (this->classic_discovering_.load())
++    esphome::bt_host::cancel_discovery();
++#endif
++#ifdef USE_BT_PAIRING_STORAGE
++  if (this->file_ != nullptr) {
++    if (this->io_busy_)
++      return false;
++    if (this->loaded_ && this->dirty_ && !this->stop_saved_ && this->io_buf_ != nullptr) {
++      this->stop_saved_ = true;
++      this->file_save_();
++      if (this->io_busy_)
++        return false;
++    }
++    if (this->io_buf_ != nullptr) {
++      RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL)
++          .deallocate(this->io_buf_, sizeof(Header) + PREFERENCE_RECORDS * sizeof(PairingRecord));
++      this->io_buf_ = nullptr;
++    }
++    return true;
++  }
++#endif
++  if (this->loaded_ && this->dirty_)
++    this->save_();
++  return true;
++}
++
+ void BTHost::loop() {
+   this->scan_loop_();
+   const uint32_t now = millis();
+diff --git a/esphome/components/bt_host/bt_host.h b/esphome/components/bt_host/bt_host.h
+index bf126dc48e210baccf8fbee4d8df2a1a967339f5..d7f982aaae78d2932e4646fdd5ef75c82aedd4ae 100644
+--- a/esphome/components/bt_host/bt_host.h
++++ b/esphome/components/bt_host/bt_host.h
+@@ -194,6 +194,7 @@ class BTHost : public Component,
+   void setup() override;
+   void loop() override;
+   void dump_config() override;
++  bool teardown() override;
+   float get_setup_priority() const override { return setup_priority::DATA; }
+ 
+   void set_max_devices(uint8_t max_devices) { this->max_devices_ = max_devices; }
+@@ -335,6 +336,7 @@ class BTHost : public Component,
+ #ifdef USE_BT_CLASSIC
+   static bool gap_handler_(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param, void *arg);
+ #endif
++  static void remove_target_(void *self, void *, void *target);
+ 
+   enum class LoadResult : uint8_t { OK, EMPTY, RETRY };
+   LoadResult load_();
+@@ -403,6 +405,7 @@ class BTHost : public Component,
+   std::string io_tmp_;
+   storage::StreamHandle io_handle_{};
+   bool io_busy_{false};
++  bool stop_saved_{false};
+   uint32_t change_gen_{0};  // counts the changes; the one a write took
+   uint32_t save_gen_{0};
+ #endif
+diff --git a/esphome/components/bt_host/gap_classic.cpp b/esphome/components/bt_host/gap_classic.cpp
+index ff5f3efd7b1866b4972504ffe0a8cf4c63f802d7..e237c0182f066b97edf949912c87bc6e3d3e121f 100644
+--- a/esphome/components/bt_host/gap_classic.cpp
++++ b/esphome/components/bt_host/gap_classic.cpp
+@@ -6,6 +6,7 @@
+ 
+ #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+ 
++#include "esphome/core/helpers.h"
+ #include "esphome/core/log.h"
+ 
+ #include <esp_bt_main.h>
+@@ -51,6 +52,7 @@ bool scan_connectable[SCAN_OWNERS]{};
+ bool scan_discoverable[SCAN_OWNERS]{};
+ 
+ bool dispatch_handlers(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
++  const bool entered = callback_call_enter != nullptr && callback_call_enter();
+   bool answered = false;
+   for (const auto &h : handlers())
+     answered = h.handler(event, param, h.arg) || answered;
+@@ -62,9 +64,34 @@ bool dispatch_handlers(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param
+       }
+     }
+   }
++  if (entered)
++    callback_call_leave();
+   return answered;
+ }
+ 
++void add_to(std::vector<Handler> &list, RegistrationUndo undo, GapHandler handler, void *arg) {
++  if (callback_change_begin != nullptr)
++    callback_change_begin(true);
++  list.push_back({handler, arg});
++  if (callback_change_end != nullptr)
++    callback_change_end();
++  note_registration(undo, &list, reinterpret_cast<void *>(handler), arg);
++}
++
++void remove_from(void *target, void *handler, void *arg) {
++  if (callback_change_begin != nullptr && !callback_change_begin(false))
++    return;
++  auto &list = *static_cast<std::vector<Handler> *>(target);
++  for (auto it = list.begin(); it != list.end(); ++it) {
++    if (reinterpret_cast<void *>(it->handler) == handler && it->arg == arg) {
++      list.erase(it);
++      break;
++    }
++  }
++  if (callback_change_end != nullptr)
++    callback_change_end();
++}
++
+ void dispatch(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
+   if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT && param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED)
+     discovery_users.store(0);
+@@ -89,9 +116,9 @@ void dispatch(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
+ 
+ }  // namespace
+ 
+-void add_gap_handler(GapHandler handler, void *arg) { handlers().push_back({handler, arg}); }
++void add_gap_handler(GapHandler handler, void *arg) { add_to(handlers(), remove_from, handler, arg); }
+ 
+-void add_gap_fallback(GapHandler handler, void *arg) { fallbacks().push_back({handler, arg}); }
++void add_gap_fallback(GapHandler handler, void *arg) { add_to(fallbacks(), remove_from, handler, arg); }
+ 
+ bool is_active() {
+   bool up = esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED;
+diff --git a/esphome/components/bt_host/persistence.cpp b/esphome/components/bt_host/persistence.cpp
+index 9f0d6944c4df25ab3863c8cf9ddcca6c32b1437b..7faa0d8b05576bc2c6f94fea0cec24b4541af1d7 100644
+--- a/esphome/components/bt_host/persistence.cpp
++++ b/esphome/components/bt_host/persistence.cpp
+@@ -353,6 +353,24 @@ void BtPersistence::on_shutdown() {
+     this->saved_gen_ = this->write_gen_;
+ }
+ 
++bool BtPersistence::teardown() {
++  if (!package_stopping)
++    return true;
++  this->path_pending_ = false;
++  if (this->writing_ || this->state_.load(std::memory_order_acquire) == State::LOADING)
++    return false;
++  heap_caps_free(this->in_buf_);
++  this->in_buf_ = nullptr;
++  this->in_cap_ = 0;
++  heap_caps_free(this->out_buf_);
++  this->out_buf_ = nullptr;
++  this->out_cap_ = 0;
++  this->waiting_.clear();
++  if (global_bt_persistence == this)
++    global_bt_persistence = nullptr;
++  return true;
++}
++
+ // -- Path ----------------------------------------------------------------------------------
+ 
+ void BtPersistence::change_path(const std::string &path) {
+diff --git a/esphome/components/bt_host/persistence.h b/esphome/components/bt_host/persistence.h
+index fd59cb8676e11f5a67e885e1825b108d02ee2c23..c69829a6c37f90effc74228a84d4b89df3fab009 100644
+--- a/esphome/components/bt_host/persistence.h
++++ b/esphome/components/bt_host/persistence.h
+@@ -30,6 +30,7 @@ class BtPersistence : public Component {
+   void loop() override;
+   void dump_config() override;
+   void on_shutdown() override;
++  bool teardown() override;
+   float get_setup_priority() const override { return setup_priority::DATA - 1.0f; }
+ 
+   // Any task.

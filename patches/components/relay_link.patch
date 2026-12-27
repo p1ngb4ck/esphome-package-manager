@@ -1,0 +1,86 @@
+diff --git a/esphome/components/relay_link/__init__.py b/esphome/components/relay_link/__init__.py
+index 597a936dfa16a8c18f314918c179d7cb33834ba7..6d2c143a1144c1869074286841fa346dbc69e703 100644
+--- a/esphome/components/relay_link/__init__.py
++++ b/esphome/components/relay_link/__init__.py
+@@ -42,11 +42,22 @@ CONFIG_SCHEMA = cv.Schema(
+ 
+ async def to_code(config):
+     cg.add_define("USE_RELAY_LINK")
+-    var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(RelayLink), "::").create())
++    from esphome.components.package_manager import build as package_build
++
++    if not package_build.owner_pass(DOMAIN):
++        return
++    if package_build.package_pass():
++        var = cg.new_Pvariable(config[CONF_ID])
++    else:
++        var = cg.Pvariable(config[CONF_ID], cg.MockObj(str(RelayLink), "::").create())
+     await cg.register_component(var, config)
+     http = CORE.config["http_request"]
+     http = http[0] if isinstance(http, list) else http
+     cg.add(var.set_http_request(await cg.get_variable(http[CONF_ID])))
++    await package_triggers_to_code(var, config)
++
++
++async def package_triggers_to_code(var, config):
+     for conf in config.get(CONF_ON_OPTIONS, []):
+         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+         await automation.build_automation(trigger, [], conf)
+diff --git a/esphome/components/relay_link/relay_link.cpp b/esphome/components/relay_link/relay_link.cpp
+index 504eee9f62039e63e2ae557a58d8b92542186079..fa40215bdfb80b3226f182c137fea0942c343bb3 100644
+--- a/esphome/components/relay_link/relay_link.cpp
++++ b/esphome/components/relay_link/relay_link.cpp
+@@ -365,7 +365,17 @@ void RelayLink::channel_play(int index) {
+   this->submit(&RelayLink::play_job_, this, static_cast<uint16_t>(index));
+ }
+ 
+-void RelayLink::set_stream_format(StreamFormatFn fn) { this->stream_format_fn_.store(fn); }
++void RelayLink::set_stream_format(StreamFormatFn fn) {
++  this->stream_format_fn_.store(fn);
++  if (fn != nullptr)
++    note_registration(&RelayLink::undo_format_, this, reinterpret_cast<void *>(fn), nullptr);
++}
++
++void RelayLink::undo_format_(void *target, void *given, void *unused) {
++  auto *self = static_cast<RelayLink *>(target);
++  StreamFormatFn fn = reinterpret_cast<StreamFormatFn>(given);
++  self->stream_format_fn_.compare_exchange_strong(fn, nullptr);
++}
+ 
+ bool RelayLink::stream_format_(uint32_t *width, uint32_t *height, uint8_t *turns) const {
+   StreamFormatFn fn = this->stream_format_fn_.load();
+diff --git a/esphome/components/relay_link/relay_link.h b/esphome/components/relay_link/relay_link.h
+index 244e7892b0fa3ac8eed3c48316c362f4185a3a1f..65cf3a525f596ae12c1fe5797d8f99c3ab3d84f3 100644
+--- a/esphome/components/relay_link/relay_link.h
++++ b/esphome/components/relay_link/relay_link.h
+@@ -144,7 +144,10 @@ class RelayLink : public Component {
+   bool relay_option_set(const std::string &key, const std::string &value);
+   bool relay_option_set_once(const std::string &key, const std::string &value);
+   bool relay_option_choose(const std::string &key, int index, bool as_switch);
+-  void add_options_trigger(Trigger<> *trigger) { this->opt_triggers_.push_back(trigger); }
++  void add_options_trigger(Trigger<> *trigger) {
++    this->opt_triggers_.push_back(trigger);
++    note_registration(&RelayLink::options_trigger_undo_, this, trigger, nullptr);
++  }
+   bool relay_option_pending(const std::string &key) const {
+     return !this->opt_pending_.empty() && key == this->opt_pending_.c_str();
+   }
+@@ -190,6 +193,10 @@ class RelayLink : public Component {
+   };
+   using OptPair = std::pair<FixedString<32>, FixedString<256>>;
+ 
++  static void options_trigger_undo_(void *target, void *trigger, void *unused) {
++    auto &triggers = static_cast<RelayLink *>(target)->opt_triggers_;
++    triggers.erase(std::remove(triggers.begin(), triggers.end(), static_cast<Trigger<> *>(trigger)), triggers.end());
++  }
+   bool reserve_lists_();
+   void channel_loop_();
+   void ha_loop_();
+@@ -202,6 +209,7 @@ class RelayLink : public Component {
+   static void ha_play_job_(void *ctx, uint16_t index);
+   static void options_get_job_(void *ctx, uint16_t index);
+   static void options_set_job_(void *ctx, uint16_t index);
++  static void undo_format_(void *target, void *given, void *unused);
+   bool stream_format_(uint32_t *width, uint32_t *height, uint8_t *turns) const;
+   void refresh_();
+   void play_(uint16_t index);

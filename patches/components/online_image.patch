@@ -1,0 +1,12 @@
+diff --git a/esphome/components/online_image/__init__.py b/esphome/components/online_image/__init__.py
+index 966ae843c1f23fae6deb9e964b9473d6f75f3bbc..ac2c24dffdad8bc1c775d9bb9383f351f84c5fbc 100644
+--- a/esphome/components/online_image/__init__.py
++++ b/esphome/components/online_image/__init__.py
+@@ -34,6 +34,7 @@ CODEOWNERS = ["@guillempages", "@clydebarrow"]
+ MULTI_CONF = True
+ 
+ DOMAIN = "online_image"
++PACKAGE_CORE_DEFINES = ("USE_ONLINE_IMAGE_HTTP",)
+ 
+ LEGACY_REMOVAL_VERSION = "2027.1.0"
+ 

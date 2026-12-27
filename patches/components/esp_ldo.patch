@@ -1,0 +1,33 @@
+diff --git a/esphome/components/esp_ldo/__init__.py b/esphome/components/esp_ldo/__init__.py
+index 3b566f3f2f63498b236a1b2ee4bccb5049031260..aec07cacad93cb6490f4475372dca4d0f06e76a5 100644
+--- a/esphome/components/esp_ldo/__init__.py
++++ b/esphome/components/esp_ldo/__init__.py
+@@ -12,6 +12,7 @@ from esphome.types import ConfigType
+ CODEOWNERS = ["@clydebarrow"]
+ 
+ DOMAIN = "esp_ldo"
++PACKAGE_CORE_DEFINES = ("USE_ESP_LDO",)
+ 
+ esp_ldo_ns = cg.esphome_ns.namespace("esp_ldo")
+ EspLdo = esp_ldo_ns.class_("EspLdo", cg.Component)
+@@ -36,6 +37,9 @@ def validate_ldo_voltage(value: Any) -> str | float:
+     )
+ 
+ 
++validate_ldo_voltage.package_option_kind = "string"
++
++
+ def validate_ldo_config(config: ConfigType) -> ConfigType:
+     channel = config[CONF_CHANNEL]
+     if channel == 0:
+@@ -73,6 +77,10 @@ LDO_SCHEMA = cv.COMPONENT_SCHEMA.extend(
+ )
+ 
+ 
++def PACKAGE_OPTION_SCHEMA(config: ConfigType) -> cv.Schema:
++    return LDO_SCHEMA
++
++
+ CONFIG_SCHEMA = cv.All(
+     cv.ensure_list(cv.All(LDO_SCHEMA, validate_ldo_config)),
+     cv.only_on_esp32,

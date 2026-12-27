@@ -1,0 +1,23 @@
+diff --git a/esphome/components/usb_wifi/usb_wifi.cpp b/esphome/components/usb_wifi/usb_wifi.cpp
+index 3f71e6509fc447453bf515a8e282511a9b102891..7d99efe694393f12d474401a92609a3a7816b1c8 100644
+--- a/esphome/components/usb_wifi/usb_wifi.cpp
++++ b/esphome/components/usb_wifi/usb_wifi.cpp
+@@ -113,6 +113,18 @@ void USBWifi::setup() {
+       [](bool held) { global_usb_wifi->hold_(held); },
+   };
+   network::addon_usb_wifi = &ADDON;
++  note_registration(
++      [](void *target, void *, void *) {
++        auto *self = static_cast<USBWifi *>(target);
++        network::addon_usb_wifi = nullptr;
++        esp_event_handler_unregister(IP_EVENT, ESP_EVENT_ANY_ID, USBWifi::ip_event_handler_);
++        if (!self->session_active_.load(std::memory_order_acquire))
++          self->worker_.deallocate();
++        esp_netif_destroy(self->netif_);
++        self->netif_ = nullptr;
++        global_usb_wifi = nullptr;
++      },
++      this, nullptr, nullptr);
+ }
+ 
+ void USBWifi::dump_config() {

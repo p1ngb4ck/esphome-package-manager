@@ -1,0 +1,1218 @@
+diff --git a/esphome/components/safe_mode/__init__.py b/esphome/components/safe_mode/__init__.py
+index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe8f8ae238 100644
+--- a/esphome/components/safe_mode/__init__.py
++++ b/esphome/components/safe_mode/__init__.py
+@@ -1,24 +1,39 @@
++import functools
++
+ from esphome import automation, preferences
+ import esphome.codegen as cg
+ import esphome.config_validation as cv
+ from esphome.const import (
+     CONF_DISABLED,
+     CONF_ID,
++    CONF_INCLUDES,
+     CONF_NUM_ATTEMPTS,
+     CONF_REBOOT_TIMEOUT,
+     CONF_STORAGE,
++    CONF_TIMEOUT,
+     KEY_PAST_SAFE_MODE,
+ )
+-from esphome.core import CORE, CoroPriority, coroutine_with_priority
++from esphome.core import CORE, ID, KEY_CODEGEN_SPLIT, CoroPriority, coroutine_with_priority
+ from esphome.cpp_generator import RawExpression
++import esphome.final_validate as fv
+ from esphome.types import ConfigType
+ 
++from . import safe_set
++
+ CODEOWNERS = ["@paulmonigatti", "@jsuanet", "@kbx81"]
+ DOMAIN = "safe_mode"
+ 
+ CONF_BOOT_IS_GOOD_AFTER = "boot_is_good_after"
+ CONF_BOOT_IS_GOOD_ON_SHUTDOWN = "boot_is_good_on_shutdown"
+ CONF_ON_SAFE_MODE = "on_safe_mode"
++CONF_ON_NORMAL_MODE = "on_normal_mode"
++CONF_KEEP_COMPONENTS = "keep_components"
++CONF_KEEP_IDS = "keep_ids"
++CONF_CORE_COMPONENTS = "core_components"
++CONF_CORE_IDS = "core_ids"
++CONF_WAIT_FOR_USB = "wait_for_usb"
++SAFE_LEVEL = "esphome::safe_mode::global_safe_level"
++KEY_SAFE_SET = "safe_mode_safe_set"
+ 
+ safe_mode_ns = cg.esphome_ns.namespace("safe_mode")
+ SafeModeComponent = safe_mode_ns.class_("SafeModeComponent", cg.Component)
+@@ -45,6 +60,19 @@ CONFIG_SCHEMA = cv.All(
+                 CONF_REBOOT_TIMEOUT, default="5min"
+             ): cv.positive_time_period_milliseconds,
+             cv.Optional(CONF_ON_SAFE_MODE): automation.validate_automation({}),
++            cv.Optional(CONF_ON_NORMAL_MODE): automation.validate_automation({}),
++            cv.Optional(CONF_CORE_COMPONENTS, default=[]): cv.ensure_list(cv.string_strict),
++            cv.Optional(CONF_CORE_IDS, default=[]): cv.ensure_list(cv.string_strict),
++            cv.Optional(CONF_KEEP_COMPONENTS, default=[]): cv.ensure_list(cv.string_strict),
++            cv.Optional(CONF_KEEP_IDS, default=[]): cv.ensure_list(cv.string_strict),
++            cv.Optional(CONF_INCLUDES, default=[]): cv.ensure_list(cv.file_),
++            cv.Optional(CONF_WAIT_FOR_USB): cv.Schema(
++                {
++                    cv.Optional(
++                        CONF_TIMEOUT, default="30s"
++                    ): cv.positive_time_period_milliseconds,
++                }
++            ),
+             **preferences.storage_schema(),
+         }
+     ).extend(cv.COMPONENT_SCHEMA),
+@@ -52,6 +80,96 @@ CONFIG_SCHEMA = cv.All(
+ )
+ 
+ 
++def _split(config: ConfigType) -> bool:
++    return not config[CONF_DISABLED] and bool(
++        config[CONF_KEEP_COMPONENTS] or config[CONF_KEEP_IDS] or config[CONF_INCLUDES]
++    )
++
++
++def _compute(full_config, config: ConfigType) -> None:
++    try:
++        safe = safe_set.compute(
++            full_config,
++            config[CONF_CORE_COMPONENTS],
++            config[CONF_KEEP_COMPONENTS],
++            config[CONF_KEEP_IDS],
++            {str(path.resolve()) for path in config[CONF_INCLUDES]},
++            config[CONF_CORE_IDS],
++        )
++    except ValueError as err:
++        raise cv.Invalid(f"{CONF_KEEP_IDS} / {CONF_CORE_IDS}: '{err}' is not declared in this configuration") from err
++    CORE.data[KEY_SAFE_SET] = safe
++    CORE.data[KEY_CODEGEN_SPLIT] = (
++        functools.partial(safe_set.classify, safe),
++        (None, f"{SAFE_LEVEL} == 3", f"{SAFE_LEVEL} == 2", f"{SAFE_LEVEL} >= 2"),
++        {
++            safe_set.CLASS_NORMAL: "esphome::safe_mode::normal_setup",
++            safe_set.CLASS_RESCUE: "esphome::safe_mode::rescue_setup",
++            safe_set.CLASS_RECOVERY: "esphome::safe_mode::recovery_setup",
++        },
++    )
++
++
++@coroutine_with_priority(CoroPriority.FINAL + 1)
++async def _safe_set_job(config: ConfigType) -> None:
++    keep_ids = list(config[CONF_KEEP_IDS])
++    core_ids = list(config[CONF_CORE_IDS])
++    while True:
++        try:
++            _compute(CORE.config, {**config, CONF_KEEP_IDS: keep_ids, CONF_CORE_IDS: core_ids})
++            return
++        except cv.Invalid as err:
++            missing = str(err).split("'")[1] if "'" in str(err) else ""
++            if missing in keep_ids:
++                keep_ids.remove(missing)
++            elif missing in core_ids:
++                core_ids.remove(missing)
++            else:
++                raise
++
++
++def _final_validate(config: ConfigType) -> None:
++    if not _split(config):
++        return
++    from esphome.config import ConfigValidationStep
++
++    class SafeSetStep(ConfigValidationStep):
++        priority = -35.0
++
++        def run(self, result) -> None:
++            if result.errors:
++                return
++            with result.catch_error([DOMAIN]):
++                _compute(result, config)
++
++    fv.full_config.get().add_validation_step(SafeSetStep())
++
++
++FINAL_VALIDATE_SCHEMA = _final_validate
++
++
++automation.register_apply_action(
++    "safe_mode.enter",
++    cv.Schema(
++        {
++            cv.GenerateID(): cv.use_id(SafeModeComponent),
++        }
++    ),
++    automation.ApplyCall("restart_in_safe_mode()"),
++)
++
++
++automation.register_apply_action(
++    "safe_mode.leave",
++    cv.Schema(
++        {
++            cv.GenerateID(): cv.use_id(SafeModeComponent),
++        }
++    ),
++    automation.ApplyCall("leave_safe_mode()"),
++)
++
++
+ automation.register_apply_action(
+     "safe_mode.mark_successful",
+     cv.Schema(
+@@ -65,23 +183,104 @@ automation.register_apply_action(
+ 
+ _CALLBACK_AUTOMATIONS = (
+     automation.CallbackAutomation(CONF_ON_SAFE_MODE, "add_on_safe_mode_callback"),
++    automation.CallbackAutomation(CONF_ON_NORMAL_MODE, "add_on_normal_mode_callback"),
+ )
++_request_safe_callback = cg.slot_counter("ESPHOME_SAFE_MODE_CALLBACK_COUNT")
++_request_normal_callback = cg.slot_counter("ESPHOME_SAFE_MODE_NORMAL_CALLBACK_COUNT")
++PACKAGE_CORE_DEFINES = ("USE_SAFE_MODE_CALLBACK",)
++
++
++async def package_triggers_to_code(var, config: ConfigType) -> None:
++    cg.add_define("USE_SAFE_MODE_CALLBACK")
++    for _ in range(max(1, len(config.get(CONF_ON_SAFE_MODE, [])))):
++        _request_safe_callback()
++    for _ in range(max(1, len(config.get(CONF_ON_NORMAL_MODE, [])))):
++        _request_normal_callback()
++    await automation.build_callback_automations(var, config, _CALLBACK_AUTOMATIONS)
++
++
++async def _default_pages(config: ConfigType):
++    lvgl = CORE.config.get("lvgl")
++    lvgl = lvgl[0] if isinstance(lvgl, list) and lvgl else lvgl
++    safe = CORE.data.get(KEY_SAFE_SET)
++    if not _split(config) or not isinstance(lvgl, dict) or safe is None:
++        return None
++    pages = lvgl.get("pages") or []
++    safe_page = next((p for p in pages if safe.in_include(p)), None)
++    normal_page = next((p for p in pages if not safe.in_include(p)), None)
++    if safe_page is None or normal_page is None:
++        return None
++    return (
++        await cg.get_variable(lvgl[CONF_ID]),
++        await cg.get_variable(safe_page[CONF_ID]),
++        await cg.get_variable(normal_page[CONF_ID]),
++    )
++
++
++async def _normal_only_stop(var) -> None:
++    safe = CORE.data.get(KEY_SAFE_SET)
++    if safe is None:
++        return
++    if "ota" in CORE.config:
++        from esphome.components.ota import request_ota_state_listeners
++
++        request_ota_state_listeners()
++        cg.add_define("USE_SAFE_MODE_OTA_SWITCH")
++    stops = []
++    for unit, value in safe.units.items():
++        if safe_set.classify(safe, unit) != safe_set.CLASS_NORMAL or not isinstance(value, dict):
++            continue
++        ident = value.get(CONF_ID)
++        if (
++            isinstance(ident, ID)
++            and ident.is_declaration
++            and ident.type is not None
++            and ident.type.inherits_from(cg.Component)
++        ):
++            stops.append((unit, ident))
++    if not stops:
++        return
++    cg.add(var.init_normal_only(len(stops)))
++    for unit, ident in stops:
++        component = await cg.get_variable(ident)
++        with CORE.codegen_unit(unit):
++            cg.add(var.add_normal_only(component))
+ 
+ 
+ @coroutine_with_priority(CoroPriority.APPLICATION)
+ async def to_code(config: ConfigType) -> None:
++    if _split(config):
++        CORE.add_job(_safe_set_job, config)
+     if not config[CONF_DISABLED]:
+         var = await cg.new_component(config)
+ 
+         if config[CONF_BOOT_IS_GOOD_ON_SHUTDOWN]:
+             cg.add_define("USE_SAFE_MODE_BOOT_IS_GOOD_ON_SHUTDOWN")
+ 
+-        if on_safe_mode := config.get(CONF_ON_SAFE_MODE):
++        pages = await _default_pages(config)
++        on_safe_mode = config.get(CONF_ON_SAFE_MODE, [])
++        on_normal_mode = config.get(CONF_ON_NORMAL_MODE, [])
++        if on_safe_mode or on_normal_mode or pages:
++            extra = 1 if pages else 0
+             cg.add_define("USE_SAFE_MODE_CALLBACK")
+-            cg.add_define("ESPHOME_SAFE_MODE_CALLBACK_COUNT", len(on_safe_mode))
++            for _ in range(max(1, len(on_safe_mode) + extra)):
++                _request_safe_callback()
++            for _ in range(max(1, len(on_normal_mode) + extra)):
++                _request_normal_callback()
+             await automation.build_callback_automations(
+                 var, config, _CALLBACK_AUTOMATIONS
+             )
++            if pages:
++                lvgl, safe_page, normal_page = pages
++                for method, page in (("add_on_safe_mode_callback", safe_page), ("add_on_normal_mode_callback", normal_page)):
++                    cg.add(
++                        getattr(var, method)(
++                            RawExpression(
++                                f"[]() {{ if (!{lvgl}->is_paused()) {lvgl}->show_page({page}->index, "
++                                f"LV_SCREEN_LOAD_ANIM_NONE, 0); }}"
++                            )
++                        )
++                    )
+ 
+         condition = var.should_enter_safe_mode(
+             config[CONF_NUM_ATTEMPTS],
+@@ -89,7 +288,15 @@ async def to_code(config: ConfigType) -> None:
+             config[CONF_BOOT_IS_GOOD_AFTER],
+             preferences.is_in_flash(config[CONF_STORAGE]),
+         )
+-        cg.add(RawExpression(f"if ({condition}) return"))
++        if _split(config):
++            cg.add_define("USE_SAFE_MODE_SPLIT")
++            cg.add(condition)
++            await _normal_only_stop(var)
++            if (wait := config.get(CONF_WAIT_FOR_USB)) is not None:
++                cg.add_define("USE_SAFE_MODE_WAIT_USB")
++                cg.add(var.set_wait_timeout(wait[CONF_TIMEOUT]))
++        else:
++            cg.add(RawExpression(f"if ({condition}) return"))
+ 
+     CORE.data[DOMAIN] = {}
+     CORE.data[DOMAIN][KEY_PAST_SAFE_MODE] = True
+diff --git a/esphome/components/safe_mode/safe_mode.cpp b/esphome/components/safe_mode/safe_mode.cpp
+index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ada7089f6b 100644
+--- a/esphome/components/safe_mode/safe_mode.cpp
++++ b/esphome/components/safe_mode/safe_mode.cpp
+@@ -8,6 +8,10 @@
+ #endif
+ #include "esphome/core/util.h"
+ 
++#ifdef USE_SAFE_MODE_WAIT_USB
++#include "esphome/components/storage/storage.h"
++#endif
++
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cstdio>
+@@ -19,6 +23,7 @@
+ #include <esp_ota_ops.h>
+ #include <esp_system.h>
+ #include <esp_image_format.h>
++#include "esphome/components/esp32/system_info.h"
+ #endif
+ #endif
+ 
+@@ -26,6 +31,28 @@ namespace esphome::safe_mode {
+ 
+ ESPHOME_LOG_TAG(TAG, "safe_mode");
+ 
++#ifdef USE_SAFE_MODE_SPLIT
++SafeModeComponent *global_safe_mode_component{nullptr};
++bool global_safe_mode_active{false};
++uint8_t global_safe_level{LEVEL_CORE};
++void (*recovery_setup)(){nullptr};
++void (*rescue_setup)(){nullptr};
++void (*normal_setup)(){nullptr};
++static const char *const LEVEL_NAMES[] = {"", "core", "recovery", "normal"};
++#endif
++#if defined(USE_SAFE_MODE_SPLIT) && defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
++}
++namespace esphome::package_manager {
++bool go_safe();
++void go_normal();
++void hold_kept();
++const char *safe_refusal();
++bool safe_after_load();
++bool core_ready();
++}
++namespace esphome::safe_mode {
++#endif
++
+ #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK) && !defined(USE_OTA_PARTITIONS)
+ // Find a non-running app partition. If verify is true, only returns a partition
+ // whose image passes verification (expensive: reads flash). Returns nullptr if none found.
+@@ -78,7 +105,11 @@ void SafeModeComponent::dump_config() {
+   ESP_LOGCONFIG(TAG, "  Bootloader rollback: %s", state_str);
+ #endif
+ 
+-  if (this->safe_mode_rtc_value_ > 1 && this->safe_mode_rtc_value_ != SafeModeComponent::ENTER_SAFE_MODE_MAGIC) {
++#ifdef USE_SAFE_MODE_SPLIT
++  ESP_LOGCONFIG(TAG, "  Tier: %s of %s", LEVEL_NAMES[global_safe_level], LEVEL_NAMES[this->target_level_]);
++#endif
++  if (this->safe_mode_rtc_value_ > 1 && this->safe_mode_rtc_value_ != SafeModeComponent::ENTER_SAFE_MODE_MAGIC &&
++      (this->safe_mode_rtc_value_ & 0xFF000000) != TIER_TAG) {
+     auto remaining_restarts = this->safe_mode_num_attempts_ - this->safe_mode_rtc_value_;
+     if (remaining_restarts) {
+       ESP_LOGW(TAG, "Last reset too quick; invoke in %" PRIu32 " restarts", remaining_restarts);
+@@ -88,7 +119,8 @@ void SafeModeComponent::dump_config() {
+   }
+ 
+ #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK)
+-  const esp_partition_t *last_invalid = esp_ota_get_last_invalid_partition();
++  const esp_partition_t *last_invalid =
++      esp32::system_info::has_otadata() ? esp_ota_get_last_invalid_partition() : nullptr;
+   if (last_invalid != nullptr) {
+     ESP_LOGW(TAG,
+              "OTA rollback detected! Rolled back from partition '%s'\n"
+@@ -129,7 +161,7 @@ void SafeModeComponent::confirm_app_image_() {
+   // for the next boot, not the running one. After an OTA update those differ:
+   // the new image is already selected, and marking it valid before it has ever
+   // booted would disable rollback protection for that update.
+-  if (esp_ota_get_running_partition() == esp_ota_get_boot_partition()) {
++  if (esp32::system_info::has_otadata() && esp_ota_get_running_partition() == esp_ota_get_boot_partition()) {
+     esp_ota_mark_app_valid_cancel_rollback();
+   }
+ #endif
+@@ -137,7 +169,22 @@ void SafeModeComponent::confirm_app_image_() {
+ #endif
+ 
+ void SafeModeComponent::mark_successful() {
++#ifdef USE_SAFE_MODE_SPLIT
++  if (this->target_level_ == LEVEL_NORMAL && global_safe_level == LEVEL_NORMAL) {
++    this->clean_rtc();
++    Application::clear_setup_skips();
++  } else if (this->package_starts_ != 0 && !this->packages_held_) {
++    uint32_t val = this->read_rtc_();
++    if ((val & 0xFF000000) == TIER_TAG && (val & TIER_CAPPED) != 0) {
++      this->package_starts_ = 0;
++      val &= ~static_cast<uint32_t>(0xF0);
++      if (!this->rtc_.save(&val))
++        ESP_LOGE(TAG, "Failed to clear boot loop counter");
++    }
++  }
++#else
+   this->clean_rtc();
++#endif
+   this->boot_successful_ = true;
+ #ifdef USE_OTA_ROLLBACK
+   this->confirm_app_image_();
+@@ -147,6 +194,34 @@ void SafeModeComponent::mark_successful() {
+ }
+ 
+ void SafeModeComponent::loop() {
++#ifdef USE_SAFE_MODE_SPLIT
++  if (this->suspending_) {
++    if (!this->suspend_pass_())
++      return;
++    this->suspending_ = false;
++    this->finish_stop_();
++    if (this->boot_successful_) {
++      this->disable_loop();
++      return;
++    }
++  }
++  if (global_safe_level < this->target_level_) {
++#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
++    if (!package_manager::core_ready())
++      return;
++#endif
++#ifdef USE_SAFE_MODE_WAIT_USB
++    if (global_safe_level + 1 == LEVEL_NORMAL && !this->wait_done_) {
++      if (!this->wait_armed_)
++        this->wait_arm_();
++      return;
++    }
++#endif
++    this->bring_up_(global_safe_level + 1);
++    this->safe_mode_start_time_ = App.get_loop_component_start_time();
++    return;
++  }
++#endif
+   if (!this->boot_successful_ &&
+       (App.get_loop_component_start_time() - this->safe_mode_start_time_) > this->safe_mode_boot_is_good_after_) {
+     // successful boot, reset counter
+@@ -173,7 +248,263 @@ bool SafeModeComponent::get_safe_mode_pending() {
+   return this->read_rtc_() == SafeModeComponent::ENTER_SAFE_MODE_MAGIC;
+ }
+ 
++void SafeModeComponent::leave_safe_mode() {
++#ifdef USE_SAFE_MODE_SPLIT
++  this->go_normal();
++  return;
++#endif
++  ESP_LOGI(TAG, "Restarting without safe mode");
++  this->clean_rtc();
++  App.safe_reboot();
++}
++
++#ifdef USE_SAFE_MODE_SPLIT
++void SafeModeComponent::bring_up_(uint8_t level) {
++  const uint32_t failed = level == this->failed_tier_ ? this->failed_starts_ : 0;
++  this->write_rtc_(TIER_TAG | TIER_BRINGING | (failed << 4) | level);
++  ESP_LOGI(TAG, "Starting the %s tier", LEVEL_NAMES[level]);
++  const size_t first = App.component_count();
++  if (level == LEVEL_RECOVERY) {
++    App.set_setup_range(30, 50, first);
++  } else {
++    App.set_setup_range(55, 60, first);
++  }
++  if (level == LEVEL_RECOVERY) {
++    if (recovery_setup != nullptr)
++      recovery_setup();
++    if (this->target_level_ == LEVEL_RECOVERY && rescue_setup != nullptr)
++      rescue_setup();
++  } else if (level == LEVEL_NORMAL && normal_setup != nullptr) {
++    normal_setup();
++  }
++  this->bringing_up_ = true;
++  App.set_setup_skippable(level != LEVEL_NORMAL);
++  App.setup_added_components(first);
++  this->bringing_up_ = false;
++  global_safe_level = level;
++  global_safe_mode_active = level < LEVEL_NORMAL;
++  if (this->safe_requested_) {
++    this->safe_requested_ = false;
++    this->setup_cut_ = true;
++    if (level == LEVEL_NORMAL) {
++      this->switch_to_safe_mode();
++      return;
++    }
++    this->target_level_ = level;
++  }
++  bool capped = false;
++#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
++  if (level == this->target_level_ && level == LEVEL_RECOVERY) {
++    if (this->package_starts_ >= this->safe_mode_num_attempts_ || this->package_starts_ >= 0x0F) {
++      this->packages_held_ = true;
++      ESP_LOGE(TAG, "Safe mode did not stay up %u times with its packages: they are not started",
++               this->package_starts_);
++      package_manager::hold_kept();
++    } else {
++      this->package_starts_++;
++      this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | level);
++      capped = true;
++    }
++  }
++  if (level == LEVEL_NORMAL || (level == this->target_level_ && level == LEVEL_RECOVERY))
++    package_manager::go_normal();
++  if (level == this->target_level_ && level < LEVEL_NORMAL)
++    App.release_boot_dump();
++#else
++  if (level == this->target_level_)
++    App.release_boot_dump();
++#endif
++  if (level == this->target_level_ && level < LEVEL_NORMAL) {
++    if (!capped)
++      this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | level);
++    this->status_set_error();
++    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE: %s tier", LEVEL_NAMES[level]);
++#ifdef USE_SAFE_MODE_CALLBACK
++    this->safe_mode_callback_.call();
++#endif
++  }
++}
++
++#ifdef USE_SAFE_MODE_WAIT_USB
++static constexpr uint32_t WAIT_TIMER_ID = 1;
++static constexpr uint8_t WAIT_PERCENT = 50;
++
++void SafeModeComponent::wait_arm_() {
++  this->wait_armed_ = true;
++  App.set_setup_range(WAIT_PERCENT, WAIT_PERCENT, App.component_count());
++  this->set_timeout(WAIT_TIMER_ID, this->wait_timeout_ms_, [this]() {
++    ESP_LOGW(TAG, "USB not settled in time, starting the normal tier");
++    this->wait_done_ = true;
++  });
++  if (storage::global_storage_registry != nullptr)
++    storage::global_storage_registry->add_on_scans_done_callback([this]() { this->wait_check_(); });
++  this->wait_check_();
++}
++
++void SafeModeComponent::wait_check_() {
++  if (!this->wait_armed_ || this->wait_done_)
++    return;
++  if (storage::global_storage_registry != nullptr && !storage::global_storage_registry->removable_scans_done())
++    return;
++  this->cancel_timeout(WAIT_TIMER_ID);
++  ESP_LOGI(TAG, "USB settled");
++  this->wait_done_ = true;
++}
++#endif
++
++void SafeModeComponent::enter_recovery() { this->switch_to_safe_mode(); }
++
++void SafeModeComponent::packages_stopped() {
++  this->packages_left_ = false;
++  this->finish_stop_();
++}
++
++void SafeModeComponent::finish_stop_() {
++  if (!this->stopping_ || this->packages_left_ || this->suspending_)
++    return;
++  this->stopping_ = false;
++  ESP_LOGI(TAG, "Safe mode reached");
++  this->safe_ready_callback_.call();
++}
++
++bool SafeModeComponent::suspend_pass_() {
++  bool done = true;
++  for (size_t i = this->normal_only_.size(); i > 0; i--) {
++    Component *component = this->normal_only_[i - 1];
++    if (component->safe_mode_suspend()) {
++      component->disable_loop();
++    } else {
++      done = false;
++    }
++  }
++  return done;
++}
++
++bool SafeModeComponent::switch_to_safe_mode() {
++  if (this->bringing_up_) {
++    this->safe_requested_ = true;
++    App.stop_setup();
++    return true;
++  }
++  if (this->target_level_ == LEVEL_RECOVERY && global_safe_level >= LEVEL_RECOVERY)
++    return true;
++#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
++  if (global_safe_level == LEVEL_NORMAL) {
++    this->refusal_ = package_manager::safe_refusal();
++    if (this->refusal_ != nullptr)
++      return false;
++    if (package_manager::safe_after_load())
++      return true;
++  }
++#endif
++  this->target_level_ = LEVEL_RECOVERY;
++  if (global_safe_level < LEVEL_RECOVERY) {
++    this->bring_up_(LEVEL_RECOVERY);
++    return true;
++  }
++  if (global_safe_level == LEVEL_RECOVERY) {
++#ifdef USE_SAFE_MODE_WAIT_USB
++    this->wait_done_ = true;
++#endif
++    this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | LEVEL_RECOVERY);
++    if (!this->rescue_up_) {
++      this->rescue_up_ = true;
++      const size_t first = App.component_count();
++      if (rescue_setup != nullptr)
++        rescue_setup();
++      App.setup_added_components(first);
++    }
++    this->status_set_error();
++    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE: %s tier", LEVEL_NAMES[LEVEL_RECOVERY]);
++#ifdef USE_SAFE_MODE_CALLBACK
++    this->safe_mode_callback_.call();
++#endif
++    return true;
++  }
++  ESP_LOGI(TAG, "Safe mode: %u components paused", static_cast<unsigned>(this->normal_only_.size()));
++  this->stopping_ = true;
++  this->suspending_ = !this->suspend_pass_();
++  if (this->suspending_)
++    this->enable_loop();
++  this->paused_ = true;
++#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
++  this->packages_left_ = !package_manager::go_safe();
++#else
++  this->packages_left_ = false;
++#endif
++  global_safe_level = LEVEL_RECOVERY;
++  global_safe_mode_active = true;
++  if (!this->rescue_up_) {
++    this->rescue_up_ = true;
++    const size_t first = App.component_count();
++    if (rescue_setup != nullptr)
++      rescue_setup();
++    App.setup_added_components(first);
++  }
++  this->status_set_error();
++#ifdef USE_SAFE_MODE_CALLBACK
++  this->safe_mode_callback_.call();
++#endif
++  this->finish_stop_();
++  return true;
++}
++
++void SafeModeComponent::go_normal() {
++  if (global_safe_level == LEVEL_NORMAL)
++    return;
++  if (this->setup_cut_) {
++    ESP_LOGI(TAG, "Restarting without safe mode");
++    this->clean_rtc();
++    App.safe_reboot();
++    return;
++  }
++  if (this->target_level_ == LEVEL_RECOVERY && global_safe_level >= LEVEL_RECOVERY)
++    this->rescue_up_ = true;
++  this->target_level_ = LEVEL_NORMAL;
++  if (this->paused_) {
++    for (Component *c : this->normal_only_) {
++      c->enable_loop();
++      c->safe_mode_resume();
++    }
++    this->paused_ = false;
++    this->stopping_ = false;
++    this->packages_left_ = false;
++    this->suspending_ = false;
++    global_safe_level = LEVEL_NORMAL;
++    global_safe_mode_active = false;
++#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
++    package_manager::go_normal();
++#endif
++  } else {
++    while (global_safe_level < LEVEL_NORMAL)
++      this->bring_up_(global_safe_level + 1);
++  }
++  this->status_clear_error();
++  ESP_LOGI(TAG, "Normal mode");
++#ifdef USE_SAFE_MODE_CALLBACK
++  this->normal_mode_callback_.call();
++#endif
++}
++#endif
++
++#ifdef USE_SAFE_MODE_OTA_SWITCH
++void SafeModeComponent::setup() {
++  if (!global_safe_mode_active)
++    ota::get_global_ota_callback()->add_global_state_listener(this);
++}
++
++void SafeModeComponent::on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
++                                            ota::OTAComponent *component) {
++  if (state == ota::OTA_STARTED && global_safe_level == LEVEL_NORMAL)
++    this->switch_to_safe_mode();
++}
++#endif
++
+ void SafeModeComponent::restart_in_safe_mode() {
++#ifdef USE_SAFE_MODE_SPLIT
++  this->switch_to_safe_mode();
++  return;
++#endif
+   ESP_LOGI(TAG, "Restarting in safe mode");
+   this->set_safe_mode_pending(true);
+   App.safe_reboot();
+@@ -181,6 +512,12 @@ void SafeModeComponent::restart_in_safe_mode() {
+ 
+ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t enable_time, uint32_t boot_is_good_after,
+                                                bool in_flash) {
++#ifdef USE_SAFE_MODE_SPLIT
++  global_safe_mode_component = this;
++  Application::adopt_setup_crash();
++  App.set_setup_range(10, 30, 0);
++  App.hold_boot_dump();
++#endif
+   this->safe_mode_start_time_ = millis();
+   this->safe_mode_enable_time_ = enable_time;
+   this->safe_mode_boot_is_good_after_ = boot_is_good_after;
+@@ -190,9 +527,15 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
+ #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK)
+   // Check partition state to detect if bootloader supports rollback
+   const esp_partition_t *running_part = esp_ota_get_running_partition();
+-  esp_ota_get_state_partition(running_part, &this->ota_state_);
+   const esp_partition_t *next_part = esp_ota_get_next_update_partition(nullptr);
+   this->app_ota_possible_ = (next_part != nullptr && next_part != running_part);
++  if (esp32::system_info::has_otadata()) {
++    esp_ota_get_state_partition(running_part, &this->ota_state_);
++  } else {
++#ifdef USE_OTA_SELF_UPDATE
++    this->app_ota_possible_ = true;
++#endif
++  }
+ #endif
+ 
+   uint32_t rtc_val = this->read_rtc_();
+@@ -200,6 +543,49 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
+ 
+   bool is_manual = rtc_val == SafeModeComponent::ENTER_SAFE_MODE_MAGIC;
+ 
++#ifdef USE_SAFE_MODE_SPLIT
++  uint8_t target = LEVEL_NORMAL;
++  if (is_manual) {
++    target = LEVEL_RECOVERY;
++    this->clean_rtc();
++    ESP_LOGI(TAG, "Manual mode: up to the recovery tier");
++  } else if ((rtc_val & 0xFF000000) == TIER_TAG) {
++    const uint8_t tier = static_cast<uint8_t>(rtc_val & 0x0F);
++    if (rtc_val & TIER_BRINGING) {
++      const uint8_t failed = static_cast<uint8_t>(((rtc_val >> 4) & 0x0F) + 1);
++      if (failed >= num_attempts || failed > 0x0F) {
++        target = tier > LEVEL_CORE ? tier - 1 : LEVEL_CORE;
++        ESP_LOGE(TAG, "The %s tier failed to start %u times: staying at the %s tier", LEVEL_NAMES[tier < 4 ? tier : 0],
++                 failed, LEVEL_NAMES[target]);
++      } else {
++        this->failed_tier_ = tier;
++        this->failed_starts_ = failed;
++        if (tier == LEVEL_RECOVERY)
++          App.set_setup_skip(Application::last_setup_index());
++        ESP_LOGW(TAG, "The %s tier failed to start (%u of %u)", LEVEL_NAMES[tier < 4 ? tier : 0], failed,
++                 num_attempts);
++      }
++    } else {
++      target = tier >= LEVEL_CORE && tier < LEVEL_NORMAL ? tier : LEVEL_NORMAL;
++      if (target == LEVEL_RECOVERY)
++        this->package_starts_ = static_cast<uint8_t>((rtc_val >> 4) & 0x0F);
++    }
++    if (target < LEVEL_NORMAL)
++      this->write_rtc_(TIER_TAG | TIER_CAPPED | (static_cast<uint32_t>(this->package_starts_) << 4) | target);
++  }
++  this->target_level_ = target;
++  global_safe_level = LEVEL_CORE;
++  global_safe_mode_active = target < LEVEL_NORMAL;
++  if (target == LEVEL_CORE) {
++    this->status_set_error();
++    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE: core tier");
++#ifdef USE_SAFE_MODE_CALLBACK
++    this->safe_mode_callback_.call();
++#endif
++  }
++  return global_safe_mode_active;
++#endif
++
+   if (is_manual) {
+     ESP_LOGI(TAG, "Manual mode");
+   } else {
+@@ -244,14 +630,18 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
+ #ifdef USE_PREFERENCE_SLOT_SEARCH
+   rtc_pref_set_safe_mode(true);
+ #endif
++#ifndef USE_SAFE_MODE_SPLIT
+   this->set_timeout(enable_time, []() {
+     ESP_LOGW(TAG, "Timeout, restarting");
+     App.reboot();
+   });
++#endif
+ 
+   // Delay here to allow power to stabilize before Wi-Fi/Ethernet is initialised
+   delay(300);  // NOLINT
++#ifndef USE_SAFE_MODE_SPLIT
+   App.setup();
++#endif
+ 
+   ESP_LOGW(TAG, "SAFE MODE IS ACTIVE");
+ 
+@@ -291,6 +681,9 @@ void SafeModeComponent::clean_rtc() {
+ }
+ 
+ void SafeModeComponent::on_safe_shutdown() {
++#ifdef USE_SAFE_MODE_SPLIT
++  Application::clear_setup_skips();
++#endif
+   if (this->read_rtc_() != SafeModeComponent::ENTER_SAFE_MODE_MAGIC)
+     this->clean_rtc();
+ #if defined(USE_OTA_ROLLBACK) && defined(USE_SAFE_MODE_BOOT_IS_GOOD_ON_SHUTDOWN)
+diff --git a/esphome/components/safe_mode/safe_mode.h b/esphome/components/safe_mode/safe_mode.h
+index 6c020df9b727fd68bbb47680995ca20f16641d51..69ebdedeec237974cccfd6c1a0840154c7cf8646 100644
+--- a/esphome/components/safe_mode/safe_mode.h
++++ b/esphome/components/safe_mode/safe_mode.h
+@@ -8,14 +8,35 @@
+ #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK)
+ #include <esp_ota_ops.h>
+ #endif
++#ifdef USE_SAFE_MODE_OTA_SWITCH
++#include "esphome/components/ota/ota_backend.h"
++#endif
+ 
+ namespace esphome::safe_mode {
+ 
+ /// RTC key for storing boot loop counter - used by safe_mode and preferences backends
+ constexpr uint32_t RTC_KEY = 233825507UL;
+ 
++#ifdef USE_SAFE_MODE_SPLIT
++static constexpr uint8_t LEVEL_CORE = 1;
++static constexpr uint8_t LEVEL_RECOVERY = 2;
++static constexpr uint8_t LEVEL_NORMAL = 3;
++class SafeModeComponent;
++extern SafeModeComponent *global_safe_mode_component;
++extern bool global_safe_mode_active;
++extern uint8_t global_safe_level;
++extern void (*recovery_setup)();
++extern void (*rescue_setup)();
++extern void (*normal_setup)();
++#endif
++
+ /// SafeModeComponent provides a safe way to recover from repeated boot failures
+-class SafeModeComponent final : public Component {
++class SafeModeComponent final : public Component
++#ifdef USE_SAFE_MODE_OTA_SWITCH
++    ,
++                                 public ota::OTAGlobalStateListener
++#endif
++{
+  public:
+   // User provided, not "= default": `new(p) SafeModeComponent()` would zero-fill .bss that is already zero.
+   SafeModeComponent() {}
+@@ -27,6 +48,7 @@ class SafeModeComponent final : public Component {
+   bool get_safe_mode_pending();
+   /// Set safe mode pending and reboot; run by the safe mode button and switch.
+   void restart_in_safe_mode();
++  void leave_safe_mode();
+ 
+   void dump_config() override;
+   float get_setup_priority() const override;
+@@ -42,9 +64,67 @@ class SafeModeComponent final : public Component {
+   template<typename F> void add_on_safe_mode_callback(F &&callback) {
+     this->safe_mode_callback_.add(std::forward<F>(callback));
+   }
++  template<typename F> void add_on_normal_mode_callback(F &&callback) {
++    this->normal_mode_callback_.add(std::forward<F>(callback));
++  }
++#endif
++
++#ifdef USE_SAFE_MODE_SPLIT
++  bool switch_to_safe_mode();
++  void go_normal();
++  void enter_recovery();
++  uint8_t get_level() const { return global_safe_level; }
++  uint8_t get_target_level() const { return this->target_level_; }
++  bool is_safe_ready() const { return global_safe_level < LEVEL_NORMAL && !this->stopping_; }
++  const char *get_refusal() const { return this->refusal_ != nullptr ? this->refusal_ : ""; }
++  void packages_stopped();
++  template<typename F> void add_on_safe_ready_callback(F &&callback) {
++    this->safe_ready_callback_.add(std::forward<F>(callback));
++  }
++  bool tiers_ready() const { return global_safe_level >= this->target_level_; }
++#ifdef USE_SAFE_MODE_WAIT_USB
++  void set_wait_timeout(uint32_t ms) { this->wait_timeout_ms_ = ms; }
++#endif
++  void init_normal_only(size_t count) { this->normal_only_.init(count); }
++  void add_normal_only(Component *component) { this->normal_only_.push_back(component); }
++#endif
++#ifdef USE_SAFE_MODE_OTA_SWITCH
++  void setup() override;
++  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
+ #endif
+ 
+  protected:
++#ifdef USE_SAFE_MODE_SPLIT
++  void bring_up_(uint8_t level);
++  bool suspend_pass_();
++  void finish_stop_();
++#ifdef USE_SAFE_MODE_WAIT_USB
++  void wait_arm_();
++  void wait_check_();
++  uint32_t wait_timeout_ms_{30000};
++  bool wait_armed_{false};
++  bool wait_done_{false};
++#endif
++  FixedVector<Component *> normal_only_;
++  LazyCallbackManager<void()> safe_ready_callback_{};
++  const char *refusal_{nullptr};
++  uint8_t target_level_{LEVEL_NORMAL};
++  bool paused_{false};
++  bool stopping_{false};
++  bool packages_left_{false};
++  bool suspending_{false};
++  bool rescue_up_{false};
++  bool bringing_up_{false};
++  bool safe_requested_{false};
++  bool setup_cut_{false};
++  uint8_t failed_tier_{0};
++  uint8_t failed_starts_{0};
++  uint8_t package_starts_{0};
++  bool packages_held_{false};
++  static constexpr uint32_t TIER_TAG = 0x7E000000;
++  static constexpr uint32_t TIER_BRINGING = 0x100;
++  static constexpr uint32_t TIER_CAPPED = 0x200;
++#endif
+   void write_rtc_(uint32_t val);
+   uint32_t read_rtc_();
+ #ifdef USE_OTA_ROLLBACK
+@@ -69,6 +149,7 @@ class SafeModeComponent final : public Component {
+   ESPPreferenceObject rtc_;
+ #ifdef USE_SAFE_MODE_CALLBACK
+   StaticCallbackManager<ESPHOME_SAFE_MODE_CALLBACK_COUNT, void()> safe_mode_callback_;
++  StaticCallbackManager<ESPHOME_SAFE_MODE_NORMAL_CALLBACK_COUNT, void()> normal_mode_callback_;
+ #endif
+ 
+   static const uint32_t ENTER_SAFE_MODE_MAGIC =
+diff --git a/esphome/components/safe_mode/safe_set.py b/esphome/components/safe_mode/safe_set.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbf80e6b5d1c12c623edcd97221abfdf6700e687
+--- /dev/null
++++ b/esphome/components/safe_mode/safe_set.py
+@@ -0,0 +1,286 @@
++from __future__ import annotations
++
++import inspect
++from typing import Any
++
++from esphome import loader
++from esphome.config_helpers import defined_in
++from esphome.const import CONF_API, CONF_ID, CONF_PLATFORM, CONF_TRIGGER_ID
++from esphome.core import ID, Lambda
++
++CORE_COMPONENTS = {
++    "esphome",
++    "esp32",
++    "psram",
++    "logger",
++    "network",
++    "wifi",
++    "ethernet",
++    "esp32_hosted",
++    "api",
++    "ota",
++    "safe_mode",
++    "preferences",
++    "external_components",
++    "improv_serial",
++    "mdns",
++    "package_manager",
++}
++RECOVERY_COMPONENTS = CORE_COMPONENTS | {
++    "http_request",
++    "storage",
++    "store_yaml",
++    "display",
++    "touchscreen",
++    "lvgl",
++}
++CLASS_CORE = 0
++CLASS_NORMAL = 1
++CLASS_RESCUE = 2
++CLASS_RECOVERY = 3
++
++LVGL = "lvgl"
++LVGL_LISTS = ("pages", "msgboxes", "animations")
++LVGL_WIDGETS = "widgets"
++LVGL_LAYERS = ("top_layer", "bottom_layer")
++LVGL_ROOT_TRIGGERS = ("on_idle", "on_pause", "on_resume", "on_draw_start", "on_draw_end")
++API_AUTOMATIONS = ("actions", "services")
++AUTOMATION_ID = "automation_id"
++
++
++def _automation_key(domain: str, key: Any) -> bool:
++    return isinstance(key, str) and (
++        key.startswith("on_") or (domain == CONF_API and key in API_AUTOMATIONS)
++    )
++
++
++class SafeSet:
++    def __init__(self, includes: set[str]) -> None:
++        self.includes = includes
++        self.units: dict[Any, Any] = {}
++        self.kept: set[Any] = set()
++        self.core: set[Any] = set()
++        self.core_automations: set[str] = set()
++        self.automations: set[str] = set()
++        self.rescue: set[Any] = set()
++        self.rescue_automations: set[str] = set()
++        self.joined: set[str] = set()
++        self.declares: dict[str, Any] = {}
++
++    def in_include(self, node: Any) -> bool:
++        return bool(defined_in(node) & self.includes)
++
++    def only_include(self, node: Any) -> bool:
++        found = defined_in(node)
++        return bool(found) and found <= self.includes
++
++    def walk(
++        self, domain: str, value: Any, declared: set[str], referenced: set[str], automations: bool, nested: bool = False
++    ) -> None:
++        if isinstance(value, ID):
++            (declared if value.is_declaration else referenced).add(str(value.id))
++        elif isinstance(value, Lambda):
++            referenced.update(str(i.id) for i in value.requires_ids)
++        elif isinstance(value, dict):
++            for key, item in value.items():
++                if _automation_key(domain, key) and not automations:
++                    for entry in item if isinstance(item, list) else [item]:
++                        if isinstance(entry, dict) and self.in_include(entry):
++                            self.walk(domain, entry, declared, referenced, True, True)
++                    continue
++                self.walk(domain, item, declared, referenced, automations, True)
++        elif isinstance(value, (list, tuple)):
++            for item in value:
++                self.walk(domain, item, declared, referenced, automations, nested)
++
++    def uses_only(self, domain: str, value: Any, kept: set[Any]) -> bool:
++        declared: set[str] = set()
++        referenced: set[str] = set()
++        self.walk(domain, value, declared, referenced, True)
++        return all(self.declares.get(name) in kept for name in referenced - declared if name in self.declares)
++
++    def mark_automations(self, domain: str, value: Any, inside: bool, kept: set[Any], into: set[str],
++                         rescue: bool, top: bool = True) -> None:
++        if isinstance(value, dict):
++            if AUTOMATION_ID in value:
++                if rescue and self.in_include(value):
++                    inside = True
++                    self.rescue_automations.add(str(value[AUTOMATION_ID]))
++                elif not top or not inside:
++                    inside = self.uses_only(domain, value, kept)
++                if inside:
++                    into.add(str(value[AUTOMATION_ID]))
++            for key, item in value.items():
++                self.mark_automations(domain, item, inside and not _automation_key(domain, key), kept, into, rescue,
++                                      False)
++        elif isinstance(value, (list, tuple)):
++            for item in value:
++                self.mark_automations(domain, item, inside, kept, into, rescue, top)
++
++
++def _lvgl_parts(conf: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, Any]]]:
++    parts: list[tuple[str, Any]] = []
++    base = dict(conf)
++    for key in LVGL_LISTS:
++        for node in base.pop(key, None) or []:
++            parts.append((str(node[CONF_ID]), node))
++    for widget in base.pop(LVGL_WIDGETS, None) or []:
++        node = next(iter(widget.values()))
++        parts.append((str(node[CONF_ID]), node))
++    for layer in LVGL_LAYERS:
++        if isinstance(base.get(layer), dict):
++            layer_conf = dict(base[layer])
++            for widget in layer_conf.pop(LVGL_WIDGETS, None) or []:
++                node = next(iter(widget.values()))
++                parts.append((str(node[CONF_ID]), node))
++            base[layer] = layer_conf
++    for key in LVGL_ROOT_TRIGGERS:
++        value = base.pop(key, None)
++        for node in value if isinstance(value, list) else [value] if value else []:
++            parts.append((str(node[CONF_TRIGGER_ID]), node))
++    return base, parts
++
++
++def _manifest_loads(manifest: Any, validated_value: Any) -> list[str]:
++    loads = list(manifest.dependencies)
++    auto_load = manifest.auto_load
++    if callable(auto_load):
++        try:
++            auto_load = auto_load(validated_value) if inspect.signature(auto_load).parameters else auto_load()
++        except (KeyError, TypeError, AttributeError):
++            auto_load = []
++    loads.extend(auto_load)
++    return loads
++
++
++def _dependencies(domain: str, value: Any) -> list[str]:
++    deps = []
++    component = loader.get_component(domain)
++    if component is not None:
++        deps.extend(_manifest_loads(component, value))
++    if isinstance(value, dict) and CONF_PLATFORM in value:
++        platform = loader.get_platform(domain, str(value[CONF_PLATFORM]))
++        if platform is not None:
++            deps.extend(_manifest_loads(platform, value))
++    return [d.split(".")[0] for d in deps]
++
++
++def _per_item(domain: str) -> bool:
++    component = loader.get_component(domain)
++    return component is not None and (
++        component.multi_conf
++        or component.is_platform_component
++        or getattr(component.module, "CODEGEN_PER_ITEM", False)
++    )
++
++
++def _closure(safe: SafeSet, seeds: set[Any], references: dict[Any, set[str]]) -> set[Any]:
++    units = safe.units
++    kept = set(seeds)
++    pending = list(kept)
++    while pending:
++        unit = pending.pop()
++        needed = set()
++        for domain in _dependencies(unit[0], units[unit]):
++            needed.update(u for u in units if u[0] == domain and not isinstance(u[1], str))
++        if unit[0] in safe.joined:
++            needed.update(u for u in units if u[0] == unit[0])
++        needed.update(safe.declares[name] for name in references[unit] if name in safe.declares)
++        for other in needed - kept:
++            kept.add(other)
++            pending.append(other)
++    return kept
++
++
++def compute(config: dict[str, Any], core_components: list[str], keep_components: list[str], keep_ids: list[str],
++            includes: set[str], core_ids: list[str] | tuple[str, ...] = ()) -> SafeSet:
++    safe = SafeSet(includes)
++    units = safe.units
++    for domain, value in config.items():
++        if isinstance(value, list):
++            for index, item in enumerate(value):
++                units[(domain, index)] = item
++            if not _per_item(domain):
++                safe.joined.add(domain)
++        else:
++            units[(domain, None)] = value
++    for unit in [u for u in units if u[0] == LVGL]:
++        base, parts = _lvgl_parts(units[unit])
++        units[unit] = base
++        for part_id, node in parts:
++            units[(LVGL, part_id)] = node
++
++    declares = safe.declares
++    references: dict[Any, set[str]] = {}
++    for unit, value in units.items():
++        declared: set[str] = set()
++        referenced: set[str] = set()
++        safe.walk(unit[0], value, declared, referenced, False)
++        for name in declared:
++            declares.setdefault(name, unit)
++        references[unit] = referenced - declared
++
++    core_wanted = CORE_COMPONENTS | set(core_components)
++    core_seeds = {u for u in units if u[0] in core_wanted and not isinstance(u[1], str)}
++    for name in core_ids:
++        if name not in declares:
++            raise ValueError(name)
++        core_seeds.add(declares[name])
++    safe.core = _closure(safe, core_seeds, references)
++    wanted = RECOVERY_COMPONENTS | core_wanted | set(keep_components)
++    seeds = {u for u in units if (u[0] in wanted and not isinstance(u[1], str)) or safe.in_include(units[u])}
++    for name in keep_ids:
++        if name not in declares:
++            raise ValueError(name)
++        seeds.add(declares[name])
++    kept = _closure(safe, seeds | safe.core, references)
++    safe.kept = kept
++    rescue = {u for u in kept if safe.only_include(units[u])}
++    pending = [u for u in units if u not in rescue]
++    while pending:
++        unit = pending.pop()
++        needed = {declares[name] for name in references[unit] if name in declares}
++        for domain in _dependencies(unit[0], units[unit]):
++            needed.update(u for u in units if u[0] == domain and not isinstance(u[1], str))
++        if unit[0] in safe.joined:
++            needed.update(u for u in units if u[0] == unit[0])
++        for other in needed & rescue:
++            rescue.discard(other)
++            pending.append(other)
++    safe.rescue = rescue - safe.core
++    for unit in kept:
++        safe.mark_automations(unit[0], units[unit], True, kept, safe.automations, True)
++    for unit in safe.core:
++        safe.mark_automations(unit[0], units[unit], True, safe.core, safe.core_automations, False)
++    return safe
++
++
++def classify(safe: SafeSet, unit: Any) -> int:
++    domain, key = unit
++    if domain == "automation":
++        if key in safe.core_automations:
++            return CLASS_CORE
++        if key in safe.rescue_automations:
++            return CLASS_RESCUE
++        return CLASS_RECOVERY if key in safe.automations else CLASS_NORMAL
++    if unit in safe.rescue:
++        return CLASS_RESCUE
++    if _in(safe, unit, safe.core):
++        return CLASS_CORE
++    return CLASS_RECOVERY if _in(safe, unit, safe.kept) else CLASS_NORMAL
++
++
++def _in(safe: SafeSet, unit: Any, kept: set[Any]) -> bool:
++    domain, key = unit
++    if unit in kept:
++        return True
++    if key is None:
++        if (domain, None) in safe.units:
++            return False
++        component = loader.get_component(domain)
++        return any(u[0] == domain for u in kept) or (component is not None and component.is_platform_component)
++    return False
++
++
++def is_safe(safe: SafeSet, unit: Any) -> bool:
++    return classify(safe, unit) != CLASS_NORMAL

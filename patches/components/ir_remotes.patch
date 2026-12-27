@@ -1,0 +1,21 @@
+diff --git a/esphome/components/ir_remotes/ir_remotes.cpp b/esphome/components/ir_remotes/ir_remotes.cpp
+index 5c8f3f9afdb21a527aab4609f3ad339c2cb6a4c9..6d37ab8e45f5d704c6fa6153298995cbbd5b333b 100644
+--- a/esphome/components/ir_remotes/ir_remotes.cpp
++++ b/esphome/components/ir_remotes/ir_remotes.cpp
+@@ -275,6 +275,16 @@ void IRRemotes::setup() {
+ 
+ bool IRRemotes::teardown() {
+   this->stopping_ = true;
++  if (!package_stopping)
++    return true;
++  if (this->busy_)
++    return false;
++  this->release_buffer_();
++  if (this->state_ != nullptr) {
++    this->state_->~State();
++    RAMAllocator<State>(RAMAllocator<State>::ALLOC_EXTERNAL).deallocate(this->state_, 1);
++    this->state_ = nullptr;
++  }
+   return true;
+ }
+ 

@@ -1,0 +1,12 @@
+diff --git a/esphome/components/firmware_update/__init__.py b/esphome/components/firmware_update/__init__.py
+index 779035958f5505da20c1f45057b040602e5d5ea0..806252f319b1c7701f936c39fa84bf02b62f89d6 100644
+--- a/esphome/components/firmware_update/__init__.py
++++ b/esphome/components/firmware_update/__init__.py
+@@ -4,6 +4,7 @@ from esphome.components.ota import (
+     BASE_OTA_SCHEMA,
+     OTAComponent,
+     ota_to_code,
++    package_triggers_to_code,
+ )
+ import esphome.config_validation as cv
+ from esphome.const import CONF_ID, CONF_PATH

@@ -1,0 +1,1078 @@
+diff --git a/esphome/components/web_server/__init__.py b/esphome/components/web_server/__init__.py
+index 8c7226758534635b581857fffbd545ce342cf141..db77ab7b711afde9a572a8bfdb51dc517e5a6e46 100644
+--- a/esphome/components/web_server/__init__.py
++++ b/esphome/components/web_server/__init__.py
+@@ -64,10 +64,14 @@ _LOGGER = logging.getLogger(__name__)
+ 
+ 
+ DOMAIN = "web_server"
++PACKAGE_CORE_DEFINES = ("USE_JSON_ARENA",)
+ 
+ ADDITIONS = (
+     "web_file_api",
+     "web_file_browser",
++    "web_packages",
++    "web_publishing",
++    "web_settings",
+ )
+ 
+ AUTH_TYPE_BASIC = "basic"
+@@ -96,6 +100,7 @@ CONF_VARIANT = "variant"
+ CONF_ASSET_SOURCE = "asset_source"
+ CONF_ASSET_PATH = "asset_path"
+ CONF_TEXT_FILE_FORMATS = "text_file_formats"
++CONF_PUBLISH_ALL_ENTITIES = "publish_all_entities"
+ CONF_TLS_CERTIFICATE = "tls_certificate"
+ CONF_TLS_PORT = "tls_port"
+ CONF_TLS_MAX_SESSIONS = "tls_max_sessions"
+@@ -129,7 +134,7 @@ DEFAULT_PORT = 80
+ 
+ def AUTO_LOAD() -> list[str]:
+     # No config parameter: a dynamic auto-load would satisfy ota.web_server's dependency too late
+-    auto_load = ["json", "web_server_base"]
++    auto_load = ["json", "web_server_base", "api_core"]
+     raw = CORE.raw_config or {}
+     # The AP mode DNS server needs socket; CORE.raw_config already has a wifi block from a package
+     wifi = raw.get(CONF_WIFI)
+@@ -152,11 +157,16 @@ def _legacy_additions(raw: dict[str, Any]) -> list[str]:
+     web_server = raw.get(DOMAIN)
+     if not isinstance(web_server, dict):
+         web_server = {}
++    version_3 = str(web_server.get(CONF_VERSION, 2)) == "3"
+     wanted = []
+     if CONF_FILE_API in web_server or CONF_FILE_BROWSER in web_server:
+         wanted.append("web_file_api")
+     if CONF_FILE_BROWSER in web_server:
+         wanted.append("web_file_browser")
++    if version_3 and "package_manager" in raw:
++        wanted.append("web_packages")
++    if version_3 and CORE.is_esp32:
++        wanted.append("web_publishing")
+     return [name for name in wanted if name not in raw]
+ 
+ 
+@@ -168,6 +178,7 @@ web_server_ns = cg.esphome_ns.namespace("web_server")
+ WebServer = web_server_ns.class_("WebServer", cg.Component)
+ 
+ WebServerRawApi = web_server_ns.class_("WebServerRawApi", cg.Component)
++WebServerCommandApi = web_server_ns.class_("WebServerCommandApi", cg.Component)
+ WebScriptTab = web_server_ns.class_("WebScriptTab", cg.Component)
+ 
+ sorting_groups = {}
+@@ -410,6 +421,7 @@ CONFIG_SCHEMA = cv.All(
+             cv.Optional(CONF_INCLUDE_INTERNAL, default=False): cv.boolean,
+             cv.Optional(CONF_OTA): cv.boolean,
+             cv.Optional(CONF_LOG, default=True): cv.boolean,
++            cv.Optional(CONF_PUBLISH_ALL_ENTITIES, default=True): cv.boolean,
+             cv.Optional(CONF_TLS_CERTIFICATE, default=""): cv.All(_cert_name, cv.Length(max=31)),
+             cv.Optional(CONF_TLS_PORT, default=443): cv.port,
+             cv.Optional(CONF_TLS_MAX_SESSIONS, default=TLS_SESSIONS_MAX): cv.int_range(
+@@ -789,7 +801,15 @@ async def to_code(config: ConfigType) -> None:
+ 
+     var = await cg.new_component(config, paren)
+ 
+-    CORE.register_controller(var)
++    from esphome.components.package_manager.build import package_pass
++
++    if package_pass():
++        cg.add(cg.MockObj("esphome::ControllerRegistry", "::").add_runtime_controller(var))
++        cg.add_define("USE_WEBSERVER_MDNS_RUNTIME")
++    else:
++        CORE.register_controller(var)
++    if package_pass() or not config[CONF_PUBLISH_ALL_ENTITIES]:
++        cg.add(var.set_publish_all_entities(config[CONF_PUBLISH_ALL_ENTITIES]))
+     if config[CONF_LOG]:
+         from esphome.components.logger import request_log_listener
+ 
+@@ -798,7 +818,7 @@ async def to_code(config: ConfigType) -> None:
+         cg.add(var.set_expose_log(False))
+ 
+     port = config[CONF_PORT]
+-    cg.add(paren.set_port(port))
++    cg.add(var.set_port(port))
+     cg.add_define("USE_WEBSERVER")
+     cg.add_define("USE_WEBSERVER_PORT", port)
+     if CORE.is_esp32 or CORE.is_libretiny:
+@@ -866,7 +886,10 @@ async def to_code(config: ConfigType) -> None:
+         is_digest = auth.get(CONF_TYPE) == AUTH_TYPE_DIGEST
+         if is_digest:
+             cg.add_define("USE_WEBSERVER_AUTH_DIGEST")
+-        if is_digest or CORE.is_esp32:
++        if CORE.is_esp32:
++            cg.add(var.set_auth_username(auth[CONF_USERNAME]))
++            cg.add(var.set_auth_password(auth[CONF_PASSWORD]))
++        elif is_digest:
+             cg.add(paren.set_auth_username(auth[CONF_USERNAME]))
+             cg.add(paren.set_auth_password(auth[CONF_PASSWORD]))
+         else:
+@@ -945,6 +968,14 @@ async def to_code(config: ConfigType) -> None:
+         if device_id := raw_api_config.get(CONF_DEVICE_ID):
+             cg.add(raw_var.set_scoped_device(await cg.get_variable(device_id)))
+ 
++    if CORE.is_esp32:
++        cg.add_define("USE_WEBSERVER_COMMAND_API")
++        cmd_id = ID(f"{var}_command_api", is_declaration=True, type=WebServerCommandApi)
++        CORE.component_ids.add(str(cmd_id))
++        cmd_var = cg.new_Pvariable(cmd_id)
++        await cg.register_component(cmd_var, {})
++        cg.add(cmd_var.set_web_server_base(paren))
++
+ 
+ def FILTER_SOURCE_FILES() -> list[str]:
+     """Filter out the server on host."""
+diff --git a/esphome/components/web_server/command_api.cpp b/esphome/components/web_server/command_api.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..84802d329317c1cba20af6319a82c906ff66c05e
+--- /dev/null
++++ b/esphome/components/web_server/command_api.cpp
+@@ -0,0 +1,212 @@
++#include "command_api.h"
++
++#if defined(USE_WEBSERVER_COMMAND_API) && defined(USE_ESP_IDF)
++
++#include "esphome/components/json/json_util.h"
++#include "esphome/core/commands.h"
++#include "esphome/core/helpers.h"
++
++#include <cstring>
++
++namespace esphome::web_server {
++
++static const char *const LIST_URL = "/commands";
++static const char *const CALL_PREFIX = "/command/";
++static const char *const JSON_TYPE = "application/json";
++static const char *const NO_MEMORY = "{\"success\":false,\"error\":\"no memory\",\"data\":null}";
++static const char *const NO_NAME = "{\"success\":false,\"error\":\"no command name\",\"data\":null}";
++static const char *const NO_BODY =
++    "{\"success\":false,\"error\":\"arguments need a JSON body with Content-Type application/json\",\"data\":null}";
++
++static char *json_buffer(size_t size) {
++  return RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(size + 1);
++}
++
++static void json_free(char *json) {
++  if (json != nullptr)
++    RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(json, 0);
++}
++
++static char *answer_json(bool success, const char *error, const uint8_t *data, size_t length) {
++  if (error == nullptr)
++    error = "";
++  const size_t size = CommandRegistry::envelope_size(error, length);
++  char *json = json_buffer(size);
++  if (json == nullptr)
++    return nullptr;
++  CommandRegistry::envelope(json, size + 1, success, error, data, length);
++  return json;
++}
++
++void WebServerCommandApi::setup() { this->base_->add_handler(this); }
++
++bool WebServerCommandApi::teardown() {
++  if (callback_change_begin == nullptr)
++    return true;
++  this->base_->remove_handler(this);
++  for (Call *call = this->calls_.exchange(nullptr); call != nullptr;) {
++    Call *next = call->next;
++    this->done_(call, answer_json(false, "stopped", nullptr, 0));
++    call = next;
++  }
++  while (this->running_ != nullptr) {
++    const CommandHooks *hooks = command_hooks;
++    if (hooks != nullptr)
++      hooks->drop(this->running_);
++    this->done_(this->running_, answer_json(false, "stopped", nullptr, 0));
++  }
++  return !this->base_->handler_busy(this);
++}
++
++bool WebServerCommandApi::canHandle(AsyncWebServerRequest *request) const {
++  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
++  StringRef url = request->url_to(url_buf);
++  const auto method = request->method();
++  if (method == HTTP_GET)
++    return url == LIST_URL;
++  return method == HTTP_POST && strncmp(url.c_str(), CALL_PREFIX, strlen(CALL_PREFIX)) == 0;
++}
++
++WebServerCommandApi::Body *WebServerCommandApi::body_of_(const AsyncWebServerRequest *request) {
++  for (Body &body : this->bodies_) {
++    if (body.request.load() == request)
++      return &body;
++  }
++  return nullptr;
++}
++
++void WebServerCommandApi::free_body_(const AsyncWebServerRequest *request) {
++  Body *body = this->body_of_(request);
++  if (body == nullptr)
++    return;
++  if (body->data != nullptr)
++    RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(body->data, body->size);
++  body->data = nullptr;
++  body->size = 0;
++  body->filled = 0;
++  body->request.store(nullptr);
++}
++
++void WebServerCommandApi::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
++                                     size_t total) {
++  if (index == 0) {
++    for (Body &body : this->bodies_) {
++      const AsyncWebServerRequest *empty = nullptr;
++      if (!body.request.compare_exchange_strong(empty, request))
++        continue;
++      body.data = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(total);
++      body.size = total;
++      request->onDisconnect([this, request]() { this->free_body_(request); });
++      break;
++    }
++  }
++  Body *body = this->body_of_(request);
++  if (body == nullptr || body->data == nullptr || index != body->filled || index > body->size ||
++      len > body->size - index)
++    return;
++  memcpy(body->data + index, data, len);
++  body->filled = index + len;
++}
++
++void WebServerCommandApi::handleRequest(AsyncWebServerRequest *request) {
++  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
++  StringRef url = request->url_to(url_buf);
++  const bool list = request->method() == HTTP_GET;
++  const char *name = list ? nullptr : url.c_str() + strlen(CALL_PREFIX);
++  const size_t length = list ? 0 : request->contentLength();
++  if (!list && name[0] == '\0') {
++    request->send(404, JSON_TYPE, NO_NAME);
++    return;
++  }
++  const Body *body = this->body_of_(request);
++  const bool whole = body != nullptr && body->data != nullptr && body->size == length && body->filled == length;
++  if (length != 0 && !whole) {
++    const bool no_memory = body != nullptr && body->data == nullptr && body->size == length;
++    request->send(no_memory ? 500 : 400, JSON_TYPE, no_memory ? NO_MEMORY : NO_BODY);
++    return;
++  }
++
++  Call call;
++  call.api = this;
++  call.waiter = xTaskGetCurrentTaskHandle();
++  call.name = name;
++  call.args = length != 0 ? body->data : nullptr;
++  call.length = length;
++  call.json = nullptr;
++  call.done.store(false);
++  call.next = this->calls_.load();
++  while (!this->calls_.compare_exchange_weak(call.next, &call)) {
++  }
++  this->defer([this]() { this->start_(); });
++  do {
++    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++  } while (!call.done.load());
++
++  this->free_body_(request);
++  if (call.json == nullptr) {
++    request->send(500, JSON_TYPE, NO_MEMORY);
++    return;
++  }
++  request->send(200, JSON_TYPE, call.json);
++  json_free(call.json);
++}
++
++void WebServerCommandApi::start_() {
++  for (Call *call = this->calls_.exchange(nullptr); call != nullptr;) {
++    Call *next = call->next;
++    const CommandHooks *hooks = command_hooks;
++    if (call->name == nullptr) {
++      this->done_(call, list_());
++    } else if (hooks == nullptr) {
++      this->done_(call, answer_json(false, "no commands", nullptr, 0));
++    } else {
++      call->next = this->running_;
++      this->running_ = call;
++      hooks->call(call->name, call->args, call->length, &WebServerCommandApi::answer_, call);
++    }
++    call = next;
++  }
++}
++
++char *WebServerCommandApi::list_() {
++  json::JsonBuilder builder;
++  JsonObject root = builder.root();
++  JsonArray names = root["commands"].to<JsonArray>();
++  const CommandHooks *hooks = command_hooks;
++  const uint16_t count = hooks != nullptr ? hooks->count() : 0;
++  for (uint16_t i = 0; i < count; i++) {
++    char name[NAME_SIZE];
++    if (hooks->name(i, name, sizeof(name)) != 0)
++      names.add(static_cast<char *>(name));
++  }
++  const auto text = builder.serialize();
++  char *json = json_buffer(text.size());
++  if (json != nullptr) {
++    memcpy(json, text.data(), text.size());
++    json[text.size()] = '\0';
++  }
++  return json;
++}
++
++void WebServerCommandApi::answer_(void *context, bool success, const char *error, const uint8_t *data,
++                                  size_t length) {
++  auto *call = static_cast<Call *>(context);
++  call->api->done_(call, answer_json(success, error, data, length));
++}
++
++void WebServerCommandApi::done_(Call *call, char *json) {
++  for (Call **link = &this->running_; *link != nullptr; link = &(*link)->next) {
++    if (*link == call) {
++      *link = call->next;
++      break;
++    }
++  }
++  call->json = json;
++  const TaskHandle_t waiter = call->waiter;
++  call->done.store(true);
++  xTaskNotifyGive(waiter);
++}
++
++}
++
++#endif
+diff --git a/esphome/components/web_server/command_api.h b/esphome/components/web_server/command_api.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f8d6ae2dea4632de7b620aed64298698935cc5d
+--- /dev/null
++++ b/esphome/components/web_server/command_api.h
+@@ -0,0 +1,67 @@
++#pragma once
++
++#include "esphome/core/defines.h"
++
++#if defined(USE_WEBSERVER_COMMAND_API) && defined(USE_ESP_IDF)
++
++#include "esphome/components/web_server_base/web_server_base.h"
++#include "esphome/core/component.h"
++
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++
++#include <atomic>
++
++namespace esphome::web_server {
++
++class WebServerCommandApi : public Component, public AsyncWebHandler {
++ public:
++  void setup() override;
++  bool teardown() override;
++  float get_setup_priority() const override { return setup_priority::LATE; }
++
++  void set_web_server_base(web_server_base::WebServerBase *base) { this->base_ = base; }
++
++  bool canHandle(AsyncWebServerRequest *request) const override;
++  void handleRequest(AsyncWebServerRequest *request) override;
++  void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override;
++  bool isRequestHandlerTrivial() const override { return false; }
++
++ protected:
++  static constexpr size_t NAME_SIZE = 64;
++
++  struct Call {
++    WebServerCommandApi *api;
++    TaskHandle_t waiter;
++    const char *name;
++    const char *args;
++    size_t length;
++    char *json;
++    std::atomic<bool> done;
++    Call *next;
++  };
++  struct Body {
++    std::atomic<const AsyncWebServerRequest *> request{nullptr};
++    char *data{nullptr};
++    size_t size{0};
++    size_t filled{0};
++  };
++
++  static void answer_(void *context, bool success, const char *error, const uint8_t *data, size_t length);
++  void start_();
++  static char *list_();
++  void done_(Call *call, char *json);
++  Body *body_of_(const AsyncWebServerRequest *request);
++  void free_body_(const AsyncWebServerRequest *request);
++
++  web_server_base::WebServerBase *base_{nullptr};
++  std::atomic<Call *> calls_{nullptr};
++  // Main loop: the started calls
++  Call *running_{nullptr};
++  // One for the HTTP task, one for the HTTPS task
++  Body bodies_[2];
++};
++
++}
++
++#endif
+diff --git a/esphome/components/web_server/event_source.cpp b/esphome/components/web_server/event_source.cpp
+index da01c61614f5a54362f01bf1e22e6de7e7ffb878..7278737cd3960fe823614ee15db486ed8b894cc0 100644
+--- a/esphome/components/web_server/event_source.cpp
++++ b/esphome/components/web_server/event_source.cpp
+@@ -88,11 +88,22 @@ bool AsyncEventSource::loop() {
+   return this->sessions_ != nullptr || this->pending_sessions_.load(std::memory_order_acquire) != nullptr;
+ }
+ 
++bool AsyncEventSource::close_all() {
++  for (auto *ses = this->sessions_; ses != nullptr; ses = ses->next_)
++    ses->close();
++  return this->loop();
++}
++
+ void AsyncEventSource::relist() {
+   for (auto *ses = this->sessions_; ses != nullptr; ses = ses->next_)
+     ses->relist_();
+ }
+ 
++void AsyncEventSource::forget(void *source) {
++  for (auto *ses = this->sessions_; ses != nullptr; ses = ses->next_)
++    ses->forget_(source);
++}
++
+ void AsyncEventSource::adopt_pending_sessions_main_loop_() {
+   AsyncEventSourceResponse *incoming = this->take_pending_();
+   while (incoming != nullptr) {
+@@ -167,6 +178,13 @@ void AsyncEventSourceResponse::start_session_main_loop_() {
+ }
+ 
+ void AsyncEventSourceResponse::relist_() { this->entities_iterator_.begin(this->web_server_->include_internal_); }
++
++void AsyncEventSourceResponse::forget_(void *source) {
++  for (size_t i = this->deferred_queue_.size(); i-- > 0;) {
++    if (this->deferred_queue_[i].source_ == source)
++      this->deferred_queue_.erase(this->deferred_queue_.begin() + i);
++  }
++}
+ // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+ 
+ // helper for allowing only unique entries in the queue
+diff --git a/esphome/components/web_server/event_source.h b/esphome/components/web_server/event_source.h
+index d43226ade4c39027cf9cbe33a59d15ad7519d5fb..5b64f9c591fc1ba93927af9513d2d09c09422a9b 100644
+--- a/esphome/components/web_server/event_source.h
++++ b/esphome/components/web_server/event_source.h
+@@ -68,6 +68,7 @@ class AsyncEventSourceResponse : public web_server_base::AsyncStreamResponse {
+   void deq_push_back_with_dedup_(void *source, message_generator_t *message_generator);
+   void process_deferred_queue_();
+   void relist_();
++  void forget_(void *source);
+   // Not re-entered from a log line and the session is alive after pushing the tail
+   bool drain_if_idle_();
+   // Push what is left of the chunk in tail_ to the socket
+@@ -152,8 +153,10 @@ class AsyncEventSource {
+   void deferrable_send_state(void *source, message_generator_t *message_generator);
+   /// Returns true if there are sessions remaining (including pending cleanup).
+   bool loop();
++  bool close_all();
+   bool empty() const { return this->sessions_ == nullptr; }
+   void relist();
++  void forget(void *source);
+ 
+  protected:
+   // Cold path: move sessions from the pending list into sessions_ and greet each one.
+diff --git a/esphome/components/web_server/list_entities.h b/esphome/components/web_server/list_entities.h
+index 46c0730db4e5b87b3d846f9f007b2cf5b5e55196..73f3827608d8570f289171f82984496ba7fff8ff 100644
+--- a/esphome/components/web_server/list_entities.h
++++ b/esphome/components/web_server/list_entities.h
+@@ -4,7 +4,7 @@
+ #if defined(USE_WEBSERVER) && (defined(USE_ESP32) || defined(USE_ARDUINO))
+ #include "esphome/core/component.h"
+ #include "esphome/core/component_iterator.h"
+-#include "esphome/core/entity_base.h"
++#include "esphome/components/api_core/entity_settings.h"
+ namespace esphome::json {
+ class JsonBuilder;
+ }  // namespace esphome::json
+@@ -34,7 +34,7 @@ class ListEntitiesIterator final : public ComponentIterator {
+   // Same type as message_generator_t, which this header cannot include
+   void send_all_(void *source, void (*generator)(WebServer *, void *, json::JsonBuilder &));
+   template<typename T> void send_entity_(T *obj, void (*generator)(WebServer *, void *, json::JsonBuilder &)) {
+-    if (this->listed_(obj))
++    if ((global_entity_settings.off(obj) & ENTITY_WEB_OFF) == 0 && this->listed_(obj))
+       this->send_all_(obj, generator);
+   }
+   bool listed_(const EntityBase *entity) const;
+diff --git a/esphome/components/web_server/ota/ota_web_server.cpp b/esphome/components/web_server/ota/ota_web_server.cpp
+index 92b0296af236510fc21f0e4bd6c7c53e5a285aca..c9278e7cc7fa05479a66cf9d1b6725dfe9acf763 100644
+--- a/esphome/components/web_server/ota/ota_web_server.cpp
++++ b/esphome/components/web_server/ota/ota_web_server.cpp
+@@ -249,6 +249,20 @@ void WebServerOTAComponent::setup() {
+   base->add_handler(this);
+ }
+ 
++#ifdef USE_ESP32
++bool WebServerOTAComponent::teardown() {
++  auto *base = web_server_base::global_web_server_base;
++  if (base == nullptr || callback_change_begin == nullptr)
++    return true;
++  base->remove_handler(this);
++  if (base->handler_busy(this))
++    return false;
++  if (this->ota_backend_)
++    this->abort_session_();
++  return true;
++}
++#endif
++
+ void WebServerOTAComponent::dump_config() { ESP_LOGCONFIG(TAG, "Web Server OTA"); }
+ 
+ }  // namespace esphome::web_server
+diff --git a/esphome/components/web_server/ota/ota_web_server.h b/esphome/components/web_server/ota/ota_web_server.h
+index 42cfa748e0977c3a51e192bf8b9851a60c85f0b0..e1a8c0be3d450b89d1dd740ae85e6539b5ce65b8 100644
+--- a/esphome/components/web_server/ota/ota_web_server.h
++++ b/esphome/components/web_server/ota/ota_web_server.h
+@@ -12,6 +12,9 @@ namespace esphome::web_server {
+ class WebServerOTAComponent final : public AsyncWebHandler, public ota::OTAComponent {
+  public:
+   void setup() override;
++#ifdef USE_ESP32
++  bool teardown() override;
++#endif
+   void dump_config() override;
+   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+ 
+diff --git a/esphome/components/web_server/raw_api.cpp b/esphome/components/web_server/raw_api.cpp
+index 5c5e743e2fbee99cb3d88dd11f52ca47975af4ea..4a2c99e7e9d6dc162d69775bb2270fc870a6a184 100644
+--- a/esphome/components/web_server/raw_api.cpp
++++ b/esphome/components/web_server/raw_api.cpp
+@@ -23,6 +23,16 @@ static constexpr size_t RAW_API_CHUNK = 1024;
+ 
+ void WebServerRawApi::setup() { this->base_->add_handler(this); }
+ 
++bool WebServerRawApi::teardown() {
++  if (callback_change_begin == nullptr)
++    return true;
++  this->base_->remove_handler(this);
++  this->run_loop_ops_();
++  if (this->rebooting_)
++    return true;
++  return !this->base_->handler_busy(this) && this->pending_jobs_ == 0;
++}
++
+ void WebServerRawApi::dump_config() {
+   ESP_LOGCONFIG(TAG,
+                 "Raw API:\n"
+@@ -361,11 +371,13 @@ void WebServerRawApi::submit_and_answer_(
+     err = submit(&job, [this, job_slot](storage::StorageError result) {
+       this->cache_job_result_(*job_slot, result);
+       delete job_slot;  // NOLINT(cppcoreguidelines-owning-memory)
++      this->pending_jobs_--;
+     });
+     if (err != storage::StorageError::STORAGE_ERROR_OK) {
+       delete job_slot;  // NOLINT(cppcoreguidelines-owning-memory) -- callback will not fire
+     } else {
+       *job_slot = job;
++      this->pending_jobs_++;
+     }
+   });
+   if (!present) {
+diff --git a/esphome/components/web_server/raw_api.h b/esphome/components/web_server/raw_api.h
+index 13548b70e4a095869ecc8b6af33e072ecb8d585c..b11bccbb806bee5718440b0917bd2bd5457f9ccf 100644
+--- a/esphome/components/web_server/raw_api.h
++++ b/esphome/components/web_server/raw_api.h
+@@ -44,6 +44,8 @@ namespace esphome::web_server {
+ class WebServerRawApi : public Component, public AsyncWebHandler {
+  public:
+   void setup() override;
++  bool teardown() override;
++  void on_safe_shutdown() override { this->rebooting_ = true; }
+   void dump_config() override;
+   float get_setup_priority() const override { return setup_priority::LATE; }
+ 
+@@ -97,6 +99,8 @@ class WebServerRawApi : public Component, public AsyncWebHandler {
+   web_server_base::WebServerBase *base_{nullptr};
+   storage::RawStorage *scoped_device_{nullptr};
+   bool enable_write_{false};
++  uint8_t pending_jobs_{0};
++  bool rebooting_{false};
+   struct LoopOp {
+     std::function<void()> *op;
+     TaskHandle_t waiter;
+diff --git a/esphome/components/web_server/web_server.cpp b/esphome/components/web_server/web_server.cpp
+index 9851682fe61d05ddf509fdd2319cd36dcaab0cd9..7b8a6be4b1ab2ea97c2176b44efe32ff8c685611 100644
+--- a/esphome/components/web_server/web_server.cpp
++++ b/esphome/components/web_server/web_server.cpp
+@@ -27,6 +27,9 @@
+ #ifdef USE_LOGGER
+ #include "esphome/components/logger/logger.h"
+ #endif
++#if defined(USE_WEBSERVER_MDNS_RUNTIME) && defined(USE_MDNS) && defined(USE_WEBSERVER_PORT)
++#include "esphome/components/mdns/mdns_runtime.h"
++#endif
+ #ifdef USE_WEBSERVER_CERT_STORE
+ #include "esphome/components/cert_store/cert_store.h"
+ #endif
+@@ -194,6 +197,8 @@ EntityMatchResult UrlMatch::match_entity(EntityBase *entity) const {
+   // Internal entities are unreachable by URL unless include_internal is set, as with the native API and MQTT.
+   if (!this->include_internal && entity->is_internal())
+     return result;
++  if ((global_entity_settings.off(entity) & ENTITY_WEB_OFF) != 0)
++    return result;
+ 
+ #ifdef USE_DEVICES
+   Device *entity_device = entity->get_device();
+@@ -256,7 +261,31 @@ json::SerializationBuffer<> WebServer::get_config_json() {
+ }
+ 
+ void WebServer::setup() {
++  global_entity_settings.sign_on(ENTITY_WEB_OFF, this->publish_all_entities_);
+   this->base_->init();
++  note_registration(
++      [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->release(); }, this->base_,
++      this, nullptr);
++  webserver_port_hook = []() -> uint16_t { return USE_WEBSERVER_PORT; };
++  note_registration([](void *, void *, void *) { webserver_port_hook = nullptr; }, this, this, nullptr);
++#if defined(USE_ESP32) && defined(USE_WEBSERVER_AUTH)
++  note_registration(
++      [](void *base, void *, void *) { static_cast<web_server_base::WebServerBase *>(base)->clear_auth(); },
++      this->base_, this, nullptr);
++#endif
++#if defined(USE_WEBSERVER_MDNS_RUNTIME) && defined(USE_MDNS) && defined(USE_WEBSERVER_PORT)
++  if (mdns::add_runtime_service("_http", "_tcp", USE_WEBSERVER_PORT, nullptr, 0)) {
++    note_registration([](void *, void *, void *) { mdns::remove_runtime_service("_http", "_tcp"); }, this, this,
++                      nullptr);
++  }
++#endif
++#ifdef USE_ESP32
++  App.add_on_entities_changed_callback([this]() { this->defer("relist", [this]() { this->events_.relist(); }); });
++  App.add_on_entity_event_callback([this](const char *, EntityBase *entity, bool added) {
++    if (!added)
++      this->events_.forget(entity);
++  });
++#endif
+ 
+ #ifdef USE_LOGGER
+   if (logger::global_logger != nullptr && this->expose_log_) {
+@@ -264,6 +293,10 @@ void WebServer::setup() {
+   }
+ #endif
+ 
++#ifdef USE_WEBSERVER_SORTING
++  global_entity_settings.set_config_group(&WebServer::config_group_, this);
++#endif
++
+   this->base_->add_handler(this);
+ #ifdef USE_WEBSERVER_CAPTIVE
+   // Not-found fallback (outside the auth middleware): the OS captive portal probes hit
+@@ -271,7 +304,11 @@ void WebServer::setup() {
+   this->base_->get_server()->onNotFound([this](AsyncWebServerRequest *request) { this->handle_not_found_(request); });
+ #endif
+ #ifdef USE_ESP32
+-  this->defer([this]() { this->tls_start_(); });
++  if (App.packages_loaded()) {
++    this->tls_start_();
++  } else {
++    App.add_on_packages_loaded_callback([this]() { this->tls_start_(); });
++  }
+ #endif
+ }
+ 
+@@ -290,7 +327,7 @@ void WebServer::set_tls_certificate(const char *name) {
+ 
+ void WebServer::tls_start_() {
+ #ifdef USE_WEBSERVER_CERT_STORE
+-  if (this->cert_store_ == nullptr || this->tls_reading_)
++  if (this->cert_store_ == nullptr || this->tls_stopping_ || this->tls_reading_)
+     return;
+   if (this->tls_name_[0] == '\0') {
+     ESP_LOGE(TAG, "HTTPS: no certificate chosen");
+@@ -320,6 +357,11 @@ void WebServer::tls_read_(bool key) {
+ 
+ void WebServer::tls_loaded_(bool key, bool ok, bool busy, char *pem, size_t len) {
+   this->tls_reading_ = false;
++  if (this->tls_stopping_) {
++    cert_store::CertStore::free_pem(pem);
++    this->tls_release_();
++    return;
++  }
+   if (busy) {
+     cert_store::CertStore::free_pem(pem);
+     this->cert_store_->when_idle(this, [this, key]() { this->tls_read_(key); });
+@@ -370,6 +412,44 @@ void WebServer::loop() {
+     this->disable_loop();
+ }
+ 
++#ifdef USE_ESP32
++bool WebServer::teardown() {
++#ifdef USE_WEBSERVER_CAPTIVE
++  if (global_web_server == this)
++    global_web_server = nullptr;
++#endif
++  if (callback_change_begin == nullptr)
++    return true;
++  this->tls_stopping_ = true;
++#ifdef USE_WEBSERVER_CERT_STORE
++  if (this->cert_store_ != nullptr)
++    this->cert_store_->cancel_idle(this);
++  if (this->tls_reading_ && package_stopping)
++    return false;
++#endif
++  this->tls_release_();
++  this->base_->remove_handler(this);
++#ifdef USE_WEBSERVER_TABS
++  this->serve_tab_request_();
++#endif
++  bool busy = this->base_->handler_busy(this);
++#ifdef USE_WEBSERVER_CAPTIVE
++  if (AsyncWebServer *server = this->base_->get_server(); server != nullptr) {
++    server->clear_not_found();
++    busy = busy || server->not_found_in_use();
++  }
++#endif
++  if (this->events_.close_all())
++    busy = true;
++  if (busy)
++    return false;
++  // After the event streams: a stopping server no longer runs their queued close
++  if (AsyncWebServer *server = this->base_->get_server(); server != nullptr && !server->stop_tls())
++    return false;
++  return this->base_->stop_server();
++}
++#endif
++
+ #ifdef USE_WEBSERVER_CAPTIVE
+ static network::IPAddress soft_ap_ip() {
+ #ifdef USE_ESP32
+@@ -436,7 +516,7 @@ void WebServer::dump_config() {
+                 "  Address: %s:%u",
+                 network::get_use_address_to(addr_buf), this->base_->get_port());
+ }
+-float WebServer::get_setup_priority() const { return setup_priority::WIFI - 1.0f; }
++float WebServer::get_setup_priority() const { return setup_priority::LATE - 1.0f; }
+ 
+ #ifdef USE_WEBSERVER_LOCAL
+ void WebServer::handle_index_request(AsyncWebServerRequest *request) {
+@@ -611,7 +691,8 @@ static void set_json_icon_state_value(JsonObject root, EntityBase *obj, ProgmemS
+ }
+ 
+ void WebServer::send_state_event_(void *source, const EntityBase *entity, message_generator_t *generator) {
+-  if ((!entity->is_internal() || this->include_internal_) && this->lists_entity(entity))
++  if ((!entity->is_internal() || this->include_internal_) &&
++      (global_entity_settings.off(entity) & ENTITY_WEB_OFF) == 0 && this->lists_entity(entity))
+     this->events_.deferrable_send_state(source, generator);
+ }
+ 
+@@ -2451,9 +2532,8 @@ void WebServer::handleRequest(AsyncWebServerRequest *request) {
+ bool WebServer::isRequestHandlerTrivial() const { return false; }
+ 
+ void WebServer::add_sorting_info_(JsonObject &root, EntityBase *entity) {
++  root[ESPHOME_F("sorting_group")] = global_entity_settings.group_of(entity);
+ #ifdef USE_WEBSERVER_SORTING
+-  if (const char *group = config_group_(this, entity); group != nullptr)
+-    root[ESPHOME_F("sorting_group")] = group;
+   const auto found = this->sorting_entities_.find(entity);
+   if (found != this->sorting_entities_.end())
+     root[ESPHOME_F("sorting_weight")] = found->second.weight;
+@@ -2461,7 +2541,6 @@ void WebServer::add_sorting_info_(JsonObject &root, EntityBase *entity) {
+ }
+ 
+ bool WebServer::send_sorting_groups(GroupSend send, void *session) {
+-#ifdef USE_WEBSERVER_SORTING
+   const auto announce = [send, session](const char *name, float weight) {
+     json::JsonBuilder builder;
+     JsonObject root = builder.root();
+@@ -2470,17 +2549,45 @@ bool WebServer::send_sorting_groups(GroupSend send, void *session) {
+     auto message = builder.serialize();
+     return send(session, message.c_str(), message.size());
+   };
++  const EntitySettings &settings = global_entity_settings;
++#ifdef USE_WEBSERVER_SORTING
+   for (auto &group : this->sorting_groups_) {
+     if (!announce(group.second.name.c_str(), group.second.weight))
+       return false;
+   }
+ #endif
+-  return true;
++  const uint8_t users = settings.group_count();
++  for (uint8_t i = 0; i < users; i++) {
++    if (!announce(settings.group_name(i), i))
++      return false;
++  }
++  RAMAllocator<const char *> allocator;
++  const char **names = allocator.allocate(EntitySettings::DEFAULT_GROUPS_MAX);
++  if (names == nullptr)
++    return true;
++  const uint8_t used = settings.default_groups(names, EntitySettings::DEFAULT_GROUPS_MAX, ENTITY_WEB_OFF);
++  bool sent = true;
++  for (uint8_t i = 0; i < used && sent; i++) {
++    bool configured = false;
++#ifdef USE_WEBSERVER_SORTING
++    for (auto &group : this->sorting_groups_)
++      configured = configured || group.second.name == names[i];
++#endif
++    if (!configured)
++      sent = announce(names[i], static_cast<float>(users) + i);
++  }
++  allocator.deallocate(names, EntitySettings::DEFAULT_GROUPS_MAX);
++  return sent;
+ }
+ 
+ #ifdef USE_WEBSERVER_SORTING
+ void WebServer::add_entity_config(EntityBase *entity, float weight, uint64_t group) {
+   this->sorting_entities_[entity] = SortingComponents{weight, group};
++  note_registration(&WebServer::remove_entity_config_, this, entity, nullptr);
++}
++
++void WebServer::remove_entity_config_(void *server, void *entity, void *unused) {
++  static_cast<WebServer *>(server)->sorting_entities_.erase(static_cast<EntityBase *>(entity));
+ }
+ 
+ void WebServer::add_sorting_group(uint64_t group_id, const std::string &group_name, float weight) {
+diff --git a/esphome/components/web_server/web_server.h b/esphome/components/web_server/web_server.h
+index a28ee06976f53dbde90291a02c3da5f373fc4cec..61bf973933a71d3728f3e472f6acadfb6b0342e1 100644
+--- a/esphome/components/web_server/web_server.h
++++ b/esphome/components/web_server/web_server.h
+@@ -11,6 +11,7 @@
+ #include "esphome/core/component.h"
+ #include "esphome/core/entity_base.h"
+ #include "esphome/core/entity_includes.h"
++#include "esphome/core/controller_registry.h"
+ #include "esphome/core/helpers.h"
+ #include "esphome/core/progmem.h"
+ #ifdef USE_LOGGER
+@@ -119,7 +120,13 @@ enum JsonDetail { DETAIL_ALL, DETAIL_STATE };
+  * under the '/light/...', '/sensor/...', ... URLs. A full documentation for this API
+  * can be found under https://esphome.io/web-api/.
+  */
+-class WebServer final : public Component, public AsyncWebHandler {
++class WebServer final : public Component,
++                        public AsyncWebHandler
++#ifdef USE_CONTROLLER_REGISTRY
++    ,
++                        public RuntimeController
++#endif
++{
+  public:
+   WebServer(web_server_base::WebServerBase *base);
+ 
+@@ -150,6 +157,12 @@ class WebServer final : public Component, public AsyncWebHandler {
+    * @param expose_log.
+    */
+   void set_expose_log(bool expose_log) { this->expose_log_ = expose_log; }
++  void set_publish_all_entities(bool publish_all_entities) { this->publish_all_entities_ = publish_all_entities; }
++#if defined(USE_ESP32) && defined(USE_WEBSERVER_AUTH)
++  void set_port(uint16_t port) { this->base_->set_port(port); }
++  void set_auth_username(const char *username) { this->base_->set_auth_username(username); }
++  void set_auth_password(const char *password) { this->base_->set_auth_password(password); }
++#endif
+ #ifdef USE_ESP32
+   void set_tls_certificate(const char *name);
+   void set_tls_port(uint16_t port) { this->tls_port_ = port; }
+@@ -162,6 +175,9 @@ class WebServer final : public Component, public AsyncWebHandler {
+   /// Setup the internal web server and register handlers.
+   void setup() override;
+   void loop() override;
++#ifdef USE_ESP32
++  bool teardown() override;
++#endif
+ 
+   void dump_config() override;
+ 
+@@ -192,7 +208,10 @@ class WebServer final : public Component, public AsyncWebHandler {
+   }
+   void set_tab_strip(bool strip) { this->tab_strip_ = strip; }
+   void add_tab(WebTab *tab);
++  void remove_tab(WebTab *tab);
++  bool tab_busy(const WebTab *tab) const;
+   void hold_config_entities(const void *holder);
++  void release_config_entities(const void *holder);
+ #endif
+ 
+   /// MQTT setup priority.
+@@ -454,6 +473,7 @@ class WebServer final : public Component, public AsyncWebHandler {
+ 
+ #ifdef USE_WEBSERVER_SORTING
+   void add_entity_config(EntityBase *entity, float weight, uint64_t group);
++  static void remove_entity_config_(void *server, void *entity, void *unused);
+   void add_sorting_group(uint64_t group_id, const std::string &group_name, float weight);
+ 
+   std::map<EntityBase *, SortingComponents> sorting_entities_;
+@@ -467,6 +487,7 @@ class WebServer final : public Component, public AsyncWebHandler {
+   bool expose_log_{true};
+   const uint8_t *index_page_{nullptr};
+   size_t index_page_size_{0};
++  bool publish_all_entities_{true};
+ #ifdef USE_ESP32
+   void tls_start_();
+   void tls_read_(bool key);
+@@ -479,6 +500,7 @@ class WebServer final : public Component, public AsyncWebHandler {
+   uint16_t tls_port_{443};
+   uint8_t tls_max_sessions_{4};
+   bool tls_reading_{false};
++  bool tls_stopping_{false};
+ #endif
+ 
+   // Out of line so the per-domain update callbacks stay small
+@@ -574,11 +596,15 @@ class WebServer final : public Component, public AsyncWebHandler {
+   static const char *config_group_(void *server, const EntityBase *entity);
+ #endif
+ #ifdef USE_WEBSERVER_TABS
++  static void undo_tab_(void *server, void *tab, void *unused);
++  static void undo_hold_(void *server, void *holder, void *unused);
+   void handle_tabs_request_(AsyncWebServerRequest *request, const char *url);
+   WebTab *tabs_{nullptr};
+   const uint8_t *tabs_script_{nullptr};
+   size_t tabs_script_size_{0};
+   const void *config_holder_{nullptr};
++  // One for the HTTP task, one for the HTTPS task
++  std::atomic<const WebTab *> tab_serving_[2]{};
+   struct TabRequest {
+     TaskHandle_t waiter;
+     const char *url;
+@@ -586,6 +612,7 @@ class WebServer final : public Component, public AsyncWebHandler {
+     char *text;
+     size_t text_size;
+     const WebTab *found;
++    std::atomic<const WebTab *> *serving;
+     std::atomic<bool> done;
+     TabRequest *next;
+   };
+diff --git a/esphome/components/web_server/web_tabs.cpp b/esphome/components/web_server/web_tabs.cpp
+index 0975001fa544f1c4af23fcf37a0ec3d7cc0c0b92..4f34662eff6f4a96a0d21b91c84a075165848062 100644
+--- a/esphome/components/web_server/web_tabs.cpp
++++ b/esphome/components/web_server/web_tabs.cpp
+@@ -96,15 +96,46 @@ void WebServer::add_tab(WebTab *tab) {
+     return;
+   tab->next = *link;
+   *link = tab;
++  note_registration(&WebServer::undo_tab_, this, tab, nullptr);
++}
++
++void WebServer::remove_tab(WebTab *tab) {
++  for (WebTab **link = &this->tabs_; *link != nullptr; link = &(*link)->next) {
++    if (*link != tab)
++      continue;
++    *link = tab->next;
++    tab->next = nullptr;
++    return;
++  }
++}
++
++void WebServer::undo_tab_(void *server, void *tab, void *) {
++  static_cast<WebServer *>(server)->remove_tab(static_cast<WebTab *>(tab));
++}
++
++bool WebServer::tab_busy(const WebTab *tab) const {
++  return this->tab_serving_[0].load() == tab || this->tab_serving_[1].load() == tab;
+ }
+ 
+ void WebServer::hold_config_entities(const void *holder) {
+   if (holder == nullptr || this->config_holder_ != nullptr)
+     return;
+   this->config_holder_ = holder;
++  note_registration(&WebServer::undo_hold_, this, const_cast<void *>(holder), nullptr);
+   this->defer("relist", [this]() { this->events_.relist(); });
+ }
+ 
++void WebServer::release_config_entities(const void *holder) {
++  if (this->config_holder_ != holder || holder == nullptr)
++    return;
++  this->config_holder_ = nullptr;
++  this->defer("relist", [this]() { this->events_.relist(); });
++}
++
++void WebServer::undo_hold_(void *server, void *holder, void *) {
++  static_cast<WebServer *>(server)->release_config_entities(holder);
++}
++
+ void WebServer::handle_tabs_request_(AsyncWebServerRequest *request, const char *url) {
+   if (strcmp(url, STRIP_URL) == 0) {
+     if (this->tabs_script_ == nullptr) {
+@@ -116,7 +147,7 @@ void WebServer::handle_tabs_request_(AsyncWebServerRequest *request, const char
+   }
+   const bool list = strcmp(url, LIST_URL) == 0;
+   TabRequest pending{
+-      xTaskGetCurrentTaskHandle(), url, list, nullptr, 0, nullptr, {false}, this->tab_request_.load()};
++      xTaskGetCurrentTaskHandle(), url, list, nullptr, 0, nullptr, nullptr, {false}, this->tab_request_.load()};
+   while (!this->tab_request_.compare_exchange_weak(pending.next, &pending)) {
+   }
+   this->defer([this]() { this->serve_tab_request_(); });
+@@ -143,6 +174,7 @@ void WebServer::handle_tabs_request_(AsyncWebServerRequest *request, const char
+     return;
+   }
+   send_script(request, found->script, found->script_size);
++  pending.serving->store(nullptr);
+ }
+ 
+ void WebServer::serve_tab_request_() {
+@@ -159,6 +191,10 @@ void WebServer::serve_tab_request_() {
+         if (tab->script != nullptr && strcmp(tab->url, pending->url) == 0)
+           pending->found = tab;
+       }
++      if (pending->found != nullptr) {
++        pending->serving = &this->tab_serving_[this->tab_serving_[0].load() == nullptr ? 0 : 1];
++        pending->serving->store(pending->found);
++      }
+     }
+     const TaskHandle_t waiter = pending->waiter;
+     pending->done.store(true);
+@@ -172,6 +208,13 @@ void WebScriptTab::setup() {
+     this->server_->add_tab(&this->tab_);
+ }
+ 
++bool WebScriptTab::teardown() {
++  if (callback_change_begin == nullptr || this->server_ == nullptr)
++    return true;
++  this->server_->remove_tab(&this->tab_);
++  return !this->server_->tab_busy(&this->tab_);
++}
++
+ }
+ 
+ #endif
+diff --git a/esphome/components/web_server/web_tabs.h b/esphome/components/web_server/web_tabs.h
+index 518df50b33035c0b00179d4636113a5a05d4818b..dd6b15cb20c7d2e8438b1575fba121df938dc0cf 100644
+--- a/esphome/components/web_server/web_tabs.h
++++ b/esphome/components/web_server/web_tabs.h
+@@ -39,6 +39,7 @@ class WebScriptTab : public Component {
+     this->tab_.script_size = size;
+   }
+   void setup() override;
++  bool teardown() override;
+   float get_setup_priority() const override { return setup_priority::LATE; }
+ 
+  protected:
+diff --git a/esphome/components/web_server/web_tabs.js b/esphome/components/web_server/web_tabs.js
+index 1df81a8fdbe8b7a3b26539bee9597b88d50fc593..c79b81dd03a1891ce609791b9fe26478f268d8cb 100644
+--- a/esphome/components/web_server/web_tabs.js
++++ b/esphome/components/web_server/web_tabs.js
+@@ -92,6 +92,26 @@
+     return true;
+   }
+ 
++  function command(name, args, done) {
++    var xhr = new XMLHttpRequest();
++    xhr.open('POST', '/command/' + encodeURIComponent(name), true);
++    xhr.setRequestHeader('Content-Type', 'application/json');
++    xhr.onload = function () {
++      var body = null;
++      try {
++        body = JSON.parse(xhr.responseText);
++      } catch (e) {
++        body = null;
++      }
++      if (body === null) done(false, null, 'no answer from the device (HTTP ' + xhr.status + ')');
++      else done(body.success === true, body.data, body.error || '');
++    };
++    xhr.onerror = function () {
++      done(false, null, 'no answer from the device (HTTP 0)');
++    };
++    xhr.send(JSON.stringify(args || {}));
++  }
++
+   function load(urls) {
+     if (!urls.length) return;
+     var script = document.createElement('script');
+@@ -118,6 +138,7 @@
+         known[tab.id] = { title: tab.title, order: index };
+         urls.push(tab.url);
+       });
++      window.ESPH_COMMAND = command;
+       window.ESPH_TABS = {
+         add: body.strip ? add : function () {
+           return false;

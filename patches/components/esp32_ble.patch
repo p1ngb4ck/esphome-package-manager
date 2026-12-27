@@ -1,0 +1,404 @@
+diff --git a/esphome/components/esp32_ble/__init__.py b/esphome/components/esp32_ble/__init__.py
+index 058d4e2e2391adabab3642054dada753681f41ab..f88c2949b79ba9fc19ef7a8d518405f145f52e64 100644
+--- a/esphome/components/esp32_ble/__init__.py
++++ b/esphome/components/esp32_ble/__init__.py
+@@ -67,6 +67,7 @@ AUTO_LOAD = ["ble_device_base", "watchdog"]
+ DEPENDENCIES = ["esp32"]
+ CODEOWNERS = ["@jesserockz", "@Rapsssito", "@bdraco"]
+ DOMAIN = "esp32_ble"
++PACKAGE_CORE_DEFINES = ("USE_LOGGER_RUNTIME_TAG_LEVELS",)
+ 
+ _LOGGER = logging.getLogger(__name__)
+ 
+@@ -431,6 +432,10 @@ def bluedroid_headers_cmake(source: str) -> str:
+ 
+ esp32_ble_ns = cg.esphome_ns.namespace("esp32_ble")
+ ESP32BLE = esp32_ble_ns.class_("ESP32BLE", cg.Component)
++PackageManager = cg.esphome_ns.namespace("package_manager").class_(
++    "PackageManager", cg.Component
++)
++CONF_PACKAGE_MANAGER_ID = "package_manager_id"
+ 
+ IoCapability = esp32_ble_ns.enum("IoCapability")
+ IO_CAPABILITY = {
+@@ -504,6 +509,9 @@ CONFIG_SCHEMA = cv.Schema(
+         cv.Optional(CONF_USE_PSRAM): cv.All(
+             cv.only_on_esp32, cv.requires_component(PSRAM_DOMAIN), cv.boolean
+         ),
++        cv.OnlyWith(CONF_PACKAGE_MANAGER_ID, "package_manager"): cv.use_id(
++            PackageManager
++        ),
+     }
+ ).extend(cv.COMPONENT_SCHEMA)
+ 
+@@ -772,6 +780,10 @@ async def to_code(config: ConfigType) -> None:
+     var = cg.new_Pvariable(config[CONF_ID])
+     cg.add(var.set_enable_on_boot(config[CONF_ENABLE_ON_BOOT]))
+     cg.add(var.set_io_capability(config[CONF_IO_CAPABILITY]))
++    if CONF_PACKAGE_MANAGER_ID in config:
++        cg.add_define("USE_ESP32_BLE_PACKAGE_MANAGER")
++        package_manager = await cg.get_variable(config[CONF_PACKAGE_MANAGER_ID])
++        cg.add(var.set_package_manager(package_manager))
+ 
+     if (
+         CONF_AUTH_REQ_MODE in config
+@@ -804,11 +816,17 @@ async def to_code(config: ConfigType) -> None:
+     CORE.add_job(_set_scan_duplicate_cache_size)
+ 
+     fixes = bluedroid_fixes()
++    in_bt = bt_override.fixes_in_bt()
+     for name in fixes:
+         cg.add_define(_FIX_DEFINES[name])
++        if in_bt:
++            continue
+         _wrap_bluedroid_symbols(*bt_override.FIXES[name].symbols)
+         if name in _FIXES_WITH_HEADERS:
+             add_src_cmake(bluedroid_headers_cmake(bt_override.FIXES[name].source))
++    if in_bt and fixes:
++        cg.add_define("USE_ESP32_BLE_BLUEDROID_IN_BT")
++        bt_override.request()
+ 
+     # When PSRAM and BT are used together, Bluedroid should prefer SPIRAM for
+     # heap allocations and use dynamic (heap-based) environment memory tables
+@@ -925,7 +943,7 @@ _FIXES_WITH_HEADERS = ("hex", "bond_keys", "gattc_queue")
+ 
+ def bluedroid_fixes() -> list[str]:
+     version = idf_version()
+-    headers = idf_private_headers_supported()
++    headers = bt_override.fixes_in_bt() or idf_private_headers_supported()
+     gatt_client = _has_gatt_client(CORE.config)
+     fixes = []
+     # Replace Bluedroid's only two sscanf callers so the C library's scanf engine is
+@@ -955,9 +973,19 @@ def bluedroid_fixes() -> list[str]:
+ 
+ # ble_advertising.cpp is fully #ifdef'd on USE_ESP32_BLE_ADVERTISING, set
+ # when advertising is enabled here or by esp32_ble_server / esp32_ble_beacon.
+-FILTER_SOURCE_FILES = filter_source_files_from_defines(
++_FILTER_BY_DEFINES = filter_source_files_from_defines(
+     {
+         "ble_advertising.cpp": "USE_ESP32_BLE_ADVERTISING",
+         **{bt_override.FIXES[name].source: define for name, define in _FIX_DEFINES.items()},
+     }
+ )
++
++
++def _filter_source_files() -> list[str]:
++    excluded = _FILTER_BY_DEFINES()
++    if any(define.name == "USE_ESP32_BLE_BLUEDROID_IN_BT" for define in CORE.defines):
++        excluded += [fix.source for fix in bt_override.FIXES.values() if fix.source not in excluded]
++    return excluded
++
++
++FILTER_SOURCE_FILES = _filter_source_files
+diff --git a/esphome/components/esp32_ble/ble.cpp b/esphome/components/esp32_ble/ble.cpp
+index 9c2bad2ca5ed9634307337aeff2e8fbc389644c8..65eee4f118b52f526c0096cfd8eb8e231c1d0b93 100644
+--- a/esphome/components/esp32_ble/ble.cpp
++++ b/esphome/components/esp32_ble/ble.cpp
+@@ -39,6 +39,9 @@ extern "C" {
+ #ifdef CONFIG_BT_CONTROLLER_DISABLED
+ #include "esphome/components/esp32_hosted/esp32_hosted.h"
+ #endif
++#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
++#include "esphome/components/package_manager/package_manager.h"
++#endif
+ #ifdef USE_USB_BLUETOOTH_HCI_SPLIT
+ #include "esphome/components/bt_hci_split/hci_split.h"
+ #endif
+@@ -215,6 +218,18 @@ void ESP32BLE::setup() {
+     });
+   }
+ #endif
++#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
++  if (this->package_manager_ != nullptr && !this->package_manager_->boot_settled()) {
++    auto *package_manager = this->package_manager_;
++    this->packages_settled_ = false;
++    package_manager->add_on_change_callback([this, package_manager]() {
++      if (this->packages_settled_ || !package_manager->boot_settled())
++        return;
++      this->packages_settled_ = true;
++      this->start_if_allowed_();
++    });
++  }
++#endif
+ #ifdef USE_ESP32_BLE_SWITCH
+   if (this->enabled_switch_ != nullptr) {
+     // The switch's restore mode decides the boot state; enable_on_boot only applies to restore_mode: DISABLED
+@@ -732,6 +747,32 @@ void ESP32BLE::loop() {
+   this->advertising_loop_();
+ }
+ 
++bool ESP32BLE::teardown() {
++  if (!package_stopping)
++    return true;
++  this->start_pending_ = false;
++  this->restart_requested_ = false;
++  if (this->state_ == BLE_COMPONENT_STATE_ENABLE)
++    this->state_ = BLE_COMPONENT_STATE_DISABLED;
++  if (this->state_ == BLE_COMPONENT_STATE_STARTING)
++    this->stop_requested_ = true;
++  if (this->state_ == BLE_COMPONENT_STATE_ACTIVE)
++    this->state_ = BLE_COMPONENT_STATE_DISABLE;
++  if (this->state_ != BLE_COMPONENT_STATE_DISABLED && this->state_ != BLE_COMPONENT_STATE_OFF && !this->is_failed())
++    this->loop_handle_state_transition_not_active_();
++  if (this->work_.load(std::memory_order_acquire) == WORK_RUNNING)
++    return false;
++  if (this->state_ != BLE_COMPONENT_STATE_DISABLED && this->state_ != BLE_COMPONENT_STATE_OFF && !this->is_failed())
++    return false;
++#ifdef USE_USB_BLUETOOTH_HCI_SPLIT
++  if (!bt_hci_split::le_idle())
++    return false;
++#endif
++  if (global_ble == this)
++    global_ble = nullptr;
++  return true;
++}
++
+ bool ESP32BLE::start_work_(bool setup) {
+   this->work_setup_ = setup;
+   this->work_.store(WORK_RUNNING, std::memory_order_release);
+diff --git a/esphome/components/esp32_ble/ble.h b/esphome/components/esp32_ble/ble.h
+index 66fd9d2997cc3b02980373e290858734896ce043..9142f6fdea25843eb868f30a90c463217f9d5756 100644
+--- a/esphome/components/esp32_ble/ble.h
++++ b/esphome/components/esp32_ble/ble.h
+@@ -29,6 +29,12 @@
+ #include <esp_gattc_api.h>
+ #include <esp_gatts_api.h>
+ 
++#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
++namespace esphome::package_manager {
++class PackageManager;
++}
++#endif
++
+ namespace esphome::esp32_ble {
+ 
+ // Set by esp32_ble/__init__.py
+@@ -139,6 +145,11 @@ class ESP32BLE final : public Component {
+     this->wait_usb_bt_ = wait;
+     this->start_if_allowed_();
+   }
++#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
++  void set_package_manager(package_manager::PackageManager *package_manager) {
++    this->package_manager_ = package_manager;
++  }
++#endif
+   /// usb_bluetooth: its dongle is fully initialized (firmware loaded, HCI attached).
+   void usb_bluetooth_ready() {
+     this->usb_bt_ready_ = true;
+@@ -167,6 +178,7 @@ class ESP32BLE final : public Component {
+ #endif
+   ESPHOME_ALWAYS_INLINE bool is_active() { return this->state_ == BLE_COMPONENT_STATE_ACTIVE; }
+   void setup() override;
++  bool teardown() override;
+   void loop() override;
+   void dump_config() override;
+   /// Adapter MAC in printable (MSB-first) order; all-zero until the stack is up.
+@@ -340,7 +352,7 @@ class ESP32BLE final : public Component {
+   bool restart_requested_{false};                     // restart(): brought up again once down
+   bool enable_on_boot_{};                             // 1 byte
+   bool start_allowed_() const {
+-    return this->wifi_done_ && this->hosted_stock_ &&
++    return this->wifi_done_ && this->hosted_stock_ && this->packages_settled_ &&
+            (!this->wait_usb_bt_ || this->usb_bt_ready_);
+   }
+   void start_if_allowed_() {
+@@ -353,10 +365,14 @@ class ESP32BLE final : public Component {
+   bool wait_usb_bt_{false};     // usb_bluetooth in the config: wait for its dongle
+   bool usb_bt_ready_{false};
+   bool hosted_stock_{true};
++  bool packages_settled_{true};
+   bool start_pending_{false};   // an enable() came before the conditions were met
+   bool stop_requested_{false};
+   bool work_setup_{false};
+   std::atomic<uint8_t> work_{0};
++#ifdef USE_ESP32_BLE_PACKAGE_MANAGER
++  package_manager::PackageManager *package_manager_{nullptr};
++#endif
+   // Peers already warned about a failed conn param update, one per connection; all-zero is free
+   esp_bd_addr_t conn_param_failed_bdas_[USE_ESP32_BLE_MAX_CONNECTIONS]{};
+ #ifdef USE_ESP32_BLE_ADVERTISING
+diff --git a/esphome/components/esp32_ble/bt_override.py b/esphome/components/esp32_ble/bt_override.py
+index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552c412104c 100644
+--- a/esphome/components/esp32_ble/bt_override.py
++++ b/esphome/components/esp32_ble/bt_override.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ from pathlib import Path
++import re
+ import shutil
+ from typing import NamedTuple
+ 
+@@ -30,20 +31,31 @@ _STORE_PATCHED = (
+ _STORE_CMAKE = "common/CMakeLists.txt"
+ _STORE_ANCHOR = '"${CMAKE_CURRENT_LIST_DIR}/osi/config.c"'
+ 
++_FIX_DIR = "esphome_fixes"
++_BLUEDROID_DIR = "host/bluedroid"
++_BYTES_HEADER = "bluedroid_bytes.h"
++_HEADERS_DEFINE = "USE_ESP32_BLE_BLUEDROID_HEADERS"
++
+ 
+ class Fix(NamedTuple):
+     symbols: tuple[str, ...]
+     source: str
++    headers: tuple[str, ...]
++    defines: tuple[str, ...]
+ 
+ 
+ FIXES: dict[str, Fix] = {
+     "hex": Fix(
+         ("btc_config_get_bin", "string_to_bdaddr"),
+         "bluedroid_hex_wraps.cpp",
++        ("bluedroid_hex.h", _BYTES_HEADER),
++        ("USE_ESP_IDF", "USE_ESP32_BLE_BLUEDROID_HEX_WRAPS", _HEADERS_DEFINE),
+     ),
+     "bond_keys": Fix(
+         ("smp_check_auth_req", "btm_sec_clear_ble_keys"),
+         "bluedroid_bond_keys.c",
++        (),
++        (_HEADERS_DEFINE,),
+     ),
+     "gattc_queue": Fix(
+         (
+@@ -53,25 +65,47 @@ FIXES: dict[str, Fix] = {
+             "GATTC_ExecuteWrite",
+         ),
+         "bluedroid_gattc_queue.c",
++        (),
++        (_HEADERS_DEFINE,),
+     ),
+     "gattc_order": Fix(
+         ("gatt_client_handle_server_rsp",),
+         "bluedroid_gattc_order.cpp",
++        ("bluedroid_gattc_order.h", _BYTES_HEADER),
++        ("USE_ESP32_BLE_GATTC_HANDLE_ORDER",),
+     ),
+     "conn_fail": Fix(
+         ("btm_ble_conn_complete",),
+         "bluedroid_conn_fail_handle.cpp",
++        ("bluedroid_conn_fail_handle.h", _BYTES_HEADER),
++        ("USE_ESP32_BLE_BLUEDROID_CONN_FAIL_HANDLE",),
+     ),
+ }
+ 
+ 
++def fixes_in_bt() -> bool:
++    return (
++        not CORE.using_arduino
++        and "esp32_ble" in CORE.config
++        and "package_manager" in CORE.config
++    )
++
++
++def _wanted_fixes() -> list[str]:
++    if not fixes_in_bt():
++        return []
++    from esphome.components.esp32_ble import bluedroid_fixes
++
++    return bluedroid_fixes()
++
++
+ def _store_wanted() -> bool:
+     persistence = (CORE.config.get("bt_host") or {}).get("persistence")
+     return persistence is not None and persistence.get("backend", "storage") == "storage"
+ 
+ 
+ def needed() -> bool:
+-    return _store_wanted()
++    return bool(_wanted_fixes()) or _store_wanted()
+ 
+ 
+ def request() -> None:
+@@ -81,6 +115,27 @@ def request() -> None:
+     add_idf_component(name="bt", override_path=_sync())
+ 
+ 
++def _definition_re(symbol: str) -> re.Pattern[str]:
++    return re.compile(
++        rf"^(?:[A-Za-z_][^;{{}}()\n]*[ \t*])?{re.escape(symbol)}[ \t]*\([^;{{}}]*\)\s*\{{",
++        re.MULTILINE,
++    )
++
++
++def _defining_file(root: Path, symbol: str, idf_ver: str) -> Path:
++    pattern = _definition_re(symbol)
++    found = [
++        path
++        for path in sorted((root / _BLUEDROID_DIR).rglob("*.c"))
++        if pattern.search(path.read_text(errors="replace"))
++    ]
++    if len(found) != 1:
++        raise cv.Invalid(
++            f"esp32_ble: {symbol} is defined in {len(found)} Bluedroid sources of IDF {idf_ver}, expected one"
++        )
++    return found[0]
++
++
+ def _apply_store(dest: Path, idf_ver: str) -> None:
+     for rel in _STORE_PATCHED:
+         target = dest / rel
+@@ -115,13 +170,54 @@ def _apply_store(dest: Path, idf_ver: str) -> None:
+         )
+ 
+ 
++def _apply_fixes(dest: Path, names: list[str], idf_ver: str) -> None:
++    fix_dir = dest / _FIX_DIR
++    fix_dir.mkdir()
++    renamed: dict[Path, list[str]] = {}
++    symbols: list[str] = []
++    for name in names:
++        fix = FIXES[name]
++        for file in (fix.source, *fix.headers):
++            shutil.copyfile(_HERE / file, fix_dir / file)
++        for symbol in fix.symbols:
++            renamed.setdefault(_defining_file(dest, symbol, idf_ver), []).append(symbol)
++            symbols.append(symbol)
++    for path, names_in_file in renamed.items():
++        head = "".join(
++            f"#undef {symbol}\n#define {symbol} __real_{symbol}\n" for symbol in names_in_file
++        )
++        path.write_text(head + path.read_text(errors="replace"))
++
++    sources = [f'"${{CMAKE_CURRENT_LIST_DIR}}/{_FIX_DIR}/{FIXES[name].source}"' for name in names]
++    lines = [
++        "",
++        "if(CONFIG_BT_ENABLED)",
++        f"    target_sources(${{COMPONENT_LIB}} PRIVATE {' '.join(sources)})",
++        "    target_compile_definitions(${COMPONENT_LIB} PRIVATE "
++        + " ".join(f'"{symbol}=__wrap_{symbol}"' for symbol in symbols)
++        + ")",
++    ]
++    for name, source in zip(names, sources):
++        lines.append(
++            f"    set_source_files_properties({source} PROPERTIES COMPILE_DEFINITIONS "
++            f'"{";".join(FIXES[name].defines)}")'
++        )
++    lines.append("endif()")
++    cmake = dest / "CMakeLists.txt"
++    cmake.write_text(cmake.read_text() + "\n".join(lines) + "\n")
++
++
+ def _sync() -> str:
+     from esphome.espidf.framework import _get_framework_path, check_esp_idf_install
+ 
++    fixes = _wanted_fixes()
+     store = _store_wanted()
+     idf_ver = str(idf_version())
+     digest = hashlib.sha256(Path(__file__).read_bytes())
+-    digest.update(f"{store}".encode())
++    digest.update(f"{fixes}:{store}".encode())
++    for name in fixes:
++        for file in (FIXES[name].source, *FIXES[name].headers):
++            digest.update((_HERE / file).read_bytes())
+     if store:
+         for name in (_STORE_SOURCE, *_STORE_HEADERS):
+             digest.update((_STORE_DIR / name).read_bytes())
+@@ -143,5 +239,7 @@ def _sync() -> str:
+     shutil.copytree(src, dest, ignore=shutil.ignore_patterns("test_apps", ".git"))
+     if store:
+         _apply_store(dest, idf_ver)
++    if fixes:
++        _apply_fixes(dest, fixes, idf_ver)
+     marker.write_text(stamp)
+     return str(dest)

@@ -1,0 +1,702 @@
+diff --git a/esphome/components/ota/__init__.py b/esphome/components/ota/__init__.py
+index 8f5c28f245f20c17e6bdcb48af280de6e8f991c2..dbfeff508b597a7904a6ae49a481df309c561eb2 100644
+--- a/esphome/components/ota/__init__.py
++++ b/esphome/components/ota/__init__.py
+@@ -3,16 +3,20 @@ from dataclasses import dataclass
+ from esphome import automation
+ import esphome.codegen as cg
+ from esphome.components.const import CONF_ON_STATE_CHANGE
++from esphome.components.esp32 import CONF_EXECUTE_FROM_PSRAM
+ from esphome.config_helpers import (
+     filter_source_files_from_defines,
+     filter_source_files_from_platform,
+ )
+ import esphome.config_validation as cv
+ from esphome.const import (
++    CONF_ADVANCED,
+     CONF_ESPHOME,
++    CONF_FRAMEWORK,
+     CONF_ON_ERROR,
+     CONF_OTA,
+     CONF_PLATFORM,
++    PLATFORM_ESP32,
+     PlatformFramework,
+ )
+ from esphome.core import CORE, core_data_accessor, coroutine_with_priority
+@@ -75,6 +79,7 @@ _STATE_AUTOMATIONS: dict[str, tuple[TemplateArgsType, list[str], MockObj | None]
+ }
+ 
+ 
++
+ def _ota_final_validate(config: ConfigType) -> None:
+     if len(config) < 1:
+         raise cv.Invalid(
+@@ -130,6 +135,14 @@ def request_ota_global_state_listener() -> None:
+     _request_global_listener_slot()
+ 
+ 
++PACKAGE_CORE_DEFINES = ("USE_OTA_STATE_LISTENER",)
++
++
++async def package_triggers_to_code(var: MockObj, config: ConfigType) -> None:
++    await ota_to_code(var, config)
++    cg.add_define("USE_OTA_STATE_LISTENER")
++
++
+ def request_ota_state_listeners() -> None:
+     """Kept for older external components; new code calls request_ota_global_state_listener().
+ 
+@@ -164,6 +177,9 @@ async def final_step() -> None:
+         # Listeners register from C++, not through cg.slot_list, so the zero count is emitted here
+         if global_slots == 0:
+             cg.add_define(GLOBAL_LISTENER_COUNT_DEFINE, 0)
++    advanced = CORE.config.get(PLATFORM_ESP32, {}).get(CONF_FRAMEWORK, {}).get(CONF_ADVANCED, {})
++    if advanced.get(CONF_EXECUTE_FROM_PSRAM):
++        cg.add_define("USE_OTA_SELF_UPDATE")
+ 
+ 
+ _filter_backend_source_files = filter_source_files_from_platform(
+@@ -192,6 +208,7 @@ _filter_define_source_files = filter_source_files_from_defines(
+         "ota_signature_esp_idf.cpp": "USE_OTA_SIGNED_VERIFICATION_MULTI_KEY",
+         "ota_bootloader_esp_idf.cpp": "USE_OTA_PARTITIONS",
+         "ota_partitions_esp_idf.cpp": "USE_OTA_PARTITIONS",
++        "ota_self_update_esp_idf.cpp": "USE_OTA_SELF_UPDATE",
+     }
+ )
+ 
+diff --git a/esphome/components/ota/ota_backend.cpp b/esphome/components/ota/ota_backend.cpp
+index 902f34bc2a94148571372359744b25d69f7df0fe..7e83268fec8e72c8ce9d4d92116036f2d40ce89d 100644
+--- a/esphome/components/ota/ota_backend.cpp
++++ b/esphome/components/ota/ota_backend.cpp
+@@ -1,4 +1,6 @@
+ #include "ota_backend.h"
++#include <cstring>
++#include <vector>
+ 
+ #ifdef ESPHOME_THREAD_MULTI_ATOMICS
+ #include <atomic>
+@@ -6,6 +8,25 @@
+ 
+ namespace esphome::ota {
+ 
++// Data-partition listeners: a handful at most (one per mounted flash partition), main loop
++// only — a plain vector is the whole story.
++static std::vector<OTADataPartitionListener *> &data_partition_listeners() {
++  static std::vector<OTADataPartitionListener *> listeners;
++  return listeners;
++}
++
++void register_data_partition_listener(OTADataPartitionListener *listener) {
++  data_partition_listeners().push_back(listener);
++}
++
++OTADataPartitionListener *find_data_partition_listener(const char *label) {
++  for (auto *l : data_partition_listeners()) {
++    if (strcmp(l->ota_data_partition_label(), label) == 0)
++      return l;
++  }
++  return nullptr;
++}
++
+ bool version_is_older(const char *candidate, const char *reference) {
+   if (candidate == nullptr || reference == nullptr)
+     return false;
+diff --git a/esphome/components/ota/ota_backend.h b/esphome/components/ota/ota_backend.h
+index be083605f0df065904f85d7d64e7b43655b4b6fc..2898df43b40228043fce5648bda7f20bfdec84c6 100644
+--- a/esphome/components/ota/ota_backend.h
++++ b/esphome/components/ota/ota_backend.h
+@@ -9,7 +9,7 @@
+ #include <cstdint>
+ #include <type_traits>
+ 
+-#ifdef USE_OTA_COMPONENT_STATE_LISTENER
++#ifdef USE_OTA_STATE_LISTENER
+ #include <vector>
+ #endif
+ 
+@@ -41,6 +41,7 @@ enum OTAResponseTypes {
+   OTA_RESPONSE_SUPPORTS_COMPRESSION = 0x46,
+   OTA_RESPONSE_CHUNK_OK = 0x47,
+   OTA_RESPONSE_FEATURE_FLAGS = 0x48,
++  OTA_RESPONSE_WRITE_PROGRESS = 0x49,
+ 
+   OTA_RESPONSE_ERROR_MAGIC = 0x80,
+   OTA_RESPONSE_ERROR_UPDATE_PREPARE = 0x81,
+@@ -64,6 +65,7 @@ enum OTAResponseTypes {
+   OTA_RESPONSE_ERROR_VERSION_DOWNGRADE = 0x93,
+   OTA_RESPONSE_ERROR_ENCRYPTION_REQUIRED = 0x94,
+   OTA_RESPONSE_ERROR_UPDATE_BUSY = 0x95,
++  OTA_RESPONSE_ERROR_DATA_PARTITION = 0x96,
+   OTA_RESPONSE_ERROR_UNKNOWN = 0xFF,
+ };
+ 
+@@ -159,6 +161,19 @@ concept OTABackendContract = requires(T backend, size_t image_size, uint8_t *dat
+   typename std::bool_constant<T::supports_compression()>;
+ };
+ 
++/** Whoever keeps a filesystem mounted on a data partition registers one of these, so an OTA
++ * that rewrites the partition (an in-band pre-fill OTA) can have the mount let go of
++ * the flash before bytes fly and pick it back up afterwards — no reboot required. */
++class OTADataPartitionListener {
++ public:
++  virtual ~OTADataPartitionListener() = default;
++  virtual const char *ota_data_partition_label() = 0;
++  virtual void on_ota_data_partition_before_write() = 0;
++  virtual void on_ota_data_partition_after_write(bool success) = 0;
++};
++void register_data_partition_listener(OTADataPartitionListener *listener);
++OTADataPartitionListener *find_data_partition_listener(const char *label);
++
+ #ifdef USE_OTA_COMPONENT_STATE_LISTENER
+ /// Deprecated, use OTAGlobalStateListener. Removed in 2027.7.0.
+ class OTAStateListener {
+@@ -178,7 +193,20 @@ class OTAComponent : public Component {
+   ESPDEPRECATED("Use get_global_ota_callback()->add_global_state_listener() (ota.request_ota_global_state_listener()) "
+                 "instead. Removed in 2027.7.0",
+                 "2027.1.0")
+-  void add_state_listener(OTAStateListener *listener) { this->state_listeners_.push_back(listener); }
++  void add_state_listener(OTAStateListener *listener) {
++    this->state_listeners_.push_back(listener);
++    note_registration(
++        [](void *target, void *item, void *) {
++          auto &list = static_cast<OTAComponent *>(target)->state_listeners_;
++          for (auto it = list.begin(); it != list.end(); ++it) {
++            if (*it == item) {
++              list.erase(it);
++              break;
++            }
++          }
++        },
++        this, listener, nullptr);
++  }
+ #endif
+ #ifdef OTA_STATE_CALLBACK_COUNT
+   /// For the generated on_* automations: codegen sizes the list, so other code should use
+@@ -229,14 +257,24 @@ class OTAGlobalStateListener {
+  */
+ class OTAGlobalCallback {
+  public:
+-  // One slot per ota.request_ota_global_state_listener() or request_ota_state_listeners() call
+-  SLOT_LIST(OTAGlobalStateListener, global_listeners_, add_global_state_listener, ESPHOME_OTA_GLOBAL_LISTENER_COUNT)
++  void add_global_state_listener(OTAGlobalStateListener *listener) {
++    this->global_listeners_.push_back(listener);
++    note_registration(&OTAGlobalCallback::listener_undo_, this, listener, nullptr);
++  }
+ 
+   void notify_ota_state(OTAState state, float progress, uint8_t error, OTAComponent *component) {
+     for (auto *listener : this->global_listeners_) {
+       listener->on_ota_global_state(state, progress, error, component);
+     }
+   }
++
++ protected:
++  static void listener_undo_(void *target, void *listener, void *unused) {
++    std::erase(static_cast<OTAGlobalCallback *>(target)->global_listeners_,
++               static_cast<OTAGlobalStateListener *>(listener));
++  }
++
++  std::vector<OTAGlobalStateListener *> global_listeners_;
+ };
+ 
+ OTAGlobalCallback *get_global_ota_callback();
+diff --git a/esphome/components/ota/ota_backend_esp_idf.cpp b/esphome/components/ota/ota_backend_esp_idf.cpp
+index 832352fa64e57d08188f0e3284d151d93e6ae722..101842b70e85d8daaefac322c4b2429962f09197 100644
+--- a/esphome/components/ota/ota_backend_esp_idf.cpp
++++ b/esphome/components/ota/ota_backend_esp_idf.cpp
+@@ -1,6 +1,7 @@
+ #ifdef USE_ESP32
+ #include "ota_backend_esp_idf.h"
+ 
++#include "esphome/components/esp32/system_info.h"
+ #include "esphome/components/md5/md5.h"
+ #include "esphome/components/watchdog/watchdog.h"
+ #include "esphome/core/defines.h"
+@@ -8,6 +9,9 @@
+ 
+ #include <esp_idf_version.h>
+ #include <esp_ota_ops.h>
++#include <esp_partition.h>
++
++#include <algorithm>
+ #include <sdkconfig.h>
+ #include <spi_flash_mmap.h>
+ #ifdef USE_OTA_DOWNGRADE_PROTECTION
+@@ -20,6 +24,126 @@ ESPHOME_LOG_TAG(TAG, "ota");
+ 
+ std::unique_ptr<IDFOTABackend> make_ota_backend() { return make_unique<IDFOTABackend>(); }
+ 
++#ifdef USE_OTA_PARTITIONS
++// The in-band pre-fill header a stock sender streams unchanged (layout documented in
++// esphome_esp_littlefs tools/make_prefill_ota.py): magic "EPF2" | app_size u32 BE |
++// image_size u32 BE | label (32, NUL-padded) | image MD5 (16) | reserved (4).
++static constexpr uint8_t PREFILL_MAGIC[4] = {'E', 'P', 'F', '2'};
++
++OTAResponseTypes IDFOTABackend::write_app_(const uint8_t *data, size_t len) {
++  // No md5 here: every caller has already hashed these bytes when they arrived.
++  if (this->written_ + len > this->partition_->size)
++    return OTA_RESPONSE_ERROR_ESP32_NOT_ENOUGH_SPACE;
++  OTAResponseTypes erase_result = this->erase_ahead_(len);
++  if (erase_result != OTA_RESPONSE_OK)
++    return erase_result;
++  esp_err_t err = esp_ota_write(this->update_handle_, data, len);
++  if (err != ESP_OK) {
++    ESP_LOGE(TAG, "esp_ota_write failed (err=0x%X)", err);
++    if (err == ESP_ERR_OTA_VALIDATE_FAILED)
++      return OTA_RESPONSE_ERROR_MAGIC;
++    if (err == ESP_ERR_FLASH_OP_TIMEOUT || err == ESP_ERR_FLASH_OP_FAIL)
++      return OTA_RESPONSE_ERROR_WRITING_FLASH;
++    return OTA_RESPONSE_ERROR_UNKNOWN;
++  }
++  this->written_ += len;
++  return OTA_RESPONSE_OK;
++}
++
++OTAResponseTypes IDFOTABackend::decide_stream_head_() {
++  this->head_decided_ = true;
++  if (memcmp(this->head_buf_, PREFILL_MAGIC, sizeof(PREFILL_MAGIC)) != 0) {
++#ifdef USE_OTA_SELF_UPDATE
++    if (this->partition_ == esp_ota_get_running_partition())
++      return this->self_image_begin_();
++#endif
++    // A plain app image: begin the slot for the announced total and replay the buffered
++    // head — from here everything behaves exactly like the immediate-begin path.
++    OTAResponseTypes result = this->app_slot_begin_(this->pending_total_);
++    if (result != OTA_RESPONSE_OK)
++      return result;
++    return this->write_app_(this->head_buf_, this->head_have_);
++  }
++  const uint8_t *h = this->head_buf_;
++  size_t app_size =
++      (static_cast<size_t>(h[4]) << 24) | (static_cast<size_t>(h[5]) << 16) | (static_cast<size_t>(h[6]) << 8) | h[7];
++  size_t image_size =
++      (static_cast<size_t>(h[8]) << 24) | (static_cast<size_t>(h[9]) << 16) | (static_cast<size_t>(h[10]) << 8) | h[11];
++  char label[33];
++  memcpy(label, h + 12, 32);
++  label[32] = '\0';
++  if (app_size == 0 || image_size == 0 || sizeof(this->head_buf_) + app_size + image_size != this->pending_total_) {
++    ESP_LOGE(TAG, "Pre-fill header sizes inconsistent with the stream");
++    return OTA_RESPONSE_ERROR_DATA_PARTITION;
++  }
++  this->data_partition_ = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, label);
++  if (this->data_partition_ == nullptr) {
++    ESP_LOGE(TAG, "Pre-fill data partition '%s' not found", label);
++    return OTA_RESPONSE_ERROR_DATA_PARTITION;
++  }
++  if (image_size > this->data_partition_->size)
++    return OTA_RESPONSE_ERROR_DATA_PARTITION;
++  this->data_app_size_ = app_size;
++  this->data_image_size_ = image_size;
++  this->data_stream_pos_ = 0;
++  this->data_listener_ = find_data_partition_listener(label);
++  ESP_LOGI(TAG, "OTA carries a pre-fill image for '%s' (app %zu + image %zu bytes)", label, app_size, image_size);
++  // The mounted filesystem lets go of the flash before anything changes under it.
++  if (this->data_listener_ != nullptr)
++    this->data_listener_->on_ota_data_partition_before_write();
++  this->data_active_ = true;
++  {
++    // Same erase-budget arithmetic as the app slot: ~10ms/KiB over a 15s floor.
++    size_t erase_size = (image_size + SPI_FLASH_SEC_SIZE - 1) & ~(SPI_FLASH_SEC_SIZE - 1);
++    if (erase_size > this->data_partition_->size)
++      erase_size = this->data_partition_->size;
++    const uint32_t erase_budget_ms = 15000 + (erase_size >> 10) * 10;
++    watchdog::WatchdogManager watchdog(erase_budget_ms);
++    esp_err_t err = esp_partition_erase_range(this->data_partition_, 0, erase_size);
++    if (err != ESP_OK) {
++      ESP_LOGE(TAG, "Erasing data partition failed (err=0x%X)", err);
++      this->finish_data_partition_(false);
++      return OTA_RESPONSE_ERROR_WRITING_FLASH;
++    }
++  }
++  return this->app_slot_begin_(app_size);
++}
++
++OTAResponseTypes IDFOTABackend::route_stream_(const uint8_t *data, size_t len) {
++  // One pass, split at the [app][image] seam; a chunk may straddle it.
++  size_t pos = this->data_stream_pos_;
++  this->data_stream_pos_ += len;
++  size_t app_part = 0;
++  if (pos < this->data_app_size_) {
++    app_part = std::min(len, this->data_app_size_ - pos);
++    OTAResponseTypes result = this->write_app_(data, app_part);
++    if (result != OTA_RESPONSE_OK)
++      return result;
++  }
++  if (app_part < len) {
++    size_t data_off = pos + app_part - this->data_app_size_;
++    if (data_off + (len - app_part) > this->data_image_size_)
++      return OTA_RESPONSE_ERROR_DATA_PARTITION;
++    esp_err_t err = esp_partition_write(this->data_partition_, data_off, data + app_part, len - app_part);
++    if (err != ESP_OK) {
++      ESP_LOGE(TAG, "esp_partition_write failed (err=0x%X)", err);
++      return OTA_RESPONSE_ERROR_WRITING_FLASH;
++    }
++  }
++  return OTA_RESPONSE_OK;
++}
++
++void IDFOTABackend::finish_data_partition_(bool success) {
++  if (!this->data_active_)
++    return;
++  this->data_active_ = false;
++  // Success or not, the filesystem gets the flash back — on failure it remounts whatever is
++  // there now; a half-written image fails the mount and auto_format heals it to empty.
++  if (this->data_listener_ != nullptr)
++    this->data_listener_->on_ota_data_partition_after_write(success);
++}
++#endif  // USE_OTA_PARTITIONS
++
+ OTAResponseTypes IDFOTABackend::begin(size_t image_size, ota::OTAType ota_type) {
+   if (!this->lock_.try_acquire())
+     return OTA_RESPONSE_ERROR_UPDATE_BUSY;
+@@ -55,14 +179,42 @@ OTAResponseTypes IDFOTABackend::begin(size_t image_size, ota::OTAType ota_type)
+   // If we're starting an OTA, the current boot is good enough - mark it valid
+   // to prevent rollback and allow the OTA to proceed even if the safe mode
+   // timer hasn't expired yet.
+-  esp_ota_mark_app_valid_cancel_rollback();
++  if (esp32::system_info::has_otadata())
++    esp_ota_mark_app_valid_cancel_rollback();
+ #endif
+ 
+   this->partition_ = esp_ota_get_next_update_partition(nullptr);
++#if defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++  if (this->partition_ == nullptr && ota_type == ota::OTA_TYPE_UPDATE_APP)
++    this->partition_ = esp_ota_get_running_partition();
++#endif
+   if (this->partition_ == nullptr) {
+     return OTA_RESPONSE_ERROR_NO_UPDATE_PARTITION;
+   }
+ 
++#ifdef USE_OTA_PARTITIONS
++  if (this->ota_type_ == ota::OTA_TYPE_UPDATE_APP) {
++    // A completely stock sender may be streaming a pre-fill artifact
++    // ([64-byte header][app][littlefs image], built by our esp_littlefs component) — that
++    // is only knowable from the first bytes. Defer esp_ota_begin() until write() has seen
++    // them: with a header the slot is sized/erased for the app alone and the image bytes
++    // route straight into the named data partition; without one this behaves exactly as
++    // the immediate begin below.
++    this->pending_total_ = image_size;
++    this->head_have_ = 0;
++    this->head_decided_ = false;
++    this->md5_.init();
++    return OTA_RESPONSE_OK;
++  }
++#endif
++
++  OTAResponseTypes result = this->app_slot_begin_(image_size);
++  if (result == OTA_RESPONSE_OK)
++    this->md5_.init();
++  return result;
++}
++
++OTAResponseTypes IDFOTABackend::app_slot_begin_(size_t image_size) {
+   // esp_ota_resume() plus erase_ahead_() replaces esp_ota_begin()'s blocking full erase.
+   // Size check replaces the one that erase performed (0 = unknown size,
+   // e.g. web_server uploads).
+@@ -105,7 +257,6 @@ OTAResponseTypes IDFOTABackend::begin(size_t image_size, ota::OTAType ota_type)
+     }
+   }
+ #endif
+-  this->md5_.init();
+   return OTA_RESPONSE_OK;
+ }
+ 
+@@ -126,6 +277,40 @@ OTAResponseTypes IDFOTABackend::write(uint8_t *data, size_t len) {
+     this->md5_.add(data, len);
+     return OTA_RESPONSE_OK;
+   }
++  if (this->ota_type_ == ota::OTA_TYPE_UPDATE_APP && !this->head_decided_) {
++    // Undecided stream head: gather 64 bytes, then decide once.
++    this->md5_.add(data, len);
++    while (len > 0 && this->head_have_ < sizeof(this->head_buf_)) {
++      this->head_buf_[this->head_have_++] = *data++;
++      len--;
++    }
++    if (this->head_have_ < sizeof(this->head_buf_))
++      return OTA_RESPONSE_OK;  // decision pending; end() flushes streams shorter than a header
++    OTAResponseTypes result = this->decide_stream_head_();
++    if (result != OTA_RESPONSE_OK)
++      return result;
++    if (len == 0)
++      return OTA_RESPONSE_OK;
++    // Remainder of the deciding chunk: seam-routed for a pre-fill stream, straight to the
++    // slot for a plain app (its bytes are already hashed above).
++#ifdef USE_OTA_SELF_UPDATE
++    if (this->self_image_ != nullptr)
++      return this->self_store_(data, len);
++#endif
++    if (this->data_active_)
++      return this->route_stream_(data, len);
++    return this->write_app_(data, len);
++  }
++#ifdef USE_OTA_SELF_UPDATE
++  if (this->ota_type_ == ota::OTA_TYPE_UPDATE_APP && this->self_image_ != nullptr) {
++    this->md5_.add(data, len);
++    return this->self_store_(data, len);
++  }
++#endif
++  if (this->ota_type_ == ota::OTA_TYPE_UPDATE_APP && this->data_active_) {
++    this->md5_.add(data, len);
++    return this->route_stream_(data, len);
++  }
+   if (!this->is_app_or_bootloader_update_()) {
+     return OTA_RESPONSE_ERROR_UNSUPPORTED_OTA_TYPE;
+   }
+@@ -192,6 +377,20 @@ OTAResponseTypes IDFOTABackend::end() {
+   if (this->ota_type_ == ota::OTA_TYPE_UPDATE_PARTITION_TABLE) {
+     return this->hold_lock_if_ok_(this->update_partition_table_());
+   }
++  if (this->ota_type_ == ota::OTA_TYPE_UPDATE_APP && !this->head_decided_ && this->head_have_ > 0) {
++    // A stream shorter than a pre-fill header cannot be one: begin the slot for the real
++    // total and flush the buffered head as plain app bytes (already hashed on receive).
++    OTAResponseTypes result = this->app_slot_begin_(this->pending_total_);
++    if (result == OTA_RESPONSE_OK)
++      result = this->write_app_(this->head_buf_, this->head_have_);
++    this->head_decided_ = true;
++    if (result != OTA_RESPONSE_OK)
++      return result;
++  }
++#ifdef USE_OTA_SELF_UPDATE
++  if (this->self_image_ != nullptr)
++    return this->hold_lock_if_ok_(this->self_image_finish_());
++#endif
+   if (!this->is_app_or_bootloader_update_()) {
+     return OTA_RESPONSE_ERROR_UNSUPPORTED_OTA_TYPE;
+   }
+@@ -236,6 +435,11 @@ OTAResponseTypes IDFOTABackend::end() {
+ #endif
+     err = esp_ota_set_boot_partition(this->partition_);
+     if (err == ESP_OK) {
++#ifdef USE_OTA_PARTITIONS
++      // Only now — boot switch done — does the data side count as committed. On any earlier
++      // failure the old app keeps booting and never meets the new data.
++      this->finish_data_partition_(true);
++#endif
+       return this->hold_lock_if_ok_(OTA_RESPONSE_OK);
+     }
+   }
+@@ -257,6 +461,11 @@ void IDFOTABackend::abort() {
+   if (!this->lock_.is_held())  // refused in begin()
+     return;
+ #ifdef USE_OTA_PARTITIONS
++  this->finish_data_partition_(false);
++#ifdef USE_OTA_SELF_UPDATE
++  this->self_image_.reset();
++  this->self_have_ = 0;
++#endif
+   if (this->partition_table_part_ != nullptr) {
+     esp_partition_deregister_external(this->partition_table_part_);
+     this->partition_table_part_ = nullptr;
+diff --git a/esphome/components/ota/ota_backend_esp_idf.h b/esphome/components/ota/ota_backend_esp_idf.h
+index f4bf60174e4db12a3dd43078e404a4c0d2ccafad..d2440f00ef3e6479d89273cd299a322f06f3a5fc 100644
+--- a/esphome/components/ota/ota_backend_esp_idf.h
++++ b/esphome/components/ota/ota_backend_esp_idf.h
+@@ -9,6 +9,14 @@
+ 
+ namespace esphome::ota {
+ 
++#if defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++struct PsramFree {
++  void operator()(uint8_t *data) const;
++};
++
++bool is_app_image(const uint8_t *head, size_t len);
++#endif
++
+ #ifdef USE_OTA_PARTITIONS
+ // Staging buffer holds the entire partition table for verification before any flash op.
+ static constexpr size_t PARTITION_TABLE_BUFFER_SIZE = ESP_PARTITION_TABLE_MAX_LEN;  // 0xC00
+@@ -19,13 +27,25 @@ void get_running_app_position(uint32_t &offset, size_t &size);
+ class IDFOTABackend final {
+  public:
+   OTAResponseTypes begin(size_t image_size, ota::OTAType ota_type = ota::OTA_TYPE_UPDATE_APP);
++
+   void set_update_md5(const char *md5);
+   OTAResponseTypes write(uint8_t *data, size_t len);
+   OTAResponseTypes end();
+   void abort();
+   static constexpr bool supports_compression() { return false; }
++#if defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++  void set_write_progress(void (*callback)(void *context, float percent), void *context) {
++    this->write_progress_ = callback;
++    this->write_progress_context_ = context;
++  }
++#endif
+ 
+  protected:
++  // Used by every app update, header-routed or plain -- deliberately outside the
++  // USE_OTA_PARTITIONS guard: builds without partition access run the plain begin() path
++  // through it too (its original guarded placement broke exactly those builds, since both
++  // the call site and the definition in ota_backend_esp_idf.cpp are unguarded).
++  OTAResponseTypes app_slot_begin_(size_t image_size);
+   UpdateLock lock_;
+   OTAResponseTypes hold_lock_if_ok_(OTAResponseTypes result) {
+     if (result == OTA_RESPONSE_OK)
+@@ -57,6 +77,23 @@ class IDFOTABackend final {
+   bool is_app_or_bootloader_update_() const {
+     return this->ota_type_ == ota::OTA_TYPE_UPDATE_APP || this->ota_type_ == ota::OTA_TYPE_UPDATE_BOOTLOADER;
+   }
++
++  // In-band pre-fill support ([64-byte header][app][littlefs image], streamed by a
++  // completely stock sender — see esphome_esp_littlefs tools/make_prefill_ota.py). begin()
++  // defers the slot for plain app updates until the first 64 bytes reveal whether a header
++  // leads them; decide_stream_head_() then sizes the slot for the app alone, prepares the
++  // named data partition (listener unmounts first) and route_stream_() splits every chunk
++  // at the seam in a single pass. finish_data_partition_() hands the filesystem back —
++  // success only after the boot switch, so old app never meets new data.
++  OTAResponseTypes write_app_(const uint8_t *data, size_t len);
++  OTAResponseTypes decide_stream_head_();
++  OTAResponseTypes route_stream_(const uint8_t *data, size_t len);
++#ifdef USE_OTA_SELF_UPDATE
++  OTAResponseTypes self_image_begin_();
++  OTAResponseTypes self_store_(const uint8_t *data, size_t len);
++  OTAResponseTypes self_image_finish_();
++#endif
++  void finish_data_partition_(bool success);
+ #endif
+ 
+  private:
+@@ -85,6 +122,22 @@ class IDFOTABackend final {
+   const esp_partition_t *partition_table_part_{nullptr};
+   const esp_partition_t *bootloader_part_{nullptr};
+   ota::OTAType ota_type_{ota::OTA_TYPE_UPDATE_APP};
++  uint8_t head_buf_[64]{};
++  size_t head_have_{0};
++  bool head_decided_{false};
++  size_t pending_total_{0};
++  const esp_partition_t *data_partition_{nullptr};
++  OTADataPartitionListener *data_listener_{nullptr};
++  size_t data_app_size_{0};
++  size_t data_image_size_{0};
++  size_t data_stream_pos_{0};
++  bool data_active_{false};
++#ifdef USE_OTA_SELF_UPDATE
++  std::unique_ptr<uint8_t[], PsramFree> self_image_;
++  size_t self_have_{0};
++  void (*write_progress_)(void *context, float percent){nullptr};
++  void *write_progress_context_{nullptr};
++#endif
+ #endif
+ };
+ 
+diff --git a/esphome/components/ota/ota_self_update_esp_idf.cpp b/esphome/components/ota/ota_self_update_esp_idf.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0032b7b337352b28ecb2d4236c897f24a13a64d
+--- /dev/null
++++ b/esphome/components/ota/ota_self_update_esp_idf.cpp
+@@ -0,0 +1,116 @@
++#include "ota_backend_esp_idf.h"
++
++#if defined(USE_ESP32) && defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++#include "esphome/components/watchdog/watchdog.h"
++#include "esphome/core/helpers.h"
++#include "esphome/core/log.h"
++
++#include <esp_app_desc.h>
++#include <esp_flash.h>
++#include <esp_image_format.h>
++#include <esp_ota_ops.h>
++#include <esp_partition.h>
++#include <esp_private/esp_flash_internal.h>
++#include <spi_flash_mmap.h>
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstddef>
++#include <cstring>
++
++namespace esphome::ota {
++
++ESPHOME_LOG_TAG(TAG, "ota.self");
++
++static constexpr size_t APP_DESC_OFFSET = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
++static constexpr size_t WRITE_BLOCK = 16 * SPI_FLASH_SEC_SIZE;
++
++void PsramFree::operator()(uint8_t *data) const {
++  RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).deallocate(data, 0);
++}
++
++bool is_app_image(const uint8_t *head, size_t len) {
++  if (len < APP_DESC_OFFSET + sizeof(uint32_t) || head[0] != ESP_IMAGE_HEADER_MAGIC)
++    return false;
++  uint32_t magic;
++  memcpy(&magic, head + APP_DESC_OFFSET, sizeof(magic));
++  return magic == ESP_APP_DESC_MAGIC_WORD;
++}
++
++OTAResponseTypes IDFOTABackend::self_image_begin_() {
++#ifndef CONFIG_SPIRAM_XIP_FROM_PSRAM
++  ESP_LOGE(TAG, "Updating the running firmware needs execute_from_psram");
++  return OTA_RESPONSE_ERROR_UNSUPPORTED_OTA_TYPE;
++#else
++  const esp_partition_t *running = esp_ota_get_running_partition();
++  if (this->pending_total_ == 0 || this->pending_total_ > running->size) {
++    ESP_LOGE(TAG, "Firmware image of %zu bytes does not fit its partition (%" PRIu32 " bytes)", this->pending_total_,
++             running->size);
++    return OTA_RESPONSE_ERROR_ESP32_NOT_ENOUGH_SPACE;
++  }
++  uint8_t *buffer = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(this->pending_total_);
++  if (buffer == nullptr) {
++    ESP_LOGE(TAG, "No PSRAM for the firmware image (%zu bytes)", this->pending_total_);
++    return OTA_RESPONSE_ERROR_ESP32_NOT_ENOUGH_SPACE;
++  }
++  this->self_image_.reset(buffer);
++  this->self_have_ = 0;
++  ESP_LOGI(TAG, "Firmware image (%zu bytes): received into PSRAM before it is written", this->pending_total_);
++  return this->self_store_(this->head_buf_, this->head_have_);
++#endif
++}
++
++OTAResponseTypes IDFOTABackend::self_store_(const uint8_t *data, size_t len) {
++  if (len > this->pending_total_ - this->self_have_)
++    return OTA_RESPONSE_ERROR_ESP32_NOT_ENOUGH_SPACE;
++  memcpy(this->self_image_.get() + this->self_have_, data, len);
++  this->self_have_ += len;
++  return OTA_RESPONSE_OK;
++}
++
++OTAResponseTypes IDFOTABackend::self_image_finish_() {
++  std::unique_ptr<uint8_t[], PsramFree> image = std::move(this->self_image_);
++  const size_t size = this->self_have_;
++  this->self_have_ = 0;
++  if (size != this->pending_total_ || !is_app_image(image.get(), size)) {
++    ESP_LOGE(TAG, "Firmware image incomplete (%zu of %zu bytes)", size, this->pending_total_);
++    return OTA_RESPONSE_ERROR_UPDATE_END;
++  }
++  const esp_partition_t *running = esp_ota_get_running_partition();
++  const size_t erase_size = (size + SPI_FLASH_SEC_SIZE - 1) & ~(SPI_FLASH_SEC_SIZE - 1);
++  esp_err_t err = ESP_OK;
++  {
++    watchdog::WatchdogManager watchdog(15000 + (erase_size >> 10) * 10);
++    esp_flash_set_dangerous_write_protection(esp_flash_default_chip, false);
++    int reported = -1;
++    for (size_t at = 0; at < erase_size && err == ESP_OK; at += WRITE_BLOCK) {
++      const size_t block = std::min<size_t>(WRITE_BLOCK, erase_size - at);
++      err = esp_partition_erase_range(running, at, block);
++      if (err == ESP_OK)
++        err = esp_partition_write(running, at, image.get() + at, std::min<size_t>(block, size - at));
++      const int percent = static_cast<int>(static_cast<uint64_t>(at + block) * 100 / erase_size);
++      if (err == ESP_OK && percent != reported && this->write_progress_ != nullptr) {
++        reported = percent;
++        this->write_progress_(this->write_progress_context_, static_cast<float>(percent));
++      }
++    }
++    esp_flash_set_dangerous_write_protection(esp_flash_default_chip, true);
++  }
++  if (err != ESP_OK) {
++    ESP_LOGE(TAG, "Writing the firmware failed (err=0x%X)", err);
++    return OTA_RESPONSE_ERROR_WRITING_FLASH;
++  }
++  const esp_partition_pos_t position = {.offset = running->address, .size = running->size};
++  esp_image_metadata_t metadata{};
++  err = esp_image_verify(ESP_IMAGE_VERIFY, &position, &metadata);
++  if (err != ESP_OK) {
++    ESP_LOGE(TAG, "The written firmware does not verify (err=0x%X)", err);
++    return OTA_RESPONSE_ERROR_UPDATE_END;
++  }
++  ESP_LOGI(TAG, "Firmware updated");
++  return OTA_RESPONSE_OK;
++}
++
++}
++
++#endif

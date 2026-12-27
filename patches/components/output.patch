@@ -1,0 +1,12 @@
+diff --git a/esphome/components/output/__init__.py b/esphome/components/output/__init__.py
+index d1bbc2908caf1a6fcefbfcae59925915c550c4b6..bc12368a84861178bc1823945738c974cfc54f5a 100644
+--- a/esphome/components/output/__init__.py
++++ b/esphome/components/output/__init__.py
+@@ -24,6 +24,7 @@ from esphome.types import ConfigType
+ CODEOWNERS = ["@esphome/core"]
+ IS_PLATFORM_COMPONENT = True
+ DOMAIN = "output"
++PACKAGE_CORE_DEFINES = ("USE_OUTPUT", "USE_OUTPUT_FLOAT_POWER_SCALING")
+ 
+ CONF_ZERO_MEANS_ZERO = "zero_means_zero"
+ 

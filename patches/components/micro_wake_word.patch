@@ -1,0 +1,61 @@
+diff --git a/esphome/components/micro_wake_word/micro_wake_word.cpp b/esphome/components/micro_wake_word/micro_wake_word.cpp
+index 39f009f07e43bf5baf5c1331e540941c77396cfe..e0acdb4b4f7f9eb7b99c256ae21a72d156bf23ef 100644
+--- a/esphome/components/micro_wake_word/micro_wake_word.cpp
++++ b/esphome/components/micro_wake_word/micro_wake_word.cpp
+@@ -513,6 +513,10 @@ void MicroWakeWord::loop() {
+ }
+ 
+ void MicroWakeWord::start() {
++  if (this->safe_suspended_) {
++    this->safe_resume_ = true;
++    return;
++  }
+   if (!this->is_ready()) {
+     ESP_LOGW(TAG, "Wake word detection can't start as the component hasn't been setup yet");
+     return;
+@@ -540,6 +544,23 @@ void MicroWakeWord::stop() {
+   this->want_running_ = false;
+ }
+ 
++bool MicroWakeWord::safe_mode_suspend() {
++  if (!this->safe_suspended_) {
++    this->safe_suspended_ = true;
++    this->safe_resume_ = this->want_running_ || this->state_ != State::STOPPED;
++    this->stop();
++  }
++  return this->state_ == State::STOPPED;
++}
++
++void MicroWakeWord::safe_mode_resume() {
++  if (!this->safe_suspended_)
++    return;
++  this->safe_suspended_ = false;
++  if (this->safe_resume_)
++    this->start();
++}
++
+ bool MicroWakeWord::teardown() {
+   if (this->event_group_ == nullptr)
+     return true;
+diff --git a/esphome/components/micro_wake_word/micro_wake_word.h b/esphome/components/micro_wake_word/micro_wake_word.h
+index 1f568874a0f73e5a9f5a2bb068a4dd4462347196..7b48db5b001ea8112fee674a0e29f7ec76244bc0 100644
+--- a/esphome/components/micro_wake_word/micro_wake_word.h
++++ b/esphome/components/micro_wake_word/micro_wake_word.h
+@@ -52,6 +52,8 @@ class MicroWakeWord final : public Component
+   void start();
+   void stop();
+ 
++  bool safe_mode_suspend() override;
++  void safe_mode_resume() override;
+   bool teardown() override;
+ 
+   bool is_running() const { return this->state_ != State::STOPPED; }
+@@ -145,6 +147,8 @@ class MicroWakeWord final : public Component
+ 
+   // The last start() or stop() request; loop() moves the state toward it
+   bool want_running_{false};
++  bool safe_suspended_{false};
++  bool safe_resume_{false};
+ 
+   bool stop_after_detection_;
+ 

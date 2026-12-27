@@ -1,0 +1,1211 @@
+diff --git a/esphome/components/lvgl/__init__.py b/esphome/components/lvgl/__init__.py
+index d7f9876a8744ae47d03fdf855e92336769f1df87..36bddbb9b7012543c1904ec4ec6331c2d345e811 100644
+--- a/esphome/components/lvgl/__init__.py
++++ b/esphome/components/lvgl/__init__.py
+@@ -29,6 +29,7 @@ from esphome.components.esp32 import (
+ )
+ from esphome.components.image import (
+     CONF_OPAQUE,
++    CONF_TRANSPARENCY,
+     IMAGE_TYPE,
+     ImageBinary,
+     ImageGrayscale,
+@@ -133,6 +134,7 @@ from .widgets import (
+     Widget,
+     add_widgets,
+     get_screen_active,
++    lvgl_unit,
+     set_obj_properties,
+ )
+ from .widgets.keyboard import attach_textareas
+@@ -380,6 +382,96 @@ def final_validation(config_list):
+     validate_menu_pages(global_config)
+ 
+ 
++def _register_core_widgets(configs, owned) -> None:
++    from .schemas import WIDGET_TYPES
++    from .widgets import get_widget_map
++
++    widget_map = get_widget_map()
++
++    def external(wid, wtype):
++        if wid not in owned and wid not in widget_map:
++            Widget.create(wid, MockObj(wid.id, "->"), wtype, {})
++
++    stack = list(configs)
++    while stack:
++        item = stack.pop()
++        if isinstance(item, list):
++            stack.extend(item)
++            continue
++        if not isinstance(item, dict):
++            continue
++        for pconf in item.get(CONF_PAGES, ()) if isinstance(item.get(CONF_PAGES), list) else ():
++            if isinstance(pconf, dict) and CONF_ID in pconf:
++                external(pconf[CONF_ID], page_spec)
++        if len(item) == 1:
++            key, value = next(iter(item.items()))
++            if key in WIDGET_TYPES and isinstance(value, dict) and CONF_ID in value:
++                external(value[CONF_ID], WIDGET_TYPES[key])
++        stack.extend(item.values())
++
++
++def lvgl_trigger_unit(conf):
++    return ("lvgl", str(conf[CONF_TRIGGER_ID]))
++
++
++async def _wait_for_fonts():
++    # In a package pass the fonts of other packages never resolve
++    owned = CORE.data.get("package_manager_owned")
++    for font in df.get_esphome_fonts_used():
++        if owned is None or font in owned:
++            await cg.get_variable(font)
++
++
++async def _package_to_code(configs):
++    from .widgets.lv_list import finish_list_triggers
++
++    await _wait_for_fonts()
++
++    _register_core_widgets(
++        CORE.config.get(DOMAIN, []), CORE.data.get("package_manager_owned", set())
++    )
++    for config in configs:
++        lv_component = await cg.get_variable(config[CONF_ID])
++        Widget.create(config[CONF_ID], lv_component, LvScrActType(), config)
++        async with LvContext():
++            await theme_to_code(config)
++        async with LvContext():
++            await gradients_to_code(config)
++            await styles_to_code(config)
++            if df.CONF_WIDGETS in config:
++                await add_widgets(get_screen_active(lv_component), config)
++            await add_pages(lv_component, config)
++            await layers_to_code(lv_component, config)
++            await msgboxes_to_code(lv_component, config)
++            for animation in config.get(CONF_ANIMATIONS, []):
++                with CORE.codegen_unit(lvgl_unit(animation)):
++                    await animations_to_code([animation])
++        if (bindings := config.get(CONF_KEY_BINDINGS)) and bindings.get("actions"):
++            from .hid_input import key_binding_actions_to_code
++
++            await key_binding_actions_to_code(bindings)
++    async with LvContext():
++        await finish_list_triggers()
++        await generate_triggers()
++        await generate_align_tos(configs[0])
++        await attach_textareas()
++        for config in configs:
++            lv_component = await cg.get_variable(config[CONF_ID])
++            await add_animation_triggers(config.get(CONF_ANIMATIONS, []))
++            await generate_page_triggers(config)
++            for conf in config.get(CONF_ON_IDLE, ()):
++                cg.add_define("USE_LVGL_IDLE_TRIGGER")
++                with CORE.codegen_unit(lvgl_trigger_unit(conf)):
++                    cg.new_Pvariable(conf[CONF_TRIGGER_ID])
++                    await build_callback_automation(lv_component, "add_on_idle_callback", [], conf, when=_IDLE_WHEN)
++            for trigger_name, define in SIMPLE_TRIGGERS.items():
++                if conf := config.get(trigger_name):
++                    cg.add_define(define)
++                    with CORE.codegen_unit(lvgl_trigger_unit(conf)):
++                        callback = await build_trigger_callback([], conf, [])
++                        cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
++
++
+ DEPTH_IMAGE_FORMATS = {
+     16: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+     32: ("I1", "A8", "RGB565", "RGB565A8", "RGB888", "ARGB8888"),
+@@ -387,6 +479,13 @@ DEPTH_IMAGE_FORMATS = {
+ 
+ 
+ async def to_code(configs):
++    owned = {str(item) for item in CORE.data.get("package_manager_owned", set())}
++    if "package_manager" in CORE.config:
++        from esphome.components.package_manager.build import package_pass
++
++        if package_pass() and not any(str(config[CONF_ID]) in owned for config in configs):
++            await _package_to_code(configs)
++            return
+     config_0 = configs[0]
+     # Global configuration
+     if CORE.is_esp32:
+@@ -428,6 +527,8 @@ async def to_code(configs):
+     df.add_define("LV_USE_STDLIB_MALLOC", "LV_STDLIB_CUSTOM")
+     df.add_define("LV_DEF_REFR_PERIOD", "16")
+     cg.add_define("USE_LVGL")
++    if config_0.get("config_cache"):
++        cg.add_define("USE_LVGL_CONFIG_CACHE")
+     # suppress default enabling of extra widgets
+     # cg.add_define("LV_KCONFIG_PRESENT")
+     # Always enable - lots of things use it.
+@@ -466,8 +567,7 @@ async def to_code(configs):
+         cg.add_build_flag("-Isrc")
+ 
+     cg.add_global(lvgl_ns.using)
+-    for font in df.get_esphome_fonts_used():
+-        await cg.get_variable(font)
++    await _wait_for_fonts()
+     default_font = config_0[df.CONF_DEFAULT_FONT]
+     if not lvalid.is_lv_font(default_font):
+         df.add_define(
+@@ -558,7 +658,9 @@ async def to_code(configs):
+             await layers_to_code(lv_component, config)
+             await lvgl_update(lv_component, config)
+             await msgboxes_to_code(lv_component, config)
+-            await animations_to_code(config.get(CONF_ANIMATIONS, []))
++            for animation in config.get(CONF_ANIMATIONS, []):
++                with CORE.codegen_unit(lvgl_unit(animation)):
++                    await animations_to_code([animation])
+ 
+     async with LvContext():
+         # Local import to avoid circularity
+@@ -576,20 +678,22 @@ async def to_code(configs):
+             await initial_focus_to_code(config)
+             for conf in config.get(CONF_ON_IDLE, ()):
+                 cg.add_define("USE_LVGL_IDLE_TRIGGER")
+-                # The detector must exist before the automation that names it is built
+-                cg.new_Pvariable(conf[CONF_TRIGGER_ID])
+-                await build_callback_automation(
+-                    lv_component,
+-                    "add_on_idle_callback",
+-                    [],
+-                    conf,
+-                    when=_IDLE_WHEN,
+-                )
++                with CORE.codegen_unit(lvgl_trigger_unit(conf)):
++                    # The detector must exist before the automation that names it is built
++                    cg.new_Pvariable(conf[CONF_TRIGGER_ID])
++                    await build_callback_automation(
++                        lv_component,
++                        "add_on_idle_callback",
++                        [],
++                        conf,
++                        when=_IDLE_WHEN,
++                    )
+             for trigger_name, define in SIMPLE_TRIGGERS.items():
+                 if conf := config.get(trigger_name):
+                     cg.add_define(define)
+-                    callback = await build_trigger_callback([], conf, [])
+-                    cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
++                    with CORE.codegen_unit(lvgl_trigger_unit(conf)):
++                        callback = await build_trigger_callback([], conf, [])
++                        cg.add(getattr(lv_component, f"set_{trigger_name}")(callback))
+ 
+     # This must be done after all widgets are created
+     if (CORE.config.get("package_manager") or {}).get("packages"):
+@@ -614,11 +718,24 @@ async def to_code(configs):
+     lv_image_formats = {"RGB565", display_format, "ARGB8888"}
+     lv_image_formats.update(DEPTH_IMAGE_FORMATS[config_0[CONF_COLOR_DEPTH]])
+ 
++    pass_owned = CORE.data.get("package_manager_owned")
+     for image_id in get_lv_images_used():
+-        await cg.get_variable(image_id)
+-        metadata = get_image_metadata(image_id.id)
+-        image_type = IMAGE_TYPE[metadata.image_type]
+-        transparent = metadata.transparency != CONF_OPAQUE
++        metadata = None
++        if pass_owned is None or image_id in pass_owned:
++            await cg.get_variable(image_id)
++            metadata = get_image_metadata(image_id.id)
++        if metadata is not None:
++            type_name, transparency = metadata.image_type, metadata.transparency
++        else:
++            image_conf = next(
++                conf
++                for conf in CORE.config.get("image", [])
++                if str(conf[CONF_ID]) == image_id.id
++            )
++            type_name = image_conf[CONF_TYPE]
++            transparency = image_conf.get(CONF_TRANSPARENCY, CONF_OPAQUE)
++        image_type = IMAGE_TYPE[type_name]
++        transparent = transparency != CONF_OPAQUE
+         if image_type == ImageBinary:
+             lv_image_formats.add("I1")
+         if image_type == ImageGrayscale:
+@@ -688,6 +805,7 @@ LVGL_TOP_LEVEL_SCHEMA = (
+             ),  # 32 = RGB888 (3 bytes/px) on ESP32-P4
+             cv.Optional(df.CONF_DEFAULT_FONT, default="montserrat_14"): lvalid.lv_font,
+             cv.Optional(df.CONF_FULL_REFRESH, default=False): cv.boolean,
++            cv.Optional("config_cache", default=False): cv.boolean,
+             cv.Optional(df.CONF_UPDATE_WHEN_DISPLAY_IDLE, default=False): cv.boolean,
+             cv.Optional(df.CONF_REFRESH_INTERVAL): cv.positive_time_period_milliseconds,
+             cv.Optional(CONF_DRAW_ROUNDING, default=2): cv.positive_int,
+diff --git a/esphome/components/lvgl/animation.py b/esphome/components/lvgl/animation.py
+index 1c7380b63a40644488d6996b69c2d705101d56e2..28e0161b46deaf45dfaf53c182dc683e18630199 100644
+--- a/esphome/components/lvgl/animation.py
++++ b/esphome/components/lvgl/animation.py
+@@ -12,6 +12,7 @@ from esphome.const import (
+     CONF_TYPE,
+     CONF_WEIGHT,
+ )
++from esphome.core import CORE
+ from esphome.cpp_generator import MockObj, TemplateArguments
+ 
+ from ..const import CONF_LOOP, CONF_ON_STOP
+@@ -34,7 +35,7 @@ from .lv_validation import (
+ from .lvcode import LambdaContext, LvglComponent, context_action, lv_add, lv_global
+ from .schemas import STYLE_PROPS
+ from .types import LvAnimation, lv_color_t, lv_coord_t, lv_obj_t, lvgl_ns
+-from .widgets import get_widgets
++from .widgets import get_widgets, lvgl_unit
+ 
+ LvAnimationTimingRoundTrip = lvgl_ns.class_("LvAnimationTimingRoundTrip")
+ LvAnimationTimingEaseInOut = lvgl_ns.class_("LvAnimationTimingEaseInOut")
+@@ -232,8 +233,9 @@ async def add_animation_triggers(config):
+ 
+     for animation in config:
+         var = await cg.get_variable(animation[CONF_ID])
+-        await add_triggers(var, CONF_ON_START, animation.get(CONF_ON_START, []))
+-        await add_triggers(var, CONF_ON_STOP, animation.get(CONF_ON_STOP, []))
++        with CORE.codegen_unit(lvgl_unit(animation)):
++            await add_triggers(var, CONF_ON_START, animation.get(CONF_ON_START, []))
++            await add_triggers(var, CONF_ON_STOP, animation.get(CONF_ON_STOP, []))
+ 
+ 
+ @automation.register_action(
+diff --git a/esphome/components/lvgl/automation.py b/esphome/components/lvgl/automation.py
+index 0140c7c8d9b4b8fbde13faf9de247635596981ef..270498f143f790834825b3847c83314255139add 100644
+--- a/esphome/components/lvgl/automation.py
++++ b/esphome/components/lvgl/automation.py
+@@ -16,7 +16,7 @@ from esphome.const import (
+     CONF_TIMEOUT,
+     CONF_Y,
+ )
+-from esphome.core import Lambda
++from esphome.core import CORE, EsphomeError, Lambda
+ from esphome.cpp_generator import MockObj, StaticCastExpression
+ from esphome.cpp_types import nullptr
+ 
+@@ -32,6 +32,7 @@ from .defines import (
+     CONF_SCROLLBAR,
+     CONF_SHOW_SNOW,
+     CONF_TOP_LAYER,
++    CONF_WIDGETS,
+     PARTS,
+     add_warning,
+     get_focused_widgets,
+@@ -79,6 +80,7 @@ from .widgets import (
+     add_widgets,
+     get_screen_active,
+     get_widgets,
++    lvgl_unit,
+     set_obj_properties,
+ )
+ 
+@@ -87,19 +89,24 @@ from .widgets import (
+ # successive compilations / unit tests via ``CORE.reset()``.
+ 
+ 
++async def _layer_to_code(name: str, layer, conf):
++    with LocalVariable(name, lv_obj_t, layer) as layer_obj:
++        await set_obj_properties(Widget(layer_obj, layer_spec, conf), conf)
++    for widget in conf.get(CONF_WIDGETS, ()):
++        with CORE.codegen_unit(lvgl_unit(next(iter(widget.values())))):
++            with LocalVariable(name, lv_obj_t, layer) as layer_obj:
++                await add_widgets(Widget(layer_obj, layer_spec, conf), {CONF_WIDGETS: [widget]})
++
++
+ async def layers_to_code(lv_component, config):
+     if top_conf := config.get(CONF_TOP_LAYER):
+-        top_layer = lv_expr.display_get_layer_top(lv_component.get_disp())
+-        with LocalVariable("top_layer", lv_obj_t, top_layer) as top_layer_obj:
+-            top_w = Widget(top_layer_obj, layer_spec, top_conf)
+-            await set_obj_properties(top_w, top_conf)
+-            await add_widgets(top_w, top_conf)
++        await _layer_to_code(
++            "top_layer", lv_expr.display_get_layer_top(lv_component.get_disp()), top_conf
++        )
+     if bottom_conf := config.get(CONF_BOTTOM_LAYER):
+-        bottom_layer = lv_expr.display_get_layer_bottom(lv_component.get_disp())
+-        with LocalVariable("bottom_layer", lv_obj_t, bottom_layer) as bottom_layer_obj:
+-            bottom_w = Widget(bottom_layer_obj, layer_spec, bottom_conf)
+-            await set_obj_properties(bottom_w, bottom_conf)
+-            await add_widgets(bottom_w, bottom_conf)
++        await _layer_to_code(
++            "bottom_layer", lv_expr.display_get_layer_bottom(lv_component.get_disp()), bottom_conf
++        )
+ 
+ 
+ async def lvgl_update(lv_component, config):
+@@ -1049,8 +1056,25 @@ async def folder_pick_drop_to_code(config, action_id, template_arg, args):
+     return var
+ 
+ 
++CONF_PACKAGE_MANAGER_ID = "package_manager_id"
+ CONF_ENABLED = "enabled"
+ DisplayInvalidationAction = lvgl_ns.class_("DisplayInvalidationAction", automation.Action)
++ConfigGeneratedCondition = lvgl_ns.class_("ConfigGeneratedCondition", automation.Condition)
++ConfigRestoreAction = lvgl_ns.class_("ConfigRestoreAction", automation.Action)
++ConfigStoreAction = lvgl_ns.class_("ConfigStoreAction", automation.Action)
++
++
++PackageManagerClass = cg.esphome_ns.namespace("package_manager").class_("PackageManager", cg.Component)
++CONFIG_CACHE_SCHEMA = LVGL_SCHEMA.extend(
++    {cv.GenerateID(CONF_PACKAGE_MANAGER_ID): cv.use_id(PackageManagerClass)}
++)
++
++
++def _needs_config_cache(name):
++    lvgl_conf = CORE.config.get("lvgl")
++    entries = lvgl_conf if isinstance(lvgl_conf, list) else [lvgl_conf or {}]
++    if not any(isinstance(entry, dict) and entry.get("config_cache") for entry in entries):
++        raise EsphomeError(f"{name} needs lvgl config_cache: true")
+ 
+ 
+ @automation.register_action(
+@@ -1067,3 +1091,38 @@ async def display_invalidation_to_code(config, action_id, template_arg, args):
+     await cg.register_parented(var, config[CONF_LVGL_ID])
+     cg.add(var.set_enabled(await cg.templatable(config[CONF_ENABLED], args, cg.bool_)))
+     return var
++
++
++@automation.register_condition("lvgl.config.generated", ConfigGeneratedCondition, LVGL_SCHEMA)
++async def config_generated_to_code(config, condition_id, template_arg, args):
++    _needs_config_cache("lvgl.config.generated")
++    var = cg.new_Pvariable(condition_id, template_arg)
++    await cg.register_parented(var, config[CONF_LVGL_ID])
++    return var
++
++
++@automation.register_action(
++    "lvgl.config.restore",
++    ConfigRestoreAction,
++    CONFIG_CACHE_SCHEMA,
++)
++async def config_restore_to_code(config, action_id, template_arg, args):
++    _needs_config_cache("lvgl.config.restore")
++    var = cg.new_Pvariable(action_id, template_arg)
++    await cg.register_parented(var, config[CONF_LVGL_ID])
++    cg.add(var.set_manager(await cg.get_variable(config[CONF_PACKAGE_MANAGER_ID])))
++    return var
++
++
++@automation.register_action(
++    "lvgl.config.store",
++    ConfigStoreAction,
++    CONFIG_CACHE_SCHEMA,
++    synchronous=True,
++)
++async def config_store_to_code(config, action_id, template_arg, args):
++    _needs_config_cache("lvgl.config.store")
++    var = cg.new_Pvariable(action_id, template_arg)
++    await cg.register_parented(var, config[CONF_LVGL_ID])
++    cg.add(var.set_manager(await cg.get_variable(config[CONF_PACKAGE_MANAGER_ID])))
++    return var
+diff --git a/esphome/components/lvgl/encoders.py b/esphome/components/lvgl/encoders.py
+index 479448aa247df0bc7e7f166a91ebe2983ec28c8d..fbdcaf13f5e747523a692b20dca28a301538ee8c 100644
+--- a/esphome/components/lvgl/encoders.py
++++ b/esphome/components/lvgl/encoders.py
+@@ -4,6 +4,7 @@ from esphome.components.rotary_encoder import DOMAIN as ROTARY_ENCODER_DOMAIN
+ from esphome.components.rotary_encoder.sensor import RotaryEncoderSensor
+ import esphome.config_validation as cv
+ from esphome.const import CONF_GROUP, CONF_ID, CONF_SENSOR
++from esphome.core import CORE
+ 
+ from .defines import (
+     CONF_DEFAULT_GROUP,
+@@ -19,7 +20,7 @@ from .defines import (
+ from .lvcode import lv, lv_add, lv_assign, lv_expr, lv_Pvariable
+ from .schemas import ENCODER_SCHEMA
+ from .types import lv_group_t, lv_indev_type_t, lv_key_t
+-from .widgets import get_widgets
++from .widgets import get_widgets, widget_unit
+ 
+ ENCODERS_CONFIG = cv.ensure_list(
+     ENCODER_SCHEMA.extend(
+@@ -81,4 +82,5 @@ async def initial_focus_to_code(config):
+     for enc_conf in config[CONF_ENCODERS]:
+         if default_focus := enc_conf.get(CONF_INITIAL_FOCUS):
+             widget = await get_widgets(default_focus)
+-            lv.group_focus_obj(widget[0].obj)
++            with CORE.codegen_unit(widget_unit(widget[0])):
++                lv.group_focus_obj(widget[0].obj)
+diff --git a/esphome/components/lvgl/hid_input.py b/esphome/components/lvgl/hid_input.py
+index 33b4da60e06bb4277a54b328b4bdec53e42a6f69..2717599c8365cb384fd02af551f8a4ecf81358fd 100644
+--- a/esphome/components/lvgl/hid_input.py
++++ b/esphome/components/lvgl/hid_input.py
+@@ -257,6 +257,14 @@ async def key_bindings_to_code(config):
+     return var
+ 
+ 
++async def key_binding_actions_to_code(config):
++    var = await cg.get_variable(config[CONF_ID])
++    for action in config[CONF_ACTIONS]:
++        trigger = cg.new_Pvariable(action[CONF_TRIGGER_ID])
++        await automation.build_automation(trigger, [], action)
++        cg.add(var.add_action(action[CONF_NAME], _keys_expression([]), trigger, action.get(CONF_REPEAT, False)))
++
++
+ async def hid_inputs_to_code(lv_component, config, default_group):
+     bindings = None
+     if config.get(CONF_HID_KEYBOARDS) or CONF_REMOTE_INPUT in config or CONF_REGISTERED_HID_INPUTS in config:
+diff --git a/esphome/components/lvgl/key_bindings.cpp b/esphome/components/lvgl/key_bindings.cpp
+index b027821cc43b36226795e539c46e2016f4705863..d51dc8fd75d0eeebfa2bbca0def8292cc9531e97 100644
+--- a/esphome/components/lvgl/key_bindings.cpp
++++ b/esphome/components/lvgl/key_bindings.cpp
+@@ -161,6 +161,14 @@ void KeyBindings::add_action(const char *name, std::vector<Key> keys, Trigger<>
+     if (trigger == nullptr || action.trigger == trigger)
+       return;
+     action.trigger = trigger;
++    note_registration(
++        [](void *target, void *named, void *gone) {
++          for (auto &entry : static_cast<KeyBindings *>(target)->actions_) {
++            if (std::strcmp(entry.name, static_cast<const char *>(named)) == 0 && entry.trigger == gone)
++              entry.trigger = nullptr;
++          }
++        },
++        this, const_cast<char *>(name), trigger);
+     return;
+   }
+   this->actions_.push_back({name, std::move(keys), trigger, repeat});
+diff --git a/esphome/components/lvgl/keypads.py b/esphome/components/lvgl/keypads.py
+index 6f7fd208401bbf7676a31357182e9e8a69d06d35..618d959742e9bb2c517adb0d994d877276670084 100644
+--- a/esphome/components/lvgl/keypads.py
++++ b/esphome/components/lvgl/keypads.py
+@@ -2,6 +2,7 @@ import esphome.codegen as cg
+ from esphome.components.binary_sensor import BinarySensor
+ import esphome.config_validation as cv
+ from esphome.const import CONF_GROUP, CONF_ID
++from esphome.core import CORE
+ 
+ from .defines import (
+     CONF_ENCODERS,
+@@ -10,11 +11,13 @@ from .defines import (
+     CONF_LONG_PRESS_REPEAT_TIME,
+     CONF_LONG_PRESS_TIME,
+     add_lv_use,
++    get_widget_map,
+     literal,
+ )
+ from .lvcode import lv, lv_assign, lv_expr, lv_Pvariable
+ from .schemas import ENCODER_SCHEMA
+ from .types import lv_group_t, lv_indev_type_t
++from .widgets import widget_unit
+ 
+ KEYPAD_KEYS = (
+     "up",
+@@ -72,4 +75,5 @@ async def initial_focus_to_code(config):
+     for enc_conf in config[CONF_ENCODERS]:
+         if default_focus := enc_conf.get(CONF_INITIAL_FOCUS):
+             obj = await cg.get_variable(default_focus)
+-            lv.group_focus_obj(obj)
++            with CORE.codegen_unit(widget_unit(get_widget_map().get(default_focus))):
++                lv.group_focus_obj(obj)
+diff --git a/esphome/components/lvgl/lvgl_esphome.cpp b/esphome/components/lvgl/lvgl_esphome.cpp
+index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a0347299e98 100644
+--- a/esphome/components/lvgl/lvgl_esphome.cpp
++++ b/esphome/components/lvgl/lvgl_esphome.cpp
+@@ -16,6 +16,9 @@
+ #include "misc/lv_text_private.h"
+ #ifdef USE_LVGL_CONFIG_CACHE
+ #include "esp_rom_crc.h"
++#ifdef USE_SAFE_MODE_SPLIT
++#include "esphome/components/safe_mode/safe_mode.h"
++#endif
+ #endif
+ #ifdef USE_LVGL_MENU
+ #include "widgets/menu/lv_menu_private.h"
+@@ -298,11 +301,34 @@ void set_rtl_text(bool on) {
+ void set_rtl_text(bool on) {}
+ #endif
+ 
++static void remove_event_cb(void *obj, void *callback, void *user_data) {
++  lv_obj_remove_event_cb_with_user_data(static_cast<lv_obj_t *>(obj), reinterpret_cast<lv_event_cb_t>(callback),
++                                        user_data);
++}
++
++static void remove_display_event_cb(void *disp, void *callback, void *user_data) {
++  lv_display_remove_event_cb_with_user_data(static_cast<lv_display_t *>(disp),
++                                            reinterpret_cast<lv_event_cb_t>(callback), user_data);
++}
++
++static void forget_event_target(lv_event_t *e) { note_registration_target_gone(lv_event_get_current_target(e)); }
++
++static void note_event_cb(lv_obj_t *obj, lv_event_cb_t callback, void *user_data) {
++  if (!note_registration(remove_event_cb, obj, reinterpret_cast<void *>(callback), user_data))
++    return;
++  for (uint32_t i = lv_obj_get_event_count(obj); i > 0; i--) {
++    if (lv_event_dsc_get_cb(lv_obj_get_event_dsc(obj, i - 1)) == forget_event_target)
++      return;
++  }
++  lv_obj_add_event_cb(obj, forget_event_target, LV_EVENT_DELETE, nullptr);
++}
++
+ void LvglComponent::add_event_cb(lv_obj_t *obj, event_callback_t callback, lv_event_code_t event, void *user_data) {
+ #ifdef COMPONENT_AS_LIB_SDKCONFIG
+   lv_obj_add_event_cb(obj, callback, event, user_data);
+ #else
+-  lv_obj_add_event_cb(obj, callback, event, user_data);
++  if (lv_obj_add_event_cb(obj, callback, event, user_data) != nullptr)
++    note_event_cb(obj, callback, user_data);
+ #endif
+ }
+ 
+@@ -333,6 +359,8 @@ extern "C" lv_event_dsc_t *__wrap_lv_obj_add_event_cb(lv_obj_t *obj, lv_event_cb
+ #else
+   lv_event_dsc_t *dsc = lv_obj_add_event_cb(obj, event_cb, filter, user_data);
+ #endif
++  if (dsc != nullptr)
++    note_event_cb(obj, event_cb, user_data);
+   return dsc;
+ }
+ 
+@@ -343,6 +371,8 @@ extern "C" lv_event_dsc_t *__wrap_lv_display_add_event_cb(lv_display_t *disp, lv
+ #else
+   lv_event_dsc_t *dsc = lv_display_add_event_cb(disp, event_cb, filter, user_data);
+ #endif
++  if (dsc != nullptr)
++    note_registration(remove_display_event_cb, disp, reinterpret_cast<void *>(event_cb), user_data);
+   return dsc;
+ }
+ 
+@@ -376,11 +406,36 @@ void LvglComponent::lv_obj_set_custom_flag(lv_obj_t *obj, lv_obj_flag_t flag, bo
+   }
+ }
+ 
++static void remove_page_registration(void *component, void *page, void *unused) {
++  static_cast<LvglComponent *>(component)->remove_page(static_cast<LvPageType *>(page));
++}
++
+ void LvglComponent::add_page(LvPageType *page) {
+   this->pages_.push_back(page);
+   page->set_parent(this);
+   lv_display_set_default(this->disp_);
+   page->setup(this->pages_.size() - 1);
++  note_registration(remove_page_registration, this, page, nullptr);
++}
++
++void LvglComponent::remove_page(LvPageType *page) {
++  auto it = std::find(this->pages_.begin(), this->pages_.end(), page);
++  if (it == this->pages_.end())
++    return;
++  const size_t index = it - this->pages_.begin();
++  const bool showing = page->obj != nullptr && lv_screen_active() == page->obj;
++  this->pages_.erase(it);
++  for (size_t i = index; i < this->pages_.size(); i++)
++    this->pages_[i]->index = i;
++  if (showing && !this->pages_.empty()) {
++    this->current_page_ = 0;
++    lv_screen_load(this->pages_[0]->obj);
++  } else if (this->current_page_ > index) {
++    this->current_page_--;
++  }
++  if (page->obj != nullptr)
++    lv_obj_delete(page->obj);
++  page->obj = nullptr;
+ }
+ 
+ void LvglComponent::show_page(size_t index, lv_screen_load_anim_t anim, uint32_t time) {
+@@ -1026,6 +1081,13 @@ bool LvglComponent::scanout_layer_start(lv_obj_t *marker) {
+   this->cam_marker_ = marker;
+   this->cam_shown_ = false;
+   this->cam_layer_reset_();
++  note_registration(
++      [](void *target, void *, void *marker) {
++        auto *self = static_cast<LvglComponent *>(target);
++        if (self->cam_marker_ == marker)
++          self->scanout_layer_stop();
++      },
++      this, __builtin_return_address(0), marker);
+   return true;
+ }
+ 
+@@ -3303,6 +3365,9 @@ void LvglComponent::update_orientation_() {
+     callback();
+ }
+ 
++static LvglComponent *stop_guard = nullptr;
++static bool lvgl_blocks_package_stop() { return stop_guard != nullptr && stop_guard->is_paused(); }
++
+ #ifdef USE_LVGL_CONFIG_CACHE
+ struct ConfigHeader {
+   uint32_t magic;
+@@ -3477,8 +3542,13 @@ bool LvglComponent::config_state_load(const uint8_t *data, size_t size, uint32_t
+   return true;
+ }
+ 
++static void clear_config_fingerprint(void *self, void *, void *) {
++  static_cast<LvglComponent *>(self)->config_fingerprint_fn_ = nullptr;
++}
++
+ void LvglComponent::set_config_fingerprint(std::function<uint32_t()> &&fingerprint) {
+   this->config_fingerprint_fn_ = std::move(fingerprint);
++  note_registration(clear_config_fingerprint, this, nullptr, nullptr);
+ }
+ 
+ void LvglComponent::config_restore(const uint8_t *data, size_t size) {
+@@ -3503,6 +3573,8 @@ void LvglComponent::for_each_group_object(lv_group_t *group, void (*callback)(lv
+ }
+ 
+ void LvglComponent::setup() {
++  stop_guard = this;
++  package_stop_blocked = lvgl_blocks_package_stop;
+ #ifdef USE_IMAGE
+   image_track_changes();
+ #endif
+@@ -3650,6 +3722,12 @@ void LvglComponent::loop() {
+   }
+ #endif
+ #ifdef USE_LVGL_CONFIG_CACHE
++#ifdef USE_SAFE_MODE_SPLIT
++  if (this->config_held_ && safe_mode::global_safe_mode_component != nullptr &&
++      safe_mode::global_safe_mode_component->get_target_level() < safe_mode::LEVEL_NORMAL &&
++      safe_mode::global_safe_mode_component->tiers_ready())
++    this->config_state_generate();
++#endif
+   hold = hold || this->config_held_;
+ #endif
+ #if defined(USE_LVGL_VECTOR) && defined(USE_ESP32)
+@@ -3989,8 +4067,14 @@ static void image_changed(image::Image *image, bool gone) {
+   }
+ }
+ 
++static void image_untrack(void *, void *, void *) {
++  if (image::image_change_hook == &image_changed)
++    image::image_change_hook = nullptr;
++}
++
+ void image_track_changes() {
+   image::image_change_hook = &image_changed;
++  note_registration(&image_untrack, nullptr, nullptr, nullptr);
+ }
+ #endif
+ 
+diff --git a/esphome/components/lvgl/lvgl_esphome.h b/esphome/components/lvgl/lvgl_esphome.h
+index a2886db42147eb7e903da991a298b39a1dd44830..7cac5cd0ac9d68e21ab8ebb4e3d1d4866f599464 100644
+--- a/esphome/components/lvgl/lvgl_esphome.h
++++ b/esphome/components/lvgl/lvgl_esphome.h
+@@ -404,6 +404,7 @@ class LvglComponent final : public PollingComponent {
+ #endif
+ 
+   void add_page(LvPageType *page);
++  void remove_page(LvPageType *page);
+   void show_page(size_t index, lv_screen_load_anim_t anim, uint32_t time);
+   void show_next_page(lv_screen_load_anim_t anim, uint32_t time);
+   void show_prev_page(lv_screen_load_anim_t anim, uint32_t time);
+diff --git a/esphome/components/lvgl/trigger.py b/esphome/components/lvgl/trigger.py
+index 894a2740439e8b39381c646bfbaeb095f30065d0..b7e978c89d3eb98c40604719e629bcdadd747e78 100644
+--- a/esphome/components/lvgl/trigger.py
++++ b/esphome/components/lvgl/trigger.py
+@@ -8,6 +8,7 @@ from esphome.const import (
+     CONF_X,
+     CONF_Y,
+ )
++from esphome.core import CORE, ID
+ from esphome.core.config import StartupCallback
+ from esphome.cpp_generator import MockObj, new_Pvariable
+ from esphome.cpp_helpers import register_component
+@@ -43,12 +44,13 @@ from .lvcode import (
+     lvgl_static,
+ )
+ from .types import LV_EVENT, lv_point_t
+-from .widgets import LvScrActType, get_screen_active
++from .widgets import LvScrActType, get_screen_active, widget_unit
+ 
+ 
+ async def add_on_boot_triggers(triggers: list[ConfigType]) -> None:
+     for conf in triggers:
+-        await automation.build_component_automation(conf, StartupCallback, 390)
++        with CORE.codegen_unit(automation.automation_unit(conf)):
++            await automation.build_component_automation(conf, StartupCallback, 390)
+ 
+ 
+ async def generate_triggers():
+@@ -64,47 +66,52 @@ async def generate_triggers():
+     # buttonmatrix's or tabview's to_code registers its own child widgets), which
+     # would otherwise mutate this dict mid-iteration.
+     for w in list(get_widget_map().values()):
+-        config = w.config
+-        if isinstance(w.type, LvScrActType):
+-            w = get_screen_active(w.var)
+-
+-        if config:
+-            for event, conf in {
+-                event: conf for event, conf in config.items() if event in all_triggers
+-            }.items():
+-                conf = conf[0]
+-                w.set_flag(CONF_CLICKABLE, True)
+-                await add_trigger(conf, w, event)
+-
+-            for event, conf in {
+-                event: conf for event, conf in config.items() if event in SWIPE_TRIGGERS
+-            }.items():
+-                conf = conf[0]
+-                dir = event[9:].upper()
+-                dir = {"UP": "TOP", "DOWN": "BOTTOM"}.get(dir, dir)
+-                dir = DIRECTIONS.mapper(dir)
+-                w.set_flag(CONF_SCROLLABLE, False)
+-                selected = literal(
+-                    f"lv_indev_get_gesture_dir(lv_indev_active()) == {dir}"
+-                )
+-                await add_trigger(conf, w, "GESTURE", is_selected=selected)
+-
+-            for conf in config.get(CONF_ON_VALUE, ()):
+-                await add_trigger(
+-                    conf,
+-                    w,
+-                    LV_EVENT.VALUE_CHANGED,
+-                    UPDATE_EVENT,
+-                )
+-
+-            for conf in config.get(CONF_ON_UPDATE, ()):
+-                await add_trigger(
+-                    conf,
+-                    w,
+-                    UPDATE_EVENT,
+-                )
+-
+-            await add_on_boot_triggers(config.get(CONF_ON_BOOT, ()))
++        with CORE.codegen_unit(widget_unit(w)):
++            await _widget_triggers(w, all_triggers)
++
++
++async def _widget_triggers(w, all_triggers):
++    config = w.config
++    if isinstance(w.type, LvScrActType):
++        w = get_screen_active(w.var)
++
++    if config:
++        for event, conf in {
++            event: conf for event, conf in config.items() if event in all_triggers
++        }.items():
++            conf = conf[0]
++            w.set_flag(CONF_CLICKABLE, True)
++            await add_trigger(conf, w, event)
++
++        for event, conf in {
++            event: conf for event, conf in config.items() if event in SWIPE_TRIGGERS
++        }.items():
++            conf = conf[0]
++            dir = event[9:].upper()
++            dir = {"UP": "TOP", "DOWN": "BOTTOM"}.get(dir, dir)
++            dir = DIRECTIONS.mapper(dir)
++            w.set_flag(CONF_SCROLLABLE, False)
++            selected = literal(
++                f"lv_indev_get_gesture_dir(lv_indev_active()) == {dir}"
++            )
++            await add_trigger(conf, w, "GESTURE", is_selected=selected)
++
++        for conf in config.get(CONF_ON_VALUE, ()):
++            await add_trigger(
++                conf,
++                w,
++                LV_EVENT.VALUE_CHANGED,
++                UPDATE_EVENT,
++            )
++
++        for conf in config.get(CONF_ON_UPDATE, ()):
++            await add_trigger(
++                conf,
++                w,
++                UPDATE_EVENT,
++            )
++
++        await add_on_boot_triggers(config.get(CONF_ON_BOOT, ()))
+ 
+ 
+ async def generate_align_tos(config: dict):
+@@ -119,17 +126,23 @@ async def generate_align_tos(config: dict):
+     align_tos = tuple(
+         w for w in widget_map.values() if w.config and CONF_ALIGN_TO in w.config
+     )
+-    if align_tos:
+-        async with LambdaContext(where="align_to") as context:
+-            for w in align_tos:
+-                align_to = w.config[CONF_ALIGN_TO]
+-                target = widget_map[align_to[CONF_ID]].obj
+-                align = literal(align_to[CONF_ALIGN])
+-                x = align_to[CONF_X]
+-                y = align_to[CONF_Y]
+-                lv.obj_align_to(w.obj, target, align, x, y)
++    groups: dict = {}
++    for w in align_tos:
++        groups.setdefault(widget_unit(w), []).append(w)
++    for index, (unit, group) in enumerate(groups.items()):
++        with CORE.codegen_unit(unit):
++            async with LambdaContext(where="align_to") as context:
++                for w in group:
++                    align_to = w.config[CONF_ALIGN_TO]
++                    target = widget_map[align_to[CONF_ID]].obj
++                    align = literal(align_to[CONF_ALIGN])
++                    x = align_to[CONF_X]
++                    y = align_to[CONF_Y]
++                    lv.obj_align_to(w.obj, target, align, x, y)
+ 
+             action_id = config[CONF_ALIGN_TO_LAMBDA_ID]
++            if index:
++                action_id = ID(f"{action_id.id}_{index}", is_declaration=True, type=action_id.type)
+             var = new_Pvariable(action_id, await context.get_lambda())
+             await register_component(var, {})
+ 
+diff --git a/esphome/components/lvgl/video_output.cpp b/esphome/components/lvgl/video_output.cpp
+index 8e5b4066532e99357ea60fb8ccbd08fcd91c0f89..3eeb27ff330ff3d9d67d4df6f076cfa1b0513b0a 100644
+--- a/esphome/components/lvgl/video_output.cpp
++++ b/esphome/components/lvgl/video_output.cpp
+@@ -768,6 +768,8 @@ bool VideoOutput::add_canvas(VideoCanvas *canvas) {
+     added = true;
+   }
+   portEXIT_CRITICAL(&this->lock_);
++  if (added)
++    note_registration(&VideoOutput::undo_canvas_, this, canvas, nullptr);
+   return added || listed;
+ }
+ 
+@@ -795,6 +797,18 @@ bool VideoOutput::unlist_(VideoCanvas *canvas, bool held) {
+   return gone;
+ }
+ 
++void VideoOutput::undo_canvas_(void *target, void *canvas, void *unused) {
++  auto *output = static_cast<VideoOutput *>(target);
++  auto *left = static_cast<VideoCanvas *>(canvas);
++  if (output->unlist_(left, false))
++    return;
++  if (left->is_open())
++    ESP_LOGE(TAG, "A canvas leaves the video output while it shows a picture");
++  left->close();
++  if (!output->unlist_(left, false) && !retry_registration_undo())
++    output->unlist_(left, true);
++}
++
+ void VideoCanvasEntry::setup() {
+   if (this->output_ != nullptr && this->output_->add_canvas(this->canvas_))
+     return;
+diff --git a/esphome/components/lvgl/video_output.h b/esphome/components/lvgl/video_output.h
+index b79697de55e38a6070d6e7205425f8fd0c495acf..195e35363e39800024979340391857d639f92ef0 100644
+--- a/esphome/components/lvgl/video_output.h
++++ b/esphome/components/lvgl/video_output.h
+@@ -205,6 +205,7 @@ class VideoOutput {
+   bool claim_on_(VideoCanvas *canvas, const Component *owner);
+   bool others_claimed_(const VideoCanvas *self) const;
+   bool unlist_(VideoCanvas *canvas, bool held);
++  static void undo_canvas_(void *target, void *canvas, void *unused);
+ 
+   VideoCanvas *canvases_[MAX_CANVASES]{};
+   uint8_t count_{0};
+diff --git a/esphome/components/lvgl/widgets/__init__.py b/esphome/components/lvgl/widgets/__init__.py
+index 995527261f22f21ecf5911fddf57ab9cce24ac16..dfe820deeb42dfbbc43ef42f634b4e18a250e997 100644
+--- a/esphome/components/lvgl/widgets/__init__.py
++++ b/esphome/components/lvgl/widgets/__init__.py
+@@ -16,7 +16,7 @@ from esphome.const import (
+     CONF_STATE,
+     CONF_TYPE,
+ )
+-from esphome.core import ID, EsphomeError, TimePeriod
++from esphome.core import CODEGEN_UNIT, CORE, ID, EsphomeError, TimePeriod
+ from esphome.coroutine import FakeAwaitable
+ from esphome.cpp_generator import MockObj, call_lambda
+ from esphome.schema_extractors import EnableSchemaExtraction
+@@ -371,6 +371,7 @@ class Widget:
+         name: ID | str, var: MockObj, wtype: WidgetType, config: dict | None = None
+     ) -> "Widget":
+         w = Widget(var, wtype, config)
++        w.unit = CODEGEN_UNIT.get()
+         get_widget_map()[name] = w
+         return w
+ 
+@@ -797,6 +798,17 @@ async def set_obj_properties(w: Widget, config):
+             )
+ 
+ 
++def widget_unit(widget):
++    return getattr(widget, "unit", None) or CODEGEN_UNIT.get()
++
++
++def lvgl_unit(config: dict):
++    current = CODEGEN_UNIT.get()
++    if current is not None and (current[0] != "lvgl" or isinstance(current[1], str)):
++        return current
++    return ("lvgl", str(config[CONF_ID]))
++
++
+ async def add_widgets(parent: Widget, config: dict):
+     """
+     Add all widgets to an object
+@@ -806,7 +818,8 @@ async def add_widgets(parent: Widget, config: dict):
+     """
+     for w in config.get(CONF_WIDGETS, ()):
+         w_type, w_cnfig = next(iter(w.items()))
+-        await widget_to_code(w_cnfig, w_type, parent.obj)
++        with CORE.codegen_unit(lvgl_unit(w_cnfig)):
++            await widget_to_code(w_cnfig, w_type, parent.obj)
+ 
+ 
+ def _widgets_depth(container: dict) -> int:
+diff --git a/esphome/components/lvgl/widgets/keyboard.py b/esphome/components/lvgl/widgets/keyboard.py
+index bd7f09077dd3cb231db4259a3330aaededeb8090..4b64c2c396a31ab3c3bef6d66ca88a82cdce9190 100644
+--- a/esphome/components/lvgl/widgets/keyboard.py
++++ b/esphome/components/lvgl/widgets/keyboard.py
+@@ -1,11 +1,12 @@
+ from esphome.components.key_provider import KeyProvider
+ import esphome.config_validation as cv
+ from esphome.const import CONF_ITEMS, CONF_MODE
++from esphome.core import CORE
+ from esphome.cpp_types import std_string
+ 
+ from ..defines import CONF_MAIN, KEYBOARD_MODES, get_widget_map, literal
+ from ..types import LvCompound, LvType
+-from . import Widget, WidgetType, get_widgets
++from . import Widget, WidgetType, get_widgets, widget_unit
+ from .buttonmatrix import CONF_BUTTONMATRIX
+ from .label import CONF_LABEL
+ from .textarea import CONF_TEXTAREA, lv_textarea_t
+@@ -67,9 +68,10 @@ class KeyboardType(WidgetType):
+ async def attach_textareas():
+     for w in get_widget_map().values():
+         if w.type == keyboard_spec and w.config.get(CONF_TEXTAREA):
+-            await w.set_property(
+-                CONF_TEXTAREA, (await get_widgets(w.config, CONF_TEXTAREA))[0].obj
+-            )
++            with CORE.codegen_unit(widget_unit(w)):
++                await w.set_property(
++                    CONF_TEXTAREA, (await get_widgets(w.config, CONF_TEXTAREA))[0].obj
++                )
+ 
+ 
+ keyboard_spec = KeyboardType()
+diff --git a/esphome/components/lvgl/widgets/lv_list.py b/esphome/components/lvgl/widgets/lv_list.py
+index c8094e3552e26a5d19d89c2c777b1e7b74f3fb9d..44c7bfdb1c9422588c136772c3f9e56a99427143 100644
+--- a/esphome/components/lvgl/widgets/lv_list.py
++++ b/esphome/components/lvgl/widgets/lv_list.py
+@@ -14,7 +14,7 @@ from esphome.const import (
+     CONF_ON_VALUE,
+     CONF_TEXT,
+ )
+-from esphome.core import ID
++from esphome.core import CORE, ID
+ from esphome.cpp_generator import MockObj
+ from esphome.schema_extractors import SCHEMA_EXTRACT, schema_extractor
+ 
+@@ -32,8 +32,8 @@ from ..defines import (
+     add_lv_use,
+     get_list_rows,
+     get_list_triggers,
+-    get_widget_map,
+     literal,
++    get_widget_map,
+ )
+ from ..lv_validation import lv_int, lv_text, padding
+ from ..lvcode import (
+@@ -57,6 +57,7 @@ from ..schemas import (
+ from ..trigger import add_trigger
+ from ..types import LV_EVENT, LvType, lv_obj_t
+ from . import (
++    widget_unit,
+     Widget,
+     WidgetType,
+     apply_debug_outline,
+@@ -116,9 +117,11 @@ async def finish_list_triggers() -> None:
+     Builds the body of every list's on_add/on_remove function, declared by ListType.on_create()
+     so that actions can call them first.
+     """
+-    for triggers in get_list_triggers().values():
++    for list_id, triggers in get_list_triggers().items():
++        unit = widget_unit(get_widget_map().get(list_id))
+         for build in triggers.builds:
+-            await build()
++            with CORE.codegen_unit(unit):
++                await build()
+ 
+ 
+ def _fire_index_triggers(functions: list[MockObj], index) -> None:
+diff --git a/esphome/components/lvgl/widgets/menu.py b/esphome/components/lvgl/widgets/menu.py
+index 94afe63a6b59e2663beab772e3e457fb4d262b14..c4ba34e34531809610ff1286d067ffaf765e9772 100644
+--- a/esphome/components/lvgl/widgets/menu.py
++++ b/esphome/components/lvgl/widgets/menu.py
+@@ -2,6 +2,7 @@ from esphome import automation
+ import esphome.codegen as cg
+ import esphome.config_validation as cv
+ from esphome.const import CONF_AUTOMATION_ID, CONF_BUTTON, CONF_ID, CONF_PAGES
++from esphome.core import CORE
+ from esphome.cpp_generator import MockObj
+ from esphome.final_validate import FinalValidateConfig
+ from esphome.types import ConfigType
+@@ -42,6 +43,7 @@ from ..lvcode import (
+ from ..schemas import container_schema, part_schema
+ from ..types import LV_EVENT, LvType, lv_obj_t, lv_obj_t_ptr, lvgl_ns
+ from . import (
++    widget_unit,
+     Widget,
+     WidgetType,
+     get_widget_,
+@@ -284,17 +286,18 @@ async def add_root_back_button_triggers() -> None:
+         if not isinstance(w.type, MenuType):
+             continue
+         for conf in w.config.get(CONF_ON_ROOT_BACK_BUTTON_CLICK, ()):
+-            fire = MockObj(await automation.build_trigger_callback([], conf, []))
+-            async with LambdaContext(
+-                EVENT_ARG, where=conf[CONF_AUTOMATION_ID]
+-            ) as context:
+-                with LvConditional(
+-                    lvgl_ns.lv_menu_back_button_is_root_click(w.obj, literal("event"))
+-                ):
+-                    lv_add(fire())
+-            lv_obj.add_event_cb(
+-                w.obj, await context.get_lambda(), LV_EVENT.CLICKED, cg.nullptr
+-            )
++            with CORE.codegen_unit(widget_unit(w)):
++                fire = MockObj(await automation.build_trigger_callback([], conf, []))
++                async with LambdaContext(
++                    EVENT_ARG, where=conf[CONF_AUTOMATION_ID]
++                ) as context:
++                    with LvConditional(
++                        lvgl_ns.lv_menu_back_button_is_root_click(w.obj, literal("event"))
++                    ):
++                        lv_add(fire())
++                lv_obj.add_event_cb(
++                    w.obj, await context.get_lambda(), LV_EVENT.CLICKED, cg.nullptr
++                )
+ 
+ 
+ def _record_set_page_action(config: ConfigType) -> ConfigType:
+diff --git a/esphome/components/lvgl/widgets/msgbox.py b/esphome/components/lvgl/widgets/msgbox.py
+index b7635ae68c645193f7a33c4bcd6559d706e2b539..09d9b54fd68fc55c48df7cfc6359dc0c396cc9b2 100644
+--- a/esphome/components/lvgl/widgets/msgbox.py
++++ b/esphome/components/lvgl/widgets/msgbox.py
+@@ -1,7 +1,7 @@
+ from esphome import codegen as cg, config_validation as cv
+ from esphome.components.const import CONF_BUTTONS
+ from esphome.const import CONF_BUTTON, CONF_HIDDEN, CONF_ID, CONF_TEXT
+-from esphome.core import ID
++from esphome.core import CORE, ID
+ from esphome.cpp_generator import MockObjClass
+ from esphome.cpp_types import nullptr
+ 
+@@ -34,6 +34,7 @@ from . import (
+     Widget,
+     WidgetType,
+     add_widgets,
++    lvgl_unit,
+     set_obj_properties,
+     widget_depth,
+     widget_to_code,
+@@ -206,4 +207,5 @@ def msgbox_depth(config: dict) -> int:
+ async def msgboxes_to_code(lv_component, config):
+     top_layer = lv_expr.disp_get_layer_top(lv_component.get_disp())
+     for conf in config.get(CONF_MSGBOXES, ()):
+-        await msgbox_to_code(top_layer, conf)
++        with CORE.codegen_unit(lvgl_unit(conf)):
++            await msgbox_to_code(top_layer, conf)
+diff --git a/esphome/components/lvgl/widgets/page.py b/esphome/components/lvgl/widgets/page.py
+index 5ace3ea3d6b3be40b3d33aa6bc242ca123842971..73315fcf9bb74fd7171a4726c79860ec924b7843 100644
+--- a/esphome/components/lvgl/widgets/page.py
++++ b/esphome/components/lvgl/widgets/page.py
+@@ -2,7 +2,7 @@ from esphome import automation, codegen as cg
+ from esphome.automation import ApplyAction
+ import esphome.config_validation as cv
+ from esphome.const import CONF_AUTOMATION_ID, CONF_ID, CONF_PAGES, CONF_TIME
+-from esphome.core import ID
++from esphome.core import CORE, ID
+ from esphome.cpp_generator import MockObj
+ from esphome.types import ConfigType, Expression, TemplateArgsType
+ 
+@@ -26,7 +26,7 @@ from ..lvcode import (
+ )
+ from ..schemas import LVGL_SCHEMA
+ from ..types import lv_page_t
+-from . import Widget, WidgetType, add_widgets, get_widgets, set_obj_properties
++from . import Widget, WidgetType, add_widgets, get_widgets, lvgl_unit, set_obj_properties
+ 
+ CONF_ON_LOAD = "on_load"
+ CONF_ON_UNLOAD = "on_unload"
+@@ -133,31 +133,37 @@ async def page_show_to_code(config, action_id, template_arg, args):
+ async def add_pages(lv_component, config):
+     lv_add(lv_component.set_page_wrap(config[CONF_PAGE_WRAP]))
+     for pconf in config.get(CONF_PAGES, ()):
+-        id = pconf[CONF_ID]
+-        skip = pconf[CONF_SKIP]
+-        var = cg.new_Pvariable(id, skip)
+-        page = Widget.create(id, var, page_spec, pconf)
+-        lv_add(lv_component.add_page(var))
+-        # Set outer config first
+-        await set_obj_properties(page, config)
+-        await set_obj_properties(page, pconf)
+-        await add_widgets(page, pconf)
++        with CORE.codegen_unit(lvgl_unit(pconf)):
++            id = pconf[CONF_ID]
++            skip = pconf[CONF_SKIP]
++            var = cg.new_Pvariable(id, skip)
++            page = Widget.create(id, var, page_spec, pconf)
++            lv_add(lv_component.add_page(var))
++            # Set outer config first
++            await set_obj_properties(page, config)
++            await set_obj_properties(page, pconf)
++            await add_widgets(page, pconf)
+ 
+ 
+ async def generate_page_triggers(config):
+     for pconf in config.get(CONF_PAGES, ()):
+         page = (await get_widgets(pconf))[0]
+-        for ev in (CONF_ON_LOAD, CONF_ON_UNLOAD):
+-            for loaded in pconf.get(ev, ()):
+-                fire = MockObj(await automation.build_trigger_callback([], loaded, []))
+-                async with LambdaContext(
+-                    EVENT_ARG, where=loaded[CONF_AUTOMATION_ID]
+-                ) as context:
+-                    lv_add(fire())
+-                lv_add(
+-                    lvgl_static.add_event_cb(
+-                        page.obj,
+-                        await context.get_lambda(),
+-                        literal(f"LV_EVENT_SCREEN_{ev[3:].upper()}_START"),
+-                    )
++        with CORE.codegen_unit(page.unit):
++            await _page_triggers(page, pconf)
++
++
++async def _page_triggers(page, pconf):
++    for ev in (CONF_ON_LOAD, CONF_ON_UNLOAD):
++        for loaded in pconf.get(ev, ()):
++            fire = MockObj(await automation.build_trigger_callback([], loaded, []))
++            async with LambdaContext(
++                EVENT_ARG, where=loaded[CONF_AUTOMATION_ID]
++            ) as context:
++                lv_add(fire())
++            lv_add(
++                lvgl_static.add_event_cb(
++                    page.obj,
++                    await context.get_lambda(),
++                    literal(f"LV_EVENT_SCREEN_{ev[3:].upper()}_START"),
+                 )
++            )
+diff --git a/esphome/components/lvgl/widgets/win.py b/esphome/components/lvgl/widgets/win.py
+index a0569087320331ff659f06370b44f5a59c12b430..68c729f39e8f7c611fb9207415978a70a8ce68f8 100644
+--- a/esphome/components/lvgl/widgets/win.py
++++ b/esphome/components/lvgl/widgets/win.py
+@@ -10,6 +10,7 @@ The window widget provides modal window functionality with:
+ 
+ import esphome.config_validation as cv
+ from esphome.const import CONF_ID
++from esphome.core import CORE
+ from esphome.cpp_generator import MockObj
+ from esphome.cpp_types import nullptr
+ 
+@@ -25,7 +26,7 @@ from ..defines import (
+ from ..lv_validation import lv_image, lv_int, lv_text
+ from ..lvcode import LocalVariable, lv, lv_assign, lv_expr, lv_obj, lv_Pvariable
+ from ..types import LvType, lv_obj_t, lvgl_ns
+-from . import Widget, WidgetType, add_widgets
++from . import Widget, WidgetType, add_widgets, lvgl_unit
+ from .button import button_spec, lv_button_t
+ from .obj import obj_spec
+ 
+@@ -64,11 +65,14 @@ class WindowType(WidgetType):
+     async def create_to_code(self, config: dict, parent: MockObj) -> Widget:
+         outer_config = {k: v for k, v in config.items() if k != CONF_WIDGETS}
+         w = await super().create_to_code(outer_config, parent)
+-        if CONF_WIDGETS in config:
+-            with LocalVariable(
+-                "win_content", lv_obj_t, lv_expr.win_get_content(w.obj)
+-            ) as content:
+-                await add_widgets(Widget(content, obj_spec, {}), config)
++        for widget in config.get(CONF_WIDGETS, ()):
++            with CORE.codegen_unit(lvgl_unit(next(iter(widget.values())))):
++                with LocalVariable(
++                    "win_content", lv_obj_t, lv_expr.win_get_content(w.obj)
++                ) as content:
++                    await add_widgets(
++                        Widget(content, obj_spec, {}), {CONF_WIDGETS: [widget]}
++                    )
+         return w
+ 
+     async def to_code(self, w: Widget, config):

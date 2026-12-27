@@ -1,0 +1,12 @@
+diff --git a/esphome/components/audio_codec_opus/__init__.py b/esphome/components/audio_codec_opus/__init__.py
+index 34022e372c987e057abee694d9f7201eb24466fc..8d457d2764b6d530d7dd364293a7a1abc185320d 100644
+--- a/esphome/components/audio_codec_opus/__init__.py
++++ b/esphome/components/audio_codec_opus/__init__.py
+@@ -6,6 +6,7 @@ from esphome.types import ConfigType
+ 
+ AUTO_LOAD = ["audio"]
+ CODEOWNERS = ["@p1ngb4ck"]
++PACKAGE_CORE_DEFINES = ("USE_AUDIO_OPUS_SUPPORT",)
+ 
+ CONFIG_SCHEMA = audio.codec_schema(audio.CONF_OPUS)
+ FINAL_VALIDATE_SCHEMA = audio.final_validate_opus_codec

@@ -1,0 +1,75 @@
+diff --git a/esphome/components/remote_base/__init__.py b/esphome/components/remote_base/__init__.py
+index 86000ac62f5d0ecb4112df153387d732a8dc707e..54f939c52892771a48942772b0dae53e0f8e5630 100644
+--- a/esphome/components/remote_base/__init__.py
++++ b/esphome/components/remote_base/__init__.py
+@@ -140,6 +140,15 @@ _request_listener_slot = cg.slot_counter(LISTENER_COUNT_DEFINE)
+ _request_dumper_slot = cg.slot_counter(DUMPER_COUNT_DEFINE)
+ 
+ 
++PACKAGE_LISTENER_SLOTS = 8
++
++
++async def to_code(config: ConfigType) -> None:
++    if "package_manager" in CORE.config:
++        for _ in range(PACKAGE_LISTENER_SLOTS):
++            _request_listener_slot("packages")
++
++
+ def add_listener(receiver: MockObj, listener: MockObj) -> None:
+     _request_listener_slot(str(receiver))
+     cg.add(receiver.register_listener(listener))
+@@ -239,11 +248,17 @@ def _request_protocol_if_in_tree(name: str) -> None:
+ 
+ 
+ # Only the protocol sources a configuration uses are compiled
+-FILTER_SOURCE_FILES = filter_source_files_from_defines(
++_filter_protocol_sources = filter_source_files_from_defines(
+     {f"{stem}_protocol.cpp": protocol_define(stem) for stem in _PROTOCOL_STEMS}
+ )
+ 
+ 
++def FILTER_SOURCE_FILES() -> list[str]:
++    if "package_manager" in CORE.config:
++        return []
++    return _filter_protocol_sources()
++
++
+ def register_binary_sensor(
+     name: str, type: MockObj, schema: cv.Schema | dict
+ ) -> Callable[[Callable[[MockObj, ConfigType], Any]], Callable]:
+diff --git a/esphome/components/remote_base/remote_base.cpp b/esphome/components/remote_base/remote_base.cpp
+index 580e531cb328594ac3ab7cc2dfdcc082b5fcc627..fb5527c4dd0a795e9e7cb03b775869bfc6e78dcd 100644
+--- a/esphome/components/remote_base/remote_base.cpp
++++ b/esphome/components/remote_base/remote_base.cpp
+@@ -112,6 +112,17 @@ void RemoteReceiverBase::register_listener(RemoteReceiverListener *listener) {
+     return;
+   }
+   this->listeners_.push_back(listener);
++  note_registration(&RemoteReceiverBase::undo_listener_, this, listener, nullptr);
++}
++
++void RemoteReceiverBase::undo_listener_(void *target, void *listener, void *) {
++  auto *self = static_cast<RemoteReceiverBase *>(target);
++  size_t kept = 0;
++  for (size_t i = 0; i < self->listeners_.size(); i++) {
++    if (self->listeners_[i] != listener)
++      self->listeners_[kept++] = self->listeners_[i];
++  }
++  self->listeners_.resize(kept);
+ }
+ #endif
+ 
+diff --git a/esphome/components/remote_base/remote_base.h b/esphome/components/remote_base/remote_base.h
+index 1ca6ca0ee4216dbb1bfb6e400b43188fb627b374..6ff1660f324081f9a952c38777b02a66c6f0e74e 100644
+--- a/esphome/components/remote_base/remote_base.h
++++ b/esphome/components/remote_base/remote_base.h
+@@ -399,6 +399,9 @@ class RemoteReceiverBase : public RemoteComponentBase {
+   }
+ 
+  protected:
++#ifdef REMOTE_BASE_LISTENER_COUNT
++  static void undo_listener_(void *target, void *listener, void *unused);
++#endif
+ #ifdef REMOTE_BASE_DUMPER_COUNT
+   void warn_extra_secondaries_();
+ #endif

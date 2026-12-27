@@ -1,0 +1,108 @@
+diff --git a/esphome/components/sd_storage/__init__.py b/esphome/components/sd_storage/__init__.py
+index 283713120cd99d6793d3927fbe7ab664070876a3..26ee6d6b3505ae898438dd974aa533d29330c481 100644
+--- a/esphome/components/sd_storage/__init__.py
++++ b/esphome/components/sd_storage/__init__.py
+@@ -12,6 +12,7 @@ from esphome.components.storage import (
+     CONF_MOUNT_PATH,
+     FILE_SYSTEM_SCHEMA_ENTRY,
+     MountableStorage,
++    fatfs_package_libs,
+     file_system_to_code,
+     final_validate_file_system,
+     register_mount_path,
+@@ -41,6 +42,25 @@ AUTO_LOAD = ["storage"]
+ # Several cards: the SDMMC host's two slots, and SPI cards on their own chip selects.
+ MULTI_CONF = True
+ 
++def _require_fatfs_in_core() -> None:
++    from esphome.components.storage import _esp32_exfat_enabled
++
++    esp32.require_vfs_dir()
++    esp32.require_vfs_select()
++    esp32.require_fatfs(1)
++    esp32.include_builtin_idf_component("fatfs")
++    esp32.include_builtin_idf_component("esp_vfs_fat")
++    if _esp32_exfat_enabled(CORE.config):
++        cg.add_define("USE_STORAGE_FILE_SYSTEM_SELECT")
++
++
++PACKAGE_CORE_REQUIRES = (_require_fatfs_in_core,)
++
++
++def PACKAGE_LIBS() -> list[dict]:
++    return [*fatfs_package_libs(sd_card=True), {"lib": "esp_driver_sdmmc", "may_be_empty": True}]
++
++
+ sd_storage_ns = cg.esphome_ns.namespace("sd_storage")
+ # MountableStorage parent makes SD ids valid targets for the generic storage.mount /
+ # storage.unmount actions (cv.use_id(MountableStorage) checks declared Python parents).
+@@ -102,6 +122,11 @@ TYPE_SD_MMC = "sd_mmc"
+ TYPE_SD_SPI = "sd_spi"
+ TYPE_SD_SPI_RUNTIME = "sd_spi_runtime"
+ 
++def PACKAGE_LIVE_OPTIONS(config):
++    if config.get(CONF_TYPE) != TYPE_SD_SPI_RUNTIME:
++        return ()
++    return (spi.CONF_SPI_ID, CONF_CS_PIN, CONF_MHZ)
++
+ 
+ def validate_spi_cs_config(config):
+     data3_pin_config = config.get(CONF_DATA3_PIN)
+@@ -287,6 +312,14 @@ CONFIG_SCHEMA = cv.All(
+ )
+ 
+ 
++def _in_package_pass() -> bool:
++    try:
++        from esphome.components.package_manager.build import package_pass
++    except ImportError:
++        return False
++    return package_pass()
++
++
+ def _reserved_pin_mask() -> int:
+     from esphome import pins as pin_registry
+     from esphome.components.esp32.gpio import _esp32_pin_specs
+@@ -329,17 +362,18 @@ def _final_validate_runtime_spi(config):
+     if config[CONF_TYPE] != TYPE_SD_SPI_RUNTIME:
+         return
+     fconf = fv.full_config.get()
+-    if "preferences" not in fconf:
+-        raise cv.Invalid(
+-            f"'{TYPE_SD_SPI_RUNTIME}' needs the preferences component (NVS slot sets)"
+-        )
+-    if not any(
+-        spi.CONF_NVS_PINS in bus and spi.CONF_INTERFACE_INDEX in bus
+-        for bus in fconf.get(CONF_SPI, [])
+-    ):
+-        raise cv.Invalid(
+-            f"'{TYPE_SD_SPI_RUNTIME}' needs a hardware SPI bus slot (spi: with nvs_pins)"
+-        )
++    if not _in_package_pass():
++        if "preferences" not in fconf:
++            raise cv.Invalid(
++                f"'{TYPE_SD_SPI_RUNTIME}' needs the preferences component (NVS slot sets)"
++            )
++        if not any(
++            spi.CONF_NVS_PINS in bus and spi.CONF_INTERFACE_INDEX in bus
++            for bus in fconf.get(CONF_SPI, [])
++        ):
++            raise cv.Invalid(
++                f"'{TYPE_SD_SPI_RUNTIME}' needs a hardware SPI bus slot (spi: with nvs_pins)"
++            )
+     partner_id = config.get(CONF_ALTERNATIVE_TO)
+     if partner_id is None:
+         return
+@@ -496,9 +530,10 @@ async def to_code(config):
+     if runtime_spi:
+         cg.add_define("USE_SD_STORAGE_SPI")
+         cg.add_define("USE_SD_STORAGE_SPI_RUNTIME")
+-        from esphome.components.preferences import _enable_backup_engine
++        if not _in_package_pass():
++            from esphome.components.preferences import _enable_backup_engine
+ 
+-        _enable_backup_engine()
++            _enable_backup_engine()
+         cg.add(var.set_runtime(True))
+         await cg.add_variable(var.set_spi_parent, config[spi.CONF_SPI_ID])
+         cg.add(var.set_cs_pin_number(config.get(CONF_CS_PIN, -1)))

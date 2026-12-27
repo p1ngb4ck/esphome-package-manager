@@ -1,0 +1,27 @@
+diff --git a/esphome/components/noise/noise_stream.h b/esphome/components/noise/noise_stream.h
+index b39e4c53c1f87a33c5145451ffc141422d535334..41df60a91747577aa07b796458ac37b47e96a60e 100644
+--- a/esphome/components/noise/noise_stream.h
++++ b/esphome/components/noise/noise_stream.h
+@@ -22,6 +22,10 @@
+ #include <string>
+ #endif
+ 
++namespace esphome {
++extern bool (*api_connected_hook)();
++}
++
+ namespace esphome::noise {
+ 
+ /** Noise_NNpsk0 session for a byte stream between two devices that share a key, in the api's frame format.
+@@ -318,9 +322,9 @@ class NoiseStream {
+         this->hold_ms_ = 0;
+       }
+     }
+-#if defined(USE_NOISE_SPARE_EPHEMERAL) && !defined(USE_API)
++#ifdef USE_NOISE_SPARE_EPHEMERAL
+     // With the api, APIServer::loop refills it under its connect grace
+-    if (!this->initiator_ && !has_spare_ephemeral()) {
++    if (api_connected_hook == nullptr && !this->initiator_ && !has_spare_ephemeral()) {
+       // Generating the key pair cannot be split across loop passes
+       UnavoidableBlockingScope scope;
+       prepare_spare_ephemeral();

@@ -1,0 +1,89 @@
+diff --git a/esphome/components/usb_cdrom/usb_cdrom.cpp b/esphome/components/usb_cdrom/usb_cdrom.cpp
+index 8a8439f4df5d3c3ada515d43bb92e53a1696dd98..df691279322e2418ea0b935346adbae85eef22f2 100644
+--- a/esphome/components/usb_cdrom/usb_cdrom.cpp
++++ b/esphome/components/usb_cdrom/usb_cdrom.cpp
+@@ -87,6 +87,11 @@ void CdromDrive::stop() {
+   }
+ }
+ 
++void CdromDrive::release_device() {
++  usb_storage::USBStorageDevice *dev = this->dev_;
++  dev->client_->close_device(*dev->dev_);
++}
++
+ bool CdromDrive::lock_(bool wait) {
+   return xSemaphoreTake(this->dev_->io_lock_, wait ? portMAX_DELAY : 0) == pdTRUE;
+ }
+@@ -358,11 +363,14 @@ void CdromDrive::request_mount_() {
+   this->check_mount_.store(true);
+   USBCdrom *owner = this->owner_;
+   CdromDrive *drive = this;
++  owner->mounts_out_++;
+   const StorageError err = storage::global_storage_worker->async_mount(this, [owner, drive](StorageError e) {
++    owner->mounts_out_--;
+     if (owner->has_drive(drive))
+       drive->on_mount_done(e);
+   });
+   if (err != StorageError::STORAGE_ERROR_OK) {
++    owner->mounts_out_--;
+     this->mount_pending_ = false;
+     this->check_mount_.store(false);
+   }
+@@ -511,6 +519,22 @@ void USBCdrom::loop() {
+   this->disable_loop();
+ }
+ 
++bool USBCdrom::teardown() {
++  if (!package_stopping)
++    return true;
++  if (this->mounts_out_ != 0)
++    return false;
++  bool done = true;
++  for (auto *drive : this->drives_) {
++    if (drive == nullptr)
++      continue;
++    done = false;
++    if (!storage::global_storage_worker->is_busy_with(drive))
++      drive->release_device();
++  }
++  return done;
++}
++
+ void USBCdrom::dump_config() {
+   ESP_LOGCONFIG(TAG,
+                 "USB CD/DVD:\n"
+diff --git a/esphome/components/usb_cdrom/usb_cdrom.h b/esphome/components/usb_cdrom/usb_cdrom.h
+index 864222ec1b78513007ecd557368c7094b1500c68..096b9b0f55ce72edf3d06f7e3dde9d915e671506 100644
+--- a/esphome/components/usb_cdrom/usb_cdrom.h
++++ b/esphome/components/usb_cdrom/usb_cdrom.h
+@@ -29,6 +29,7 @@ class CdromDrive : public storage::OpticalStorage {
+ 
+   bool start(const char *mount_path);
+   void stop();
++  void release_device();
+   void check_media();
+   storage::StorageError load();
+   void on_mount_done(storage::StorageError err);
+@@ -104,6 +105,7 @@ class USBCdrom : public Component, public usb_storage::CdromDriver {
+ 
+   void setup() override;
+   void loop() override;
++  bool teardown() override;
+   void dump_config() override;
+   float get_setup_priority() const override { return setup_priority::DATA; }
+ 
+@@ -115,11 +117,14 @@ class USBCdrom : public Component, public usb_storage::CdromDriver {
+   bool has_drive(const CdromDrive *drive) const;
+ 
+  protected:
++  friend class CdromDrive;
++
+   CdromDrive *find_(const char *mount_path) const;
+   void check_all_();
+ 
+   const char *base_{"/cdrom"};
+   uint8_t max_{1};
++  uint8_t mounts_out_{0};
+   uint32_t interval_ms_{2000};
+   CdromDrive *drives_[MAX_DRIVES]{};
+   LazyCallbackManager<void(const char *)> on_mounted_;

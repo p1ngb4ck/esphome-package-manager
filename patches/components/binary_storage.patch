@@ -1,0 +1,16 @@
+diff --git a/esphome/components/binary_storage/__init__.py b/esphome/components/binary_storage/__init__.py
+index 50c8c75ae1299cbf379eb73dd0bcd4f368885372..917d975d80783d5a140470be8cf902c79a0d237b 100644
+--- a/esphome/components/binary_storage/__init__.py
++++ b/esphome/components/binary_storage/__init__.py
+@@ -51,6 +51,11 @@ AUTO_LOAD = ["storage"]
+ DOMAIN = "binary_storage"
+ MULTI_CONF = True
+ MULTI_CONF_NO_DEFAULT = True
++PACKAGE_CORE_DEFINES = (
++    "USE_BINARY_STORAGE_I2C_EEPROM",
++    "USE_BINARY_STORAGE_I2C_FRAM",
++    "USE_BINARY_STORAGE_ONEWIRE_EEPROM",
++)
+ 
+ # Namespaces
+ binary_storage_ns = cg.esphome_ns.namespace("binary_storage")

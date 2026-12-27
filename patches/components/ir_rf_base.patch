@@ -1,0 +1,188 @@
+diff --git a/esphome/components/ir_rf_base/ir_rf_base.cpp b/esphome/components/ir_rf_base/ir_rf_base.cpp
+index fa45825fc1ba8a2b00a70a1ce87ef247270a6f54..e05c51aae4d0a3689d9320a74f94262d1d5583d1 100644
+--- a/esphome/components/ir_rf_base/ir_rf_base.cpp
++++ b/esphome/components/ir_rf_base/ir_rf_base.cpp
+@@ -8,6 +8,8 @@
+ #ifdef USE_API
+ #include "esphome/components/api/api_connection.h"
+ #include "esphome/components/api/api_server.h"
++#endif
++#ifdef USE_IR_RF_API_REPLY
+ #include "esphome/core/application.h"
+ #endif
+ 
+@@ -15,7 +17,18 @@ namespace esphome::ir_rf_base {
+ 
+ ESPHOME_LOG_TAG(TAG, "ir_rf");
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
++void (*IrRfEntity::receive_hook)(uint32_t device_id, uint32_t key, remote_base::RawTimingsView timings) = nullptr;
++bool (*IrRfEntity::reply_hook)(api::APIConnection *conn, uint32_t device_id, uint32_t key, bool sent) = nullptr;
++
++static bool send_transmit_complete(api::APIConnection *conn, uint32_t device_id, uint32_t key, bool sent) {
++#ifdef USE_API
++  return conn->send_infrared_rf_transmit_complete(device_id, key, sent);
++#else
++  return IrRfEntity::reply_hook != nullptr && IrRfEntity::reply_hook(conn, device_id, key, sent);
++#endif
++}
++
+ // A missing completion is answered as failed this long after the frame should have left the
+ // wire, and an owed reply the client never reads is dropped this long after the first refusal
+ static constexpr uint32_t API_REPLY_TIMEOUT_MS = 30000;
+@@ -26,7 +39,7 @@ static constexpr uint32_t API_REPLY_TIMEOUT_MS = 30000;
+ static constexpr uint16_t API_REPLY_MAX_AIR_TICKS = 30000;
+ #endif
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+ static uint16_t api_reply_ticks_from_now() {
+   return static_cast<uint16_t>((App.get_loop_component_start_time() >> 4) + (API_REPLY_TIMEOUT_MS >> 4));
+ }
+@@ -122,11 +135,20 @@ bool IrRfEntity::on_receive(remote_base::RemoteReceiveData data) {
+ #endif
+     api::global_api_server->send_infrared_rf_receive_event(device_id, this->get_entity_key(), data.get_raw_data());
+   }
++#elif defined(USE_IR_RF_API_REPLY)
++  if (IrRfEntity::receive_hook != nullptr && !this->is_internal()) {
++#ifdef USE_DEVICES
++    uint32_t device_id = this->get_device_id();
++#else
++    uint32_t device_id = 0;
++#endif
++    IrRfEntity::receive_hook(device_id, this->get_entity_key(), data.get_raw_data());
++  }
+ #endif
+   return false;  // Don't consume the event, allow other listeners to process it
+ }
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+ 
+ #ifdef USE_IR_RF_TRANSMIT_COMPLETE
+ void IrRfEntity::on_transmit_complete(remote_base::RemoteTransmitterBase *transmitter, uint16_t seq, bool sent) {
+@@ -160,8 +182,10 @@ void IrRfEntity::refuse_api_call_(api::APIConnection *conn) {
+   device_id = this->get_device_id();
+ #endif
+   // no slot to retry from; a drop here is covered by the client's own timeout
+-  if (!conn->send_infrared_rf_transmit_complete(device_id, this->get_entity_key(), false)) {
++  if (!send_transmit_complete(conn, device_id, this->get_entity_key(), false)) {
++#ifdef USE_API
+     API_LOG_MSG_DROPPED(TAG, "IR/RF reply");
++#endif
+   }
+ }
+ 
+@@ -180,8 +204,8 @@ bool IrRfEntity::send_api_reply_() {
+ #endif
+   // Refused by a full TCP buffer: the reply stays owed and loop() retries it, since a lost
+   // reply would stall the client's pacing for good (same shape as bluetooth_proxy)
+-  if (!this->api_reply_connection_->send_infrared_rf_transmit_complete(device_id, this->get_entity_key(),
+-                                                                       this->api_reply_ == ApiReply::API_REPLY_OWED_OK))
++  if (!send_transmit_complete(this->api_reply_connection_, device_id, this->get_entity_key(),
++                              this->api_reply_ == ApiReply::API_REPLY_OWED_OK))
+     return false;
+   this->clear_api_reply_();
+   return true;
+diff --git a/esphome/components/ir_rf_base/ir_rf_base.h b/esphome/components/ir_rf_base/ir_rf_base.h
+index c6dc87769686c407dd38b7d9ff2cb3228542c2b9..22211ae773787ec70a4e4e2b9bbf12c443960c99 100644
+--- a/esphome/components/ir_rf_base/ir_rf_base.h
++++ b/esphome/components/ir_rf_base/ir_rf_base.h
+@@ -12,7 +12,11 @@
+ #include <string>
+ #include <vector>
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#if defined(USE_IR_RF) && (defined(USE_API) || defined(USE_PACKAGE_MANAGER))
++#define USE_IR_RF_API_REPLY
++#endif
++
++#ifdef USE_IR_RF_API_REPLY
+ namespace esphome::api {
+ class APIConnection;
+ }  // namespace esphome::api
+@@ -48,14 +52,14 @@ class IrRfCallData {
+   /// Get the repeat count
+   uint32_t get_repeat_count() const { return this->repeat_count_; }
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   /// True for a frame an API client is waiting on
+   bool wants_api_reply() const { return this->api_connection_ != nullptr; }
+ #endif
+ 
+  protected:
+   uint32_t repeat_count_{1};
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   api::APIConnection *api_connection_{nullptr};
+ #endif
+   // Pointer to vector-based timings (caller-owned, must outlive perform())
+@@ -112,10 +116,12 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
+   void on_transmit_complete(remote_base::RemoteTransmitterBase *transmitter, uint16_t seq, bool sent);
+ #endif
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   void loop() override;
+   /// The API server calls this when a client disconnects, so no reply goes to a stale pointer
+   void on_api_connection_closed(api::APIConnection *conn);
++  static void (*receive_hook)(uint32_t device_id, uint32_t key, remote_base::RawTimingsView timings);
++  static bool (*reply_hook)(api::APIConnection *conn, uint32_t device_id, uint32_t key, bool sent);
+ #endif
+ 
+  protected:
+@@ -123,7 +129,7 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
+ 
+   /// Hands the call's timings to the transmitter; the default transmit path of both entity types
+   bool transmit_raw_(const IrRfCallData &call, uint32_t carrier_frequency_hz);
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   // One reply slot: a pacing client has at most one transmit outstanding, and a second request
+   // from an unpaced client displaces the first. Retried and expired from loop(), which only
+   // runs while a reply is pending; polling the expiry there costs nothing while idle, where a
+@@ -167,7 +173,7 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
+ 
+   remote_base::RemoteReceiverBase *receiver_{nullptr};
+   remote_base::RemoteTransmitterBase *transmitter_{nullptr};
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   // 16 ms ticks: 30 s for completion (plus capped air time) or for delivering an owed reply
+   uint16_t api_reply_deadline_{0};
+ #endif
+@@ -177,7 +183,7 @@ class IrRfEntity : public Component, public EntityBase, public remote_base::Remo
+   // short members last, so the derived traits start on the next word without a gap
+   bool supports_transmitter_{false};
+   bool supports_receiver_{false};
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   ApiReply api_reply_{ApiReply::API_REPLY_NONE};
+ #endif
+ };
+@@ -235,7 +241,7 @@ template<typename Call, typename Entity> class IrRfCall : public IrRfCallData {
+     return this->self_();
+   }
+ 
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+   /// Reply to this API client once the frame has left the transmitter (API 1.18+)
+   Call &set_api_connection(api::APIConnection *conn) {
+     this->api_connection_ = conn;
+@@ -250,14 +256,14 @@ template<typename Call, typename Entity> class IrRfCall : public IrRfCallData {
+     if (parent == nullptr)
+       return false;
+     parent->on_call_(this->self_());
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+     // Before control(): blocking transmitters report completion from inside it, and the
+     // non-blocking RMT path flushes the previous frame's completion there
+     if (this->api_connection_ != nullptr && !parent->expect_api_reply_(this->api_connection_))
+       return false;
+ #endif
+     const bool started = parent->control(this->self_());
+-#if defined(USE_API) && defined(USE_IR_RF)
++#ifdef USE_IR_RF_API_REPLY
+     if (this->api_connection_ != nullptr)
+       parent->settle_api_reply_(started);
+ #endif

@@ -1,0 +1,61 @@
+diff --git a/esphome/components/font/font.cpp b/esphome/components/font/font.cpp
+index d1bfa4bf890fb9f3a82e01ffc6d3120cf0ec88df..720b1da0985dbc77fb7ed458453450a91a7adea0 100644
+--- a/esphome/components/font/font.cpp
++++ b/esphome/components/font/font.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "esphome/core/color.h"
+ #include "esphome/core/hal.h"
++#include "esphome/core/helpers.h"
+ #include "esphome/core/log.h"
+ #include "esphome/components/unicode/unicode.h"
+ 
+@@ -133,9 +134,25 @@ void Font::add_fallback(const Font *fallback, lv_font_t *link) {
+   *link = fallback->lv_font_;
+   link->fallback = nullptr;
+   last->fallback = link;
++  note_registration(&Font::undo_fallback_, this, link, nullptr);
+   Font::relayout_labels_();
+ }
+ 
++void Font::remove_fallback(lv_font_t *link) {
++  for (lv_font_t *at = &this->lv_font_; at->fallback != nullptr; at = const_cast<lv_font_t *>(at->fallback)) {
++    if (at->fallback != link)
++      continue;
++    at->fallback = link->fallback;
++    link->fallback = nullptr;
++    Font::relayout_labels_();
++    return;
++  }
++}
++
++void Font::undo_fallback_(void *font, void *link, void *unused) {
++  static_cast<Font *>(font)->remove_fallback(static_cast<lv_font_t *>(link));
++}
++
+ static bool relayout_pending = false;
+ 
+ void Font::relayout_labels_() {
+diff --git a/esphome/components/font/font.h b/esphome/components/font/font.h
+index d77a29c5bcafd08207991fdf858109dd49352f52..b4cee78ef86301174c8a1d0761386299d1bf1383 100644
+--- a/esphome/components/font/font.h
++++ b/esphome/components/font/font.h
+@@ -88,8 +88,9 @@ class Font final
+   inline int get_bpp() { return this->bpp_; }
+ #ifdef USE_LVGL_FONT
+   const lv_font_t *get_lv_font() const { return &this->lv_font_; }
+-  // `link` belongs to the caller and stays in use
++  // `link` belongs to the caller and stays in use until remove_fallback()
+   void add_fallback(const Font *fallback, lv_font_t *link);
++  void remove_fallback(lv_font_t *link);
+ #endif
+ 
+   const ConstVector<Glyph> &get_glyphs() const { return glyphs_; }
+@@ -108,6 +109,7 @@ class Font final
+   static const void *get_glyph_bitmap(lv_font_glyph_dsc_t *dsc, lv_draw_buf_t *draw_buf);
+   static bool get_glyph_dsc_cb(const lv_font_t *font, lv_font_glyph_dsc_t *dsc, uint32_t unicode_letter, uint32_t next);
+   const Glyph *get_glyph_data_(uint32_t unicode_letter);
++  static void undo_fallback_(void *font, void *link, void *unused);
+   static void relayout_labels_();
+   static void relayout_cb_(void *unused);
+   static lv_obj_tree_walk_res_t relayout_label_(lv_obj_t *obj, void *unused);

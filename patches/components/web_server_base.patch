@@ -1,0 +1,251 @@
+diff --git a/esphome/components/web_server_base/__init__.py b/esphome/components/web_server_base/__init__.py
+index 5d58b7e9f46664d641ef9cdd8fefbd6b5955b9b9..7b5e3ccf8e2d443a5b81d8df8d6ac32e13f78446 100644
+--- a/esphome/components/web_server_base/__init__.py
++++ b/esphome/components/web_server_base/__init__.py
+@@ -4,9 +4,10 @@ from pathlib import Path
+ import esphome.codegen as cg
+ from esphome.config_helpers import filter_source_files_from_platform
+ import esphome.config_validation as cv
+-from esphome.const import CONF_ID, PlatformFramework
++from esphome.const import CONF_AUTH, CONF_ID, CONF_TYPE, PlatformFramework
+ from esphome.core import CORE, core_data_accessor, coroutine_with_priority
+ from esphome.coroutine import CoroPriority
++import esphome.final_validate as fv
+ from esphome.helpers import copy_file_if_changed
+ from esphome.types import ConfigType
+ 
+@@ -98,6 +99,31 @@ CONFIG_SCHEMA = cv.All(
+     _consume_web_server_base_sockets,
+ )
+ 
++KEY_SERVER_DEFINES = "web_server_base_server_defines"
++
++
++def _final_validate(config: ConfigType) -> ConfigType:
++    full = fv.full_config.get()
++    defines: list[str] = []
++    web_server = full.get("web_server")
++    if isinstance(web_server, dict):
++        origins = web_server.get("allowed_origins", [])
++        if "*" in origins:
++            defines.append("USE_WEBSERVER_ALLOW_ANY_ORIGIN")
++        elif origins:
++            defines.append("USE_WEBSERVER_ALLOWED_ORIGINS")
++        if (auth := web_server.get(CONF_AUTH)) is not None:
++            defines.append("USE_WEBSERVER_AUTH")
++            if auth.get(CONF_TYPE) == "digest":
++                defines.append("USE_WEBSERVER_AUTH_DIGEST")
++    if "web_file_api" in full:
++        defines.append("USE_WEBSERVER_FILE_API")
++    CORE.data[KEY_SERVER_DEFINES] = defines
++    return config
++
++
++FINAL_VALIDATE_SCHEMA = _final_validate
++
+ 
+ @coroutine_with_priority(CoroPriority.WEB_SERVER_BASE)
+ async def to_code(config: ConfigType) -> None:
+@@ -107,6 +133,12 @@ async def to_code(config: ConfigType) -> None:
+     # Default headers added in init(): web_server_idf's StaticVector, or the library's DefaultHeaders
+     cg.add_define("WEB_SERVER_DEFAULT_HEADERS_COUNT", 1)
+     if CORE.is_esp32:
++        for define in CORE.data.get(KEY_SERVER_DEFINES, ()):
++            cg.add_define(define)
++        if "USE_WEBSERVER_FILE_API" in CORE.data.get(KEY_SERVER_DEFINES, ()):
++            from esphome.components.esp32 import add_idf_component
++
++            add_idf_component(name="zorxx/multipart-parser", ref="1.0.1")
+         return
+ 
+     # ESP32 uses IDF web server (early return above), so this is for other Arduino platforms
+diff --git a/esphome/components/web_server_base/web_server_base.cpp b/esphome/components/web_server_base/web_server_base.cpp
+index be644330ee4d39ff9f4842fb1622d5611373545e..a23da2501556e3af8152969770414166f3ccf95f 100644
+--- a/esphome/components/web_server_base/web_server_base.cpp
++++ b/esphome/components/web_server_base/web_server_base.cpp
+@@ -56,12 +56,15 @@ namespace internal {
+ enum AuthResult : uint8_t { AUTH_PASSED, AUTH_DENIED, AUTH_REFUSED };
+ 
+ static AuthResult check_credentials(AsyncWebServerRequest *request, const Credentials &credentials) {
++  const bool entered = callback_call_enter != nullptr && callback_call_enter();
+   AuthResult result = AUTH_PASSED;
+   if (credentials.refused) {
+     result = AUTH_REFUSED;
+   } else if (credentials.is_set() && !request->authenticate(credentials.username(), credentials.password())) {
+     result = AUTH_DENIED;
+   }
++  if (entered)
++    callback_call_leave();
+   return result;
+ }
+ #endif
+@@ -173,16 +176,19 @@ void GuardMiddlewareHandler::handleBody(AsyncWebServerRequest *request, uint8_t
+ }  // namespace internal
+ 
+ void WebServerBase::add_handler(AsyncWebHandler *handler) {
+-  this->add_handler_(new internal::GuardMiddlewareHandler(handler));
++  this->add_handler_(new internal::GuardMiddlewareHandler(handler), handler);
+ }
+ 
+-void WebServerBase::add_handler_without_auth(AsyncWebHandler *handler) { this->add_handler_(handler); }
++void WebServerBase::add_handler_without_auth(AsyncWebHandler *handler) { this->add_handler_(handler, handler); }
+ 
+-void WebServerBase::add_handler_(AsyncWebHandler *entry) {
++void WebServerBase::add_handler_(AsyncWebHandler *entry, AsyncWebHandler *handler) {
+   this->handlers_.push_back(entry);
+   if (this->server_ != nullptr) {
+     this->server_->addHandler(entry);
+   }
++#if USE_ESP32
++  note_registration(&WebServerBase::undo_handler_, this, entry, handler);
++#endif
+ }
+ 
+ bool WebServerBase::has_handler(const AsyncWebHandler *handler) const {
+@@ -224,14 +230,59 @@ void WebServerBase::store_auth_(const char *username, const char *password, bool
+       memcpy(block + username_len + 1, password, password_len + 1);
+     }
+   }
++  if (callback_change_begin != nullptr)
++    callback_change_begin(true);
+   char *old = this->credentials_.block;
+   this->credentials_.block = block;
+   this->credentials_.password_at = block != nullptr ? static_cast<uint16_t>(username_len + 1) : 0;
+   this->credentials_.refused = failed || (!reset && this->credentials_.refused);
++  if (callback_change_end != nullptr)
++    callback_change_end();
+   if (old != nullptr)
+     allocator.deallocate(old, 0);
+ }
+ #endif
++
++void WebServerBase::undo_handler_(void *target, void *first, void *second) {
++  auto *self = static_cast<WebServerBase *>(target);
++  auto *handler = static_cast<AsyncWebHandler *>(second);
++  self->remove_handler(handler);
++  if (self->handler_busy(handler))
++    retry_registration_undo();
++}
++
++void WebServerBase::remove_handler(AsyncWebHandler *handler) {
++  if (callback_change_begin == nullptr)
++    return;
++  for (size_t i = 0; i < this->handlers_.size();) {
++    AsyncWebHandler *entry = this->handlers_[i];
++    if (entry != handler && entry->wrapped() != handler) {
++      i++;
++      continue;
++    }
++    if (this->server_ != nullptr)
++      this->server_->removeHandler(entry);
++    if (entry != handler && entry->in_use()) {
++      i++;
++      continue;
++    }
++    this->handlers_.erase(this->handlers_.begin() + i);
++    if (entry != handler)
++      delete entry;
++  }
++}
++
++bool WebServerBase::handler_busy(const AsyncWebHandler *handler) const {
++  if (callback_change_begin == nullptr)
++    return false;
++  if (handler->in_use())
++    return true;
++  for (const AsyncWebHandler *entry : this->handlers_) {
++    if (entry->wrapped() == handler && entry->in_use())
++      return true;
++  }
++  return false;
++}
+ #endif
+ 
+ void WebServerBase::create_server_() {
+diff --git a/esphome/components/web_server_base/web_server_base.h b/esphome/components/web_server_base/web_server_base.h
+index 9ad01a54f4c7fd6f258d8155fe62b7bc7dec1e43..5e38b55752cc8a76883b0d2596f1e81120cdd886 100644
+--- a/esphome/components/web_server_base/web_server_base.h
++++ b/esphome/components/web_server_base/web_server_base.h
+@@ -3,6 +3,7 @@
+ #if defined(USE_NETWORK) && !defined(USE_ZEPHYR) && !defined(USE_HOST)
+ #include <vector>
+ 
++#include "esphome/core/application.h"
+ #include "esphome/core/progmem.h"
+ #include "origin.h"
+ 
+@@ -108,6 +109,10 @@ class GuardMiddlewareHandler : public MiddlewareHandler {
+ 
+ class WebServerBase final {
+  public:
++  ~WebServerBase() {
++    if (global_web_server_base == this)
++      global_web_server_base = nullptr;
++  }
+   // The AsyncWebServer is created once and intentionally never deleted: on Arduino
+   // platforms ESPAsyncWebServer owns its registered handlers, so destroying it would
+   // also destroy live components (e.g. the captive portal) out from under us.
+@@ -124,8 +129,17 @@ class WebServerBase final {
+       return;
+     }
+     this->create_server_();
+-    this->server_->begin();
+-    this->listening_ = true;
++    if (App.packages_loaded()) {
++      this->server_->begin();
++      this->listening_ = true;
++    } else {
++      App.add_on_packages_loaded_callback([this]() {
++        if (this->initialized_ > 0 && !this->listening_) {
++          this->server_->begin();
++          this->listening_ = true;
++        }
++      });
++    }
+ 
+     for (auto *handler : this->handlers_)
+       this->server_->addHandler(handler);
+@@ -139,6 +153,15 @@ class WebServerBase final {
+       this->listening_ = false;
+     }
+   }
++  void release() {
++    if (this->initialized_ == 0)
++      return;
++    if (--this->initialized_ == 0 && this->server_ != nullptr) {
++      delete this->server_;
++      this->server_ = nullptr;
++      this->listening_ = false;
++    }
++  }
+   AsyncWebServer *get_server() const { return this->server_; }
+ 
+ #ifdef USE_WEBSERVER_AUTH
+@@ -180,6 +203,15 @@ class WebServerBase final {
+    */
+   void add_handler_without_auth(AsyncWebHandler *handler);
+   bool has_handler(const AsyncWebHandler *handler) const;
++#if USE_ESP32
++  void remove_handler(AsyncWebHandler *handler);
++  bool handler_busy(const AsyncWebHandler *handler) const;
++  bool stop_server() {
++    if (this->server_ == nullptr || this->initialized_ != 1)
++      return true;
++    return this->server_->stop();
++  }
++#endif
+ 
+   void set_port(uint16_t port) { port_ = port; }
+   uint16_t get_port() const { return port_; }
+@@ -197,7 +229,10 @@ class WebServerBase final {
+  protected:
+   void create_server_();
+ 
+-  void add_handler_(AsyncWebHandler *entry);
++  void add_handler_(AsyncWebHandler *entry, AsyncWebHandler *handler);
++#if USE_ESP32
++  static void undo_handler_(void *target, void *first, void *second);
++#endif
+ #if USE_ESP32 && defined(USE_WEBSERVER_AUTH)
+   void store_auth_(const char *username, const char *password, bool reset);
+ #endif

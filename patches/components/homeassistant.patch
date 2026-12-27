@@ -1,0 +1,21 @@
+diff --git a/esphome/components/homeassistant/time/homeassistant_time.cpp b/esphome/components/homeassistant/time/homeassistant_time.cpp
+index 86b9de13a410a738ac903238f43a114af1bddb6c..6be5abc58ecd89e1fb14a87e6f378d84a197536b 100644
+--- a/esphome/components/homeassistant/time/homeassistant_time.cpp
++++ b/esphome/components/homeassistant/time/homeassistant_time.cpp
+@@ -10,7 +10,15 @@ void HomeassistantTime::dump_config() {
+   RealTimeClock::dump_config();
+ }
+ 
+-void HomeassistantTime::setup() { global_homeassistant_time = this; }
++void HomeassistantTime::setup() {
++  global_homeassistant_time = this;
++  note_registration(
++      [](void *, void *self, void *) {
++        if (global_homeassistant_time == self)
++          global_homeassistant_time = nullptr;
++      },
++      this, this, nullptr);
++}
+ 
+ void HomeassistantTime::update() { api::global_api_server->request_time(); }
+ 

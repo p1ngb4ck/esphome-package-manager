@@ -1,0 +1,352 @@
+diff --git a/esphome/components/improv_serial/improv_serial_component.cpp b/esphome/components/improv_serial/improv_serial_component.cpp
+index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b06492451 100644
+--- a/esphome/components/improv_serial/improv_serial_component.cpp
++++ b/esphome/components/improv_serial/improv_serial_component.cpp
+@@ -1,10 +1,12 @@
+ #include "improv_serial_component.h"
+ #ifdef USE_IMPROV_SERIAL
+ #include "esphome/core/application.h"
++#include "esphome/core/commands.h"
+ #include "esphome/core/defines.h"
+ #include "esphome/core/hal.h"
+ #include "esphome/core/log.h"
+ #include "esphome/core/progmem.h"
++#include "esphome/core/util.h"
+ #include "esphome/core/version.h"
+ 
+ #include "esphome/components/logger/logger.h"
+@@ -36,6 +38,7 @@
+ #if defined(IMPROV_SERIAL_IDENTITY_NAMESPACE) && defined(USE_PREFERENCES_BACKUP)
+ #include "esphome/components/preferences/preferences_backup.h"
+ #endif
++#include "esphome/core/entity_base.h"
+ 
+ namespace esphome::improv_serial {
+ 
+@@ -47,7 +50,13 @@ static constexpr uint8_t RPC_SET_NETWORK_PRIORITY = 0x81;
+ static constexpr uint8_t RPC_SET_INTERFACE_ENABLED = 0x82;
+ static constexpr uint8_t RPC_SET_ETHERNET_IP = 0x83;
+ static constexpr uint8_t RPC_SET_WIFI_NETWORK = 0x84;
++static constexpr uint8_t RPC_COMMAND_BEGIN = 0x93;
++static constexpr uint8_t RPC_COMMAND_ARGS = 0x94;
++static constexpr uint8_t RPC_COMMAND_RUN = 0x95;
++static constexpr uint8_t RPC_COMMAND_READ = 0x96;
+ static constexpr uint8_t RPC_SERIAL_SPEED = 0x97;
++static constexpr size_t COMMAND_CHUNK = 180;
++static constexpr size_t COMMAND_REQUEST_MAX = 65536;
+ 
+ #ifdef USE_ESP32
+ static bool wifi_present() { return network::addon_wifi != nullptr && network::wifi_addon != nullptr; }
+@@ -154,6 +163,13 @@ static void wifi_scan_results(void (*entry)(void *context, const char *ssid, siz
+ static uint8_t wifi_connect_attempts() { return wifi::global_wifi_component->get_connect_attempts(); }
+ #endif
+ 
++static RAMAllocator<char> command_allocator() {
++#ifdef USE_PSRAM
++  return RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL);
++#else
++  return RAMAllocator<char>(RAMAllocator<char>::ALLOC_INTERNAL);
++#endif
++}
+ #ifdef IMPROV_SERIAL_IDENTITY_NAMESPACE
+ static constexpr uint8_t RPC_GET_IDENTITY = 0x85;
+ static constexpr uint8_t RPC_SET_IDENTITY = 0x86;
+@@ -164,6 +180,8 @@ static constexpr uint8_t RPC_NVS_LIST = 0x8D;
+ static constexpr uint8_t RPC_NVS_ERASE = 0x8E;
+ static constexpr uint8_t RPC_NVS_REQUEST = 0x8F;
+ static constexpr uint8_t RPC_NVS_RESET = 0x90;
++static constexpr uint8_t RPC_GET_PUBLISH = 0x91;
++static constexpr uint8_t RPC_SET_PUBLISH = 0x92;
+ static constexpr size_t NVS_LIST_SCAN_MAX = 256;
+ static constexpr size_t IDENTITY_NAME_MAX = 31;
+ static constexpr size_t IDENTITY_FRIENDLY_NAME_MAX = 63;
+@@ -317,6 +335,7 @@ static uint8_t write_header(uint8_t *frame, improv::ImprovSerialType type, uint8
+ 
+ void ImprovSerialComponent::setup() {
+   global_improv_serial_component = this;
++  global_commands.set_serial_answer(&ImprovSerialComponent::command_answer_);
+ 
+ #ifdef IMPROV_SERIAL_WIFI
+   if (wifi_present() && !wifi_ready()) {
+@@ -389,9 +408,15 @@ void ImprovSerialComponent::loop() {
+ 
+ void ImprovSerialComponent::dump_config() { ESP_LOGCONFIG(TAG, "Improv Serial:"); }
+ 
+-#ifdef USE_WEBSERVER
++#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+ void ImprovSerialComponent::add_webserver_urls_(improv::RpcResponseBuilder &builder, [[maybe_unused]] bool wifi_first) {
++#ifdef USE_WEBSERVER
+   const unsigned port = USE_WEBSERVER_PORT;
++#else
++  const unsigned port = webserver_port_hook != nullptr ? webserver_port_hook() : 0;
++  if (port == 0)
++    return;
++#endif
+   // The webserver listens on every interface, so advertise each one that has a usable IPv4.
+   // network::get_ip_addresses() can't be used here: it returns only the highest-priority
+   // interface's addresses, which are all-unset (0.0.0.0) when e.g. Ethernet has no link while
+@@ -447,7 +472,7 @@ void ImprovSerialComponent::send_settings_response_(improv::Command command) {
+ #ifdef USE_IMPROV_NEXT_URL
+   this->add_next_url_(builder, MAX_NEXT_URL_LEN);
+ #endif
+-#ifdef USE_WEBSERVER
++#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+   // This response only ever answers Wi-Fi provisioning, so lead with the Wi-Fi URL as it did
+   // before other interfaces were reported.
+   this->add_webserver_urls_(builder, /*wifi_first=*/true);
+@@ -742,6 +767,126 @@ bool ImprovSerialComponent::network_rpc_(uint8_t code) {
+   }
+ }
+ 
++void ImprovSerialComponent::command_free_(bool request, bool answer) {
++  if (request && this->command_request_ != nullptr) {
++    command_allocator().deallocate(this->command_request_, this->command_request_size_);
++    this->command_request_ = nullptr;
++    this->command_request_size_ = 0;
++    this->command_filled_ = 0;
++  }
++  if (answer && this->command_answer_text_ != nullptr) {
++    command_allocator().deallocate(this->command_answer_text_, this->command_answer_size_);
++    this->command_answer_text_ = nullptr;
++    this->command_answer_size_ = 0;
++    this->command_answer_length_ = 0;
++  }
++}
++
++void ImprovSerialComponent::command_send_(uint8_t code, size_t offset) {
++  if (this->command_answer_text_ == nullptr || offset > this->command_answer_length_) {
++    this->set_error_(improv::ERROR_INVALID_RPC);
++    return;
++  }
++  const size_t chunk = std::min<size_t>(COMMAND_CHUNK, this->command_answer_length_ - offset);
++  std::array<uint8_t, improv::RPC_RESPONSE_MAX_SIZE> buf;
++  improv::RpcResponseBuilder builder(buf, static_cast<improv::Command>(code));
++  char total[12];
++  const int total_len = snprintf(total, sizeof(total), "%u", static_cast<unsigned>(this->command_answer_length_));
++  if (!builder.add_string(total, static_cast<size_t>(total_len)) ||
++      !builder.add_string(this->command_answer_text_ + offset, chunk)) {
++    this->set_error_(improv::ERROR_UNKNOWN);
++    return;
++  }
++  this->send_response_(builder.finish(false));
++  if (offset + chunk >= this->command_answer_length_)
++    this->command_free_(false, true);
++}
++
++void ImprovSerialComponent::command_answer_(void *context, bool success, const char *error, const uint8_t *data,
++                                            size_t length) {
++  auto *self = static_cast<ImprovSerialComponent *>(context);
++  self->command_running_ = false;
++  self->command_free_(false, true);
++  const size_t size = CommandRegistry::envelope_size(error, length);
++  self->command_answer_text_ = command_allocator().allocate(size);
++  if (self->command_answer_text_ == nullptr) {
++    self->set_error_(improv::ERROR_UNKNOWN);
++    return;
++  }
++  self->command_answer_size_ = size;
++  self->command_answer_length_ =
++      CommandRegistry::envelope(self->command_answer_text_, size, success, error, data, length);
++  self->command_send_(RPC_COMMAND_RUN, 0);
++}
++
++bool ImprovSerialComponent::command_rpc_(uint8_t code) {
++  const std::vector<std::string> args = this->rpc_strings_();
++  switch (code) {
++    case RPC_COMMAND_BEGIN: {
++      if (args.size() < 2 || args[0].empty()) {
++        this->set_error_(improv::ERROR_INVALID_RPC);
++        return true;
++      }
++      const size_t total = std::strtoul(args[1].c_str(), nullptr, 10);
++      if (total > COMMAND_REQUEST_MAX) {
++        this->set_error_(improv::ERROR_INVALID_RPC);
++        return true;
++      }
++      const CommandHooks *hooks = command_hooks;
++      if (this->command_running_ && hooks != nullptr)
++        hooks->drop(this);
++      this->command_running_ = false;
++      this->command_free_(true, true);
++      this->command_name_size_ = args[0].size() + 1;
++      const size_t size = this->command_name_size_ + total + 1;
++      this->command_request_ = command_allocator().allocate(size);
++      if (this->command_request_ == nullptr) {
++        this->set_error_(improv::ERROR_UNKNOWN);
++        return true;
++      }
++      this->command_request_size_ = size;
++      std::memcpy(this->command_request_, args[0].c_str(), this->command_name_size_);
++      this->send_ack_(code);
++      return true;
++    }
++    case RPC_COMMAND_ARGS: {
++      if (this->command_request_ == nullptr || args.empty() ||
++          this->command_name_size_ + this->command_filled_ + args[0].size() + 1 > this->command_request_size_) {
++        this->set_error_(improv::ERROR_INVALID_RPC);
++        return true;
++      }
++      std::memcpy(this->command_request_ + this->command_name_size_ + this->command_filled_, args[0].data(),
++                  args[0].size());
++      this->command_filled_ += args[0].size();
++      this->send_ack_(code);
++      return true;
++    }
++    case RPC_COMMAND_RUN: {
++      if (this->command_request_ == nullptr || this->command_running_) {
++        this->set_error_(improv::ERROR_INVALID_RPC);
++        return true;
++      }
++      const CommandHooks *hooks = command_hooks;
++      this->command_running_ = true;
++      if (hooks == nullptr) {
++        command_answer_(this, false, "no commands", nullptr, 0);
++      } else {
++        this->command_request_[this->command_name_size_ + this->command_filled_] = '\0';
++        hooks->call(this->command_request_, this->command_request_ + this->command_name_size_,
++                    this->command_filled_, &ImprovSerialComponent::command_answer_, this);
++      }
++      this->command_free_(true, false);
++      return true;
++    }
++    case RPC_COMMAND_READ: {
++      this->command_send_(code, args.empty() ? 0 : std::strtoul(args[0].c_str(), nullptr, 10));
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
+ #ifdef IMPROV_SERIAL_IDENTITY_NAMESPACE
+ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
+   const std::vector<std::string> args = this->rpc_strings_();
+@@ -779,6 +924,62 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
+       this->send_ack_(code);
+       return true;
+     }
++    case RPC_GET_PUBLISH: {
++      const EntityPublishHooks *publish = entity_publish_hooks;
++      const uint16_t count = publish != nullptr ? publish->count() : 0;
++      const unsigned long index = args.empty() ? 0 : std::strtoul(args[0].c_str(), nullptr, 10);
++      std::array<uint8_t, improv::RPC_RESPONSE_MAX_SIZE> buf;
++      improv::RpcResponseBuilder builder(buf, static_cast<improv::Command>(code));
++      char total[8];
++      const int total_len = snprintf(total, sizeof(total), "%u", static_cast<unsigned>(count));
++      bool ok = builder.add_string(total, static_cast<size_t>(total_len));
++      if (ok && index < count) {
++        static const char *const WAYS[] = {"both", "mqtt", "api", "none"};
++        const char *kind = "";
++        const EntityBase *entity = publish->at(static_cast<uint16_t>(index), &kind);
++        std::array<char, ENTITY_NAME_BUF_SIZE> name_buf;
++        const StringRef name = entity->get_name_to(name_buf);
++        const char *way = WAYS[publish->off(entity) & (ENTITY_API_OFF | ENTITY_MQTT_OFF)];
++        ok = builder.add_string(name.c_str(), name.size()) && builder.add_string(kind, std::strlen(kind)) &&
++             builder.add_string(way, std::strlen(way));
++      }
++      if (!ok) {
++        this->set_error_(improv::ERROR_UNKNOWN);
++        return true;
++      }
++      this->send_response_(builder.finish(false));
++      return true;
++    }
++    case RPC_SET_PUBLISH: {
++      const std::string way_text = args.size() >= 2 ? args[1] : "";
++      const int off = way_text == "both" ? 0 : way_text == "api" ? ENTITY_MQTT_OFF
++                      : way_text == "mqtt"       ? ENTITY_API_OFF
++                                                 : -1;
++      const EntityPublishHooks *publish = entity_publish_hooks;
++      if (off < 0 || publish == nullptr) {
++        this->set_error_(improv::ERROR_INVALID_RPC);
++        return true;
++      }
++      const uint16_t count = publish->count();
++      if (args[0] == "all") {
++        for (uint16_t i = 0; i < count; i++) {
++          EntityBase *entity = publish->at(i, nullptr);
++          publish->set_off(entity, static_cast<uint8_t>(off) | (publish->off(entity) & ENTITY_WEB_OFF), false);
++        }
++        publish->save();
++      } else {
++        char *end = nullptr;
++        const unsigned long index = std::strtoul(args[0].c_str(), &end, 10);
++        if (end == args[0].c_str() || *end != '\0' || index >= count) {
++          this->set_error_(improv::ERROR_INVALID_RPC);
++          return true;
++        }
++        EntityBase *entity = publish->at(static_cast<uint16_t>(index), nullptr);
++        publish->set_off(entity, static_cast<uint8_t>(off) | (publish->off(entity) & ENTITY_WEB_OFF), true);
++      }
++      this->send_ack_(code);
++      return true;
++    }
+     case RPC_GET_AP: {
+       const std::string enable = stored("ap_enable") == "off" ? "off" : "on";
+       const std::string name = stored("ap_name");
+@@ -916,6 +1117,8 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
+ 
+ bool ImprovSerialComponent::parse_improv_payload_(improv::ImprovCommand &command) {
+   const auto code = static_cast<uint8_t>(command.command);
++  if (code >= RPC_COMMAND_BEGIN && code <= RPC_COMMAND_READ && command.command != improv::BAD_CHECKSUM)
++    return this->command_rpc_(code);
+ #if defined(USE_ESP32) && !defined(USE_IMPROV_SERIAL_UART)
+   if (code == RPC_SERIAL_SPEED && command.command != improv::BAD_CHECKSUM) {
+     const std::vector<std::string> args = this->rpc_strings_();
+@@ -1050,7 +1253,7 @@ bool ImprovSerialComponent::parse_improv_payload_(improv::ImprovCommand &command
+       char flags_buf[4];  // uint8_t: max "255" + null
+       char *flags_end = int8_to_str(flags_buf, static_cast<int8_t>(flags));
+       builder.add_string(flags_buf, flags_end - flags_buf);
+-#ifdef USE_WEBSERVER
++#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+       // Not tied to one interface, so follow the configured priority the way
+       // network::get_ip_addresses() does: a wifi-first network priority list leads with Wi-Fi.
+       if (flags & improv::NETWORK_IS_ONLINE) {
+diff --git a/esphome/components/improv_serial/improv_serial_component.h b/esphome/components/improv_serial/improv_serial_component.h
+index 1ca6ab2fc0da508f19e810a6acda7e3012147670..1579429a79a23fad019202e76ba119b4c89918b6 100644
+--- a/esphome/components/improv_serial/improv_serial_component.h
++++ b/esphome/components/improv_serial/improv_serial_component.h
+@@ -51,7 +51,7 @@ static constexpr size_t MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_SERIAL_RESPONSE
+ // command + data length + trailing byte
+ static constexpr size_t RPC_RESPONSE_OVERHEAD = 3;
+ static constexpr size_t MAX_SERIAL_PAYLOAD = MAX_SERIAL_RESPONSE - RPC_RESPONSE_OVERHEAD;
+-#ifdef USE_WEBSERVER
++#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+ // length byte + "http://" + IPv4 + ":" + port. Reserves the first URL only; a device with
+ // several interfaces online adds the rest best-effort and warns if one no longer fits.
+ static constexpr size_t WEBSERVER_URL_RESERVE = 1 + 7 + 15 + 1 + 5;
+@@ -82,6 +82,10 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+   bool parse_improv_serial_byte_(uint8_t byte);
+   bool parse_improv_payload_(improv::ImprovCommand &command);
+   bool network_rpc_(uint8_t code);
++  bool command_rpc_(uint8_t code);
++  void command_free_(bool request, bool answer);
++  void command_send_(uint8_t code, size_t offset);
++  static void command_answer_(void *context, bool success, const char *error, const uint8_t *data, size_t length);
+ #ifdef IMPROV_SERIAL_IDENTITY_NAMESPACE
+   bool identity_rpc_(uint8_t code);
+ #endif
+@@ -105,7 +109,7 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+   void on_wifi_connect_failed_();
+ #endif
+ 
+-#ifdef USE_WEBSERVER
++#if defined(USE_WEBSERVER) || defined(USE_PACKAGE_MANAGER)
+   /// Append one web server URL per interface that has a usable IPv4. With wifi_first the Wi-Fi
+   /// URL leads, for responses to Wi-Fi provisioning; otherwise interfaces go in priority order.
+   void add_webserver_urls_(improv::RpcResponseBuilder &builder, [[maybe_unused]] bool wifi_first);
+@@ -140,6 +144,14 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+   uint32_t last_read_byte_{0};
+   bool wifi_state_pending_{false};
+   void wifi_state_();
++  char *command_request_{nullptr};
++  char *command_answer_text_{nullptr};
++  uint32_t command_request_size_{0};
++  uint32_t command_name_size_{0};
++  uint32_t command_filled_{0};
++  uint32_t command_answer_size_{0};
++  uint32_t command_answer_length_{0};
++  bool command_running_{false};
+ #ifdef IMPROV_SERIAL_WIFI
+   std::string connecting_ssid_;
+   std::string connecting_password_;

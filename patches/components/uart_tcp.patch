@@ -1,0 +1,99 @@
+diff --git a/esphome/components/uart_tcp/__init__.py b/esphome/components/uart_tcp/__init__.py
+index ca26d03a7370a78d636ef2b1edd31c3e3443b5df..e40a07182c2094815b1ca128c26cecd5004703e7 100644
+--- a/esphome/components/uart_tcp/__init__.py
++++ b/esphome/components/uart_tcp/__init__.py
+@@ -27,6 +27,7 @@ DOMAIN = "uart_tcp"
+ DEPENDENCIES = ["network", "uart"]
+ AUTO_LOAD = noise.stream_auto_load(DOMAIN, ["socket"])
+ MULTI_CONF = True
++PACKAGE_CORE_DEFINES = ("USE_UART_TCP_FORWARDS", "USE_UART_TCP_RFC2217")
+ 
+ CONF_UART_TCP_ID = "uart_tcp_id"
+ 
+@@ -185,8 +186,13 @@ def _forwardable_uarts() -> list[ID]:
+ async def _forwards_to_code(config: ConfigType) -> None:
+     from esphome.components.storage import request_storage_worker
+ 
+-    create = cg.MockObj(str(UartTcpForwards), "::").create()
+-    var = cg.Pvariable(config[CONF_ID], create)
++    from esphome.components.package_manager import build as package_build
++
++    if package_build.package_pass():
++        var = cg.new_Pvariable(config[CONF_ID])
++    else:
++        create = cg.MockObj(str(UartTcpForwards), "::").create()
++        var = cg.Pvariable(config[CONF_ID], create)
+     await cg.register_component(var, config)
+     cg.add_define("USE_UART_TCP_FORWARDS")
+     socket.require_tcp_listener()
+diff --git a/esphome/components/uart_tcp/uart_tcp_forwards.cpp b/esphome/components/uart_tcp/uart_tcp_forwards.cpp
+index 4b031b6753e00f7e8539e283b22e2a561089799a..7e5eb4974af2974d0c11906ee1827699b693ae5a 100644
+--- a/esphome/components/uart_tcp/uart_tcp_forwards.cpp
++++ b/esphome/components/uart_tcp/uart_tcp_forwards.cpp
+@@ -24,6 +24,27 @@ static constexpr uint32_t DEFAULT_BAUD_RATE = 115200;
+ // Parity in the file, by UARTParityOptions
+ static constexpr char PARITY_CHARS[] = "NEOMS";
+ 
++UartTcpForwards *global_forwards = nullptr;
++
++UartTcpForwards::~UartTcpForwards() {
++  if (global_forwards == this)
++    global_forwards = nullptr;
++  this->release_buffer_();
++  if (this->runners_ != nullptr) {
++    for (size_t i = 0; i < this->count_; i++)
++      this->runners_[i].~UartTcp();
++    RAMAllocator<UartTcp>(RAMAllocator<UartTcp>::ALLOC_EXTERNAL).deallocate(this->runners_, this->count_);
++  }
++  if (this->settings_ != nullptr)
++    RAMAllocator<UartTcp::Settings>(RAMAllocator<UartTcp::Settings>::ALLOC_EXTERNAL).deallocate(this->settings_, this->count_);
++  if (this->lines_ != nullptr)
++    RAMAllocator<Line>(RAMAllocator<Line>::ALLOC_EXTERNAL).deallocate(this->lines_, this->count_);
++  if (this->prefs_ != nullptr)
++    RAMAllocator<Prefs>(RAMAllocator<Prefs>::ALLOC_EXTERNAL).deallocate(this->prefs_, 1);
++  if (this->uarts_ != nullptr)
++    RAMAllocator<Uart>(RAMAllocator<Uart>::ALLOC_EXTERNAL).deallocate(this->uarts_, this->uart_capacity_);
++}
++
+ UartTcpForwards *UartTcpForwards::create() {
+   void *mem = RAMAllocator<UartTcpForwards>(RAMAllocator<UartTcpForwards>::ALLOC_EXTERNAL).allocate(1);
+   if (mem != nullptr)
+@@ -79,6 +100,7 @@ void UartTcpForwards::setup() {
+     this->runners_[i].setup_runner(this, &this->settings_[i]);
+     this->runners_[i].set_on_connection([](void *self, bool) { static_cast<UartTcpForwards *>(self)->changed_(); }, this);
+   }
++  global_forwards = this;
+   this->disable_loop();
+ #ifndef USE_STORAGE_TRANSFER_BUFFER
+   ESP_LOGE(TAG, "The settings file needs the storage's transfer buffer (psram transfer buffer)");
+@@ -136,6 +158,8 @@ void UartTcpForwards::dump_config() {
+ }
+ 
+ void UartTcpForwards::on_shutdown() {
++  if (global_forwards == this)
++    global_forwards = nullptr;
+   this->change_cb_ = nullptr;
+   for (size_t i = 0; i < this->count_; i++) {
+     this->runners_[i].on_shutdown();
+diff --git a/esphome/components/uart_tcp/uart_tcp_forwards.h b/esphome/components/uart_tcp/uart_tcp_forwards.h
+index 29e68935ee07e2b35ca6d9ba9571bf12e5433c5f..23ec6dc2001e3fc6580cfaaba6cd4798bfb1a76b 100644
+--- a/esphome/components/uart_tcp/uart_tcp_forwards.h
++++ b/esphome/components/uart_tcp/uart_tcp_forwards.h
+@@ -31,6 +31,8 @@ class UartTcpForwards : public Component {
+ 
+   /// The object in PSRAM. Without PSRAM a plain one that fails its setup; no working copy in internal RAM.
+   static UartTcpForwards *create();
++  UartTcpForwards() = default;
++  ~UartTcpForwards();
+   /// The UART list, in PSRAM.
+   void init_uarts(size_t count);
+   void add_uart(uart::UARTComponent *uart, const char *name) {
+@@ -168,6 +170,8 @@ class UartTcpForwards : public Component {
+   bool no_psram_{false};
+ };
+ 
++extern UartTcpForwards *global_forwards;
++
+ }  // namespace esphome::uart_tcp
+ 
+ #endif  // USE_UART_TCP_FORWARDS

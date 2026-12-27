@@ -1,0 +1,102 @@
+diff --git a/esphome/components/resampler/microphone/resampler_microphone.cpp b/esphome/components/resampler/microphone/resampler_microphone.cpp
+index 2a8d7373ee9f551bb549f641fd66fd679cd3d40f..373841fb31475a155e56b63ed57f428cbfbc133c 100644
+--- a/esphome/components/resampler/microphone/resampler_microphone.cpp
++++ b/esphome/components/resampler/microphone/resampler_microphone.cpp
+@@ -68,10 +68,23 @@ void ResamplerMicrophone::setup() {
+ }
+ 
+ void ResamplerMicrophone::hook_(microphone::MicrophoneSource *source) {
++  void *const scope = registration_scope;
++  registration_scope = source;
++  note_registration(&ResamplerMicrophone::unhooked_, this, reinterpret_cast<void *>(&ResamplerMicrophone::unhooked_),
++                    source);
+   source->add_data_callback([this, source](const microphone::AudioCapture &capture) {
+     if (this->active_.load() == source)
+       this->process_audio_(source, capture.data, capture.capture_time_us);
+   });
++  registration_scope = scope;
++}
++
++void ResamplerMicrophone::unhooked_(void *target, void *first, void *second) {
++  auto *self = static_cast<ResamplerMicrophone *>(target);
++  for (Source &made : self->made_) {
++    if (made.source == second)
++      made.unhooked = true;
++  }
+ }
+ 
+ size_t ResamplerMicrophone::index_of_(const microphone::MicrophoneSource *source) const {
+@@ -320,7 +333,8 @@ void ResamplerMicrophone::forget_source(microphone::Microphone *mic) {
+       continue;
+     }
+     microphone::MicrophoneSource *source = this->made_[i].source;
+-    if (mic != nullptr && !mic->is_stopped()) {
++    undo_registration_scope(source);
++    if (!this->made_[i].unhooked && mic != nullptr && !mic->is_stopped()) {
+       i++;
+       continue;
+     }
+@@ -430,6 +444,10 @@ bool ResamplerMicrophone::teardown() {
+   if (this->use_devices_ && this->audio_devices_ != nullptr)
+     this->audio_devices_->remove_input_user(this);
+ #endif
++  for (const Source &source : this->sources_)
++    undo_registration_scope(source.source);
++  for (const Source &made : this->made_)
++    undo_registration_scope(made.source);
+   this->active_.store(nullptr);
+   this->resampler_.reset();
+   this->resampler_ready_ = false;
+diff --git a/esphome/components/resampler/microphone/resampler_microphone.h b/esphome/components/resampler/microphone/resampler_microphone.h
+index 72169d2550c8e8c998b4ddb2a854ad0a183243f1..1edfe4fbf4f98f0593600e15d72f63bb21888862 100644
+--- a/esphome/components/resampler/microphone/resampler_microphone.h
++++ b/esphome/components/resampler/microphone/resampler_microphone.h
+@@ -145,6 +145,7 @@ class ResamplerMicrophone final : public Component, public microphone::Microphon
+   friend class ResamplerEchoCanceller;
+   microphone::MicrophoneSource *active_source_() const { return this->active_.load(); }
+   void hook_(microphone::MicrophoneSource *source);
++  static void unhooked_(void *target, void *first, void *second);
+   void switch_source_(microphone::MicrophoneSource *source);
+   void activate_(microphone::MicrophoneSource *source);
+   void emit_microphone_only_(const audio::AudioStreamInfo &input_stream_info, std::span<const uint8_t> data,
+@@ -169,6 +170,7 @@ class ResamplerMicrophone final : public Component, public microphone::Microphon
+     uint8_t aec_filter{4};
+     uint8_t type{0};
+     bool available{true};
++    bool unhooked{false};
+   };
+   struct Group {
+     uint8_t bits_per_sample;
+diff --git a/esphome/components/resampler/speaker/resampler_speaker.cpp b/esphome/components/resampler/speaker/resampler_speaker.cpp
+index 4672918e773a5417ac74227220b5a10f65fd488f..cb1d7029a7156291bfc6360511e8163def4014c8 100644
+--- a/esphome/components/resampler/speaker/resampler_speaker.cpp
++++ b/esphome/components/resampler/speaker/resampler_speaker.cpp
+@@ -146,6 +146,8 @@ void ResamplerSpeaker::hook_(speaker::Speaker *speaker) {
+   if (speaker == nullptr || std::find(this->hooked_.begin(), this->hooked_.end(), speaker) != this->hooked_.end())
+     return;
+   this->hooked_.push_back(speaker);
++  void *const scope = registration_scope;
++  registration_scope = this;
+   speaker->add_audio_output_callback([this, speaker](uint32_t new_frames, int64_t write_timestamp) {
+     if (this->output_speaker_ != speaker)
+       return;
+@@ -160,6 +162,7 @@ void ResamplerSpeaker::hook_(speaker::Speaker *speaker) {
+       this->audio_output_callback_(new_frames, write_timestamp);
+     }
+   });
++  registration_scope = scope;
+ }
+ 
+ size_t ResamplerSpeaker::index_of_(const speaker::Speaker *speaker) const {
+diff --git a/esphome/components/resampler/speaker/resampler_speaker.h b/esphome/components/resampler/speaker/resampler_speaker.h
+index 79e2afe7509ed4bbfe9a488f8a8438281709a62d..f38514f3be45c10da3e04fef210ab1a7f99e0f10 100644
+--- a/esphome/components/resampler/speaker/resampler_speaker.h
++++ b/esphome/components/resampler/speaker/resampler_speaker.h
+@@ -44,6 +44,7 @@ class ResamplerSpeaker final : public Component, public speaker::Speaker, public
+     if (this->use_devices_ && this->audio_devices_ != nullptr)
+       this->audio_devices_->remove_output_user(this);
+ #endif
++    undo_registration_scope(this);
+     return true;
+   }
+ 

@@ -23,6 +23,36 @@ static void copy_field(char *dst, size_t len, const char *src) {
 
 static RAMAllocator<uint8_t> blob_allocator() { return RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL); }
 
+static uint8_t *code_buffer = nullptr;
+static uint32_t code_capacity = 0;
+static bool code_in_use = false;
+
+static uint32_t code_rounded(uint32_t length) { return (length + CODE_ALIGN - 1) / CODE_ALIGN * CODE_ALIGN; }
+
+static uint8_t *take_code_buffer(const StoreIndex *index, uint32_t length) {
+  const uint32_t need = code_rounded(length);
+  if (!code_in_use) {
+    if (code_capacity < need) {
+      uint32_t capacity = need;
+      if (index != nullptr) {
+        for (const StoreEntry &entry : index->entries) {
+          if (entry.used)
+            capacity = std::max(capacity, code_rounded(entry.length));
+        }
+      }
+      if (code_buffer != nullptr)
+        heap_caps_free(code_buffer);
+      code_buffer = static_cast<uint8_t *>(heap_caps_aligned_alloc(CODE_ALIGN, capacity, MALLOC_CAP_SPIRAM));
+      code_capacity = code_buffer != nullptr ? capacity : 0;
+    }
+    if (code_buffer != nullptr) {
+      code_in_use = true;
+      return code_buffer;
+    }
+  }
+  return static_cast<uint8_t *>(heap_caps_aligned_alloc(CODE_ALIGN, need, MALLOC_CAP_SPIRAM));
+}
+
 void FileStore::finish_(bool ok) {
   this->busy_ = false;
   Done done = std::move(this->done_);
@@ -39,7 +69,9 @@ void FileStore::finish_(bool ok) {
     this->commit_queued_ = false;
     Done queued = std::move(this->commit_done_);
     this->commit_done_ = nullptr;
-    this->commit(std::move(queued));
+    Done failed = queued;
+    if (!this->commit(std::move(queued)) && failed)
+      failed(false);
   }
   if (this->code_queued_ != nullptr && !this->busy_ && this->is_open()) {
     const StoreEntry *entry = this->code_queued_;
@@ -59,6 +91,7 @@ void FileStore::with_stream_(Done &&then) {
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->path_, &rel);
   if (ps == nullptr || rel == nullptr) {
+    this->last_error_ = "no storage for the disk file";
     then(false);
     return;
   }
@@ -66,10 +99,14 @@ void FileStore::with_stream_(Done &&then) {
   const storage::StorageError err =
       storage::global_storage_worker->begin_update(ps, rel, &this->stream_, [this, next](storage::StorageError e) {
         this->stream_open_ = e == storage::StorageError::STORAGE_ERROR_OK;
+        if (!this->stream_open_)
+          this->last_error_ = storage::error_to_string(e);
         (*next)(this->stream_open_);
       });
-  if (err != storage::StorageError::STORAGE_ERROR_OK)
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    this->last_error_ = storage::error_to_string(err);
     (*next)(false);
+  }
 }
 
 void FileStore::finish_closed_(bool ok) {
@@ -91,36 +128,115 @@ void FileStore::release_stream() {
   storage::global_storage_worker->end_update(this->stream_, [](storage::StorageError) {});
 }
 
-void FileStore::write_at_(uint64_t at, const uint8_t *data, size_t len, Done &&done) {
+const esp_partition_t *FileStore::bind_partition_() {
+  const esp_partition_t *partition =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, this->path_);
+  if (partition == nullptr || partition->size < (FIRST_REGION_SECTOR + 1) * STORE_SECTOR)
+    return nullptr;
+  this->partition_raw_.set_partition(partition);
+  if (!this->partition_registered_) {
+    this->partition_registered_ = true;
+    storage::global_storage_registry->register_storage(&this->partition_raw_);
+  }
+  this->size_ = partition->size;
+  this->sectors_ = this->size_ / STORE_SECTOR;
+  return partition;
+}
+
+void FileStore::partition_io_(bool write, uint64_t at, uint8_t *data, size_t len, Done &&done) {
   auto next = std::make_shared<Done>(std::move(done));
-  this->with_stream_([this, at, data, len, next](bool open) {
+  storage::CompletionCallback finished = [this, next](storage::StorageError e) {
+    if (e != storage::StorageError::STORAGE_ERROR_OK)
+      this->last_error_ = storage::error_to_string(e);
+    (*next)(e == storage::StorageError::STORAGE_ERROR_OK);
+  };
+  storage::StorageError err;
+  if (!write) {
+    err = storage::global_storage_worker->async_raw_read_buffer(&this->partition_raw_, at, data, len,
+                                                                storage::CompletionCallback(finished));
+  } else {
+    const size_t head = at % STORE_SECTOR == 0 ? 0 : std::min<size_t>(len, STORE_SECTOR - at % STORE_SECTOR);
+    if (head == 0 || head == len) {
+      err = storage::global_storage_worker->async_raw_write_buffer(&this->partition_raw_, at, data, len, head == 0,
+                                                                   storage::CompletionCallback(finished));
+    } else {
+      err = storage::global_storage_worker->async_raw_write_buffer(
+          &this->partition_raw_, at, data, head, false, [this, at, data, len, head, finished](storage::StorageError e) {
+            if (e != storage::StorageError::STORAGE_ERROR_OK) {
+              finished(e);
+              return;
+            }
+            const storage::StorageError e2 = storage::global_storage_worker->async_raw_write_buffer(
+                &this->partition_raw_, at + head, data + head, len - head, true, storage::CompletionCallback(finished));
+            if (e2 != storage::StorageError::STORAGE_ERROR_OK)
+              finished(e2);
+          });
+    }
+  }
+  if (err != storage::StorageError::STORAGE_ERROR_OK) {
+    this->last_error_ = storage::error_to_string(err);
+    (*next)(false);
+  }
+}
+
+void FileStore::write_at_(uint64_t at, const uint8_t *data, size_t len, Done &&done, bool reopened) {
+  if (this->partition_mode_()) {
+    this->partition_io_(true, at, const_cast<uint8_t *>(data), len, std::move(done));
+    return;
+  }
+  auto next = std::make_shared<Done>(std::move(done));
+  const bool was_open = this->stream_open_;
+  this->with_stream_([this, at, data, len, next, was_open, reopened](bool open) {
     if (!open) {
       (*next)(false);
       return;
     }
     const storage::StorageError err = storage::global_storage_worker->seek(
         this->stream_, static_cast<int64_t>(at), storage::SeekMode::SEEK_MODE_SET,
-        [this, data, len, next](storage::StorageError e) {
+        [this, at, data, len, next, was_open, reopened](storage::StorageError e) {
           if (e != storage::StorageError::STORAGE_ERROR_OK) {
+            this->stream_open_ = false;
+            this->last_error_ = storage::error_to_string(e);
+            storage::global_storage_worker->end_update(this->stream_, [](storage::StorageError) {});
+            if (was_open && !reopened) {
+              this->write_at_(at, data, len, [next](bool ok) { (*next)(ok); }, true);
+              return;
+            }
             (*next)(false);
             return;
           }
           const storage::StorageError w = storage::global_storage_worker->write_chunk(
-              this->stream_, data, len,
-              [next](storage::StorageError e2) { (*next)(e2 == storage::StorageError::STORAGE_ERROR_OK); });
-          if (w != storage::StorageError::STORAGE_ERROR_OK)
+              this->stream_, data, len, [this, next](storage::StorageError e2) {
+                if (e2 != storage::StorageError::STORAGE_ERROR_OK)
+                  this->last_error_ = storage::error_to_string(e2);
+                (*next)(e2 == storage::StorageError::STORAGE_ERROR_OK);
+              });
+          if (w != storage::StorageError::STORAGE_ERROR_OK) {
+            this->last_error_ = storage::error_to_string(w);
             (*next)(false);
+          }
         });
     if (err != storage::StorageError::STORAGE_ERROR_OK) {
       this->stream_open_ = false;
+      this->last_error_ = storage::error_to_string(err);
+      storage::global_storage_worker->end_update(this->stream_, [](storage::StorageError) {});
+      if (was_open && !reopened) {
+        this->write_at_(at, data, len, [next](bool ok) { (*next)(ok); }, true);
+        return;
+      }
       (*next)(false);
     }
   });
 }
 
-void FileStore::read_at_(uint64_t at, uint8_t *data, size_t len, Done &&done) {
+void FileStore::read_at_(uint64_t at, uint8_t *data, size_t len, Done &&done, bool reopened) {
+  if (this->partition_mode_()) {
+    this->partition_io_(false, at, data, len, std::move(done));
+    return;
+  }
   auto next = std::make_shared<Done>(std::move(done));
-  this->with_stream_([this, at, data, len, next](bool open) {
+  const bool was_open = this->stream_open_;
+  this->with_stream_([this, at, data, len, next, was_open, reopened](bool open) {
     if (!open) {
       (*next)(false);
       return;
@@ -128,8 +244,15 @@ void FileStore::read_at_(uint64_t at, uint8_t *data, size_t len, Done &&done) {
     auto got = std::make_shared<size_t>(0);
     const storage::StorageError err = storage::global_storage_worker->seek(
         this->stream_, static_cast<int64_t>(at), storage::SeekMode::SEEK_MODE_SET,
-        [this, data, len, next, got](storage::StorageError e) {
+        [this, at, data, len, next, got, was_open, reopened](storage::StorageError e) {
           if (e != storage::StorageError::STORAGE_ERROR_OK) {
+            this->stream_open_ = false;
+            this->last_error_ = storage::error_to_string(e);
+            storage::global_storage_worker->end_update(this->stream_, [](storage::StorageError) {});
+            if (was_open && !reopened) {
+              this->read_at_(at, data, len, [next](bool ok) { (*next)(ok); }, true);
+              return;
+            }
             (*next)(false);
             return;
           }
@@ -142,6 +265,12 @@ void FileStore::read_at_(uint64_t at, uint8_t *data, size_t len, Done &&done) {
         });
     if (err != storage::StorageError::STORAGE_ERROR_OK) {
       this->stream_open_ = false;
+      this->last_error_ = storage::error_to_string(err);
+      storage::global_storage_worker->end_update(this->stream_, [](storage::StorageError) {});
+      if (was_open && !reopened) {
+        this->read_at_(at, data, len, [next](bool ok) { (*next)(ok); }, true);
+        return;
+      }
       (*next)(false);
     }
   });
@@ -153,6 +282,21 @@ bool FileStore::open(const char *path, Done &&done) {
   copy_field(this->path_, sizeof(this->path_), path);
   if (storage::global_storage_registry == nullptr || storage::global_storage_worker == nullptr)
     return false;
+  if (this->partition_mode_()) {
+    if (this->index_ == nullptr) {
+      this->index_ = new_index();
+      if (this->index_ == nullptr)
+        return false;
+    }
+    this->busy_ = true;
+    if (this->bind_partition_() == nullptr) {
+      this->busy_ = false;
+      return false;
+    }
+    this->done_ = std::move(done);
+    this->read_heads_();
+    return true;
+  }
   const char *rel = nullptr;
   storage::PathStorage *ps = storage::global_storage_registry->resolve_path(path, &rel);
   if (ps == nullptr || rel == nullptr)
@@ -229,9 +373,9 @@ void FileStore::load_next_(uint8_t attempt) {
       continue;
     this->read_at_(head.offset, blob, head.length, [this, blob, copy, attempt](bool ok) {
       const StoreHead &found = this->heads_[copy];
-      if (ok && esp_rom_crc32_le(0, blob, found.length) == found.crc && this->index_->adopt(blob, found.length)) {
-        this->index_->offset = found.offset;
-        this->index_->stored = found.length;
+      if (!ok)
+        blob_allocator().deallocate(blob, found.length);
+      if (ok && this->index_->take(found, blob)) {
         this->copy_ = copy;
         this->sequence_ = found.sequence;
         this->open_ = true;
@@ -239,8 +383,6 @@ void FileStore::load_next_(uint8_t attempt) {
         this->finish_closed_(true);
         return;
       }
-      if (this->index_->data != blob)
-        blob_allocator().deallocate(blob, found.length);
       this->load_next_(attempt + 1);
     });
     return;
@@ -254,10 +396,20 @@ bool FileStore::create(const char *path, uint32_t size, Done &&done) {
       storage::global_storage_worker == nullptr || size < (FIRST_REGION_SECTOR + 1) * STORE_SECTOR ||
       std::strlen(path) >= sizeof(this->path_))
     return false;
+  copy_field(this->path_, sizeof(this->path_), path);
   const char *rel = nullptr;
-  storage::PathStorage *ps = storage::global_storage_registry->resolve_path(path, &rel);
-  if (ps == nullptr || rel == nullptr)
-    return false;
+  storage::PathStorage *ps = nullptr;
+  if (this->partition_mode_()) {
+    this->busy_ = true;
+    const bool bound = this->bind_partition_() != nullptr;
+    this->busy_ = false;
+    if (!bound)
+      return false;
+  } else {
+    ps = storage::global_storage_registry->resolve_path(path, &rel);
+    if (ps == nullptr || rel == nullptr)
+      return false;
+  }
   if (this->index_ == nullptr) {
     this->index_ = new_index();
     if (this->index_ == nullptr)
@@ -270,7 +422,36 @@ bool FileStore::create(const char *path, uint32_t size, Done &&done) {
   this->heads_[0] = StoreHead{STORE_MAGIC, 1, FIRST_REGION_SECTOR * STORE_SECTOR, this->index_->length,
                               this->index_->crc(), 0};
   StoreIndex::seal(this->heads_[0]);
-  copy_field(this->path_, sizeof(this->path_), path);
+  if (this->partition_mode_()) {
+    this->busy_ = true;
+    this->done_ = std::move(done);
+    this->write_at_(this->heads_[0].offset, this->index_->data, this->index_->length, [this](bool ok) {
+      static const StoreHead NO_HEAD{};
+      if (!ok) {
+        this->finish_(false);
+        return;
+      }
+      this->write_at_(0, reinterpret_cast<const uint8_t *>(&this->heads_[0]), sizeof(StoreHead), [this](bool ok1) {
+        if (!ok1) {
+          this->finish_(false);
+          return;
+        }
+        this->heads_[1] = NO_HEAD;
+        this->write_at_(STORE_SECTOR, reinterpret_cast<const uint8_t *>(&NO_HEAD), sizeof(StoreHead),
+                        [this](bool ok2) {
+          this->busy_ = false;
+          Done done = std::move(this->done_);
+          this->done_ = nullptr;
+          if (ok2)
+            ESP_LOGI(TAG, "Package disk %s created: %" PRIu32 " KB", this->path_, this->size_ / 1024);
+          if (!ok2 || !this->open(this->path_, std::move(done)))
+            if (done)
+              done(false);
+        });
+      });
+    });
+    return true;
+  }
   this->storage_ = ps;
   this->size_ = size;
   this->busy_ = true;
@@ -332,13 +513,23 @@ void FileStore::close() {
     storage::global_storage_worker->end_update(this->stream_, [](storage::StorageError) {});
   this->stream_open_ = false;
   this->write_queued_ = false;
+  this->commit_queued_ = false;
+  Done lost[3] = {std::move(this->done_), std::move(this->write_done_), std::move(this->commit_done_)};
+  this->done_ = nullptr;
   this->write_done_ = nullptr;
+  this->commit_done_ = nullptr;
   this->open_ = false;
   this->busy_ = false;
-  this->done_ = nullptr;
   this->storage_ = nullptr;
+  if (this->partition_registered_ && storage::global_storage_registry != nullptr)
+    storage::global_storage_registry->unregister_storage(&this->partition_raw_);
+  this->partition_registered_ = false;
   delete_index(this->index_);
   this->index_ = nullptr;
+  for (Done &done : lost) {
+    if (done)
+      done(false);
+  }
 }
 
 StoreEntry *FileStore::find(const char *name) {
@@ -350,11 +541,8 @@ StoreEntry *FileStore::find(const char *name) {
 }
 
 StoreEntry *FileStore::free_entry() {
-  for (auto &entry : this->index_->entries) {
-    if (!entry.used)
-      return &entry;
-  }
-  return nullptr;
+  const int slot = this->index_->add();
+  return slot < 0 ? nullptr : &this->index_->entries[slot];
 }
 
 bool FileStore::region_free_(uint32_t first, uint32_t count) const {
@@ -387,6 +575,8 @@ bool FileStore::find_(uint32_t count, uint32_t &found) const {
     if (entry.used)
       consider(entry.offset / STORE_SECTOR + (entry.size + STORE_SECTOR - 1) / STORE_SECTOR);
   }
+  for (uint32_t i = 0; i < this->index_->kept_count; i++)
+    consider(this->index_->kept[i].first + this->index_->kept[i].count);
   if (this->index_->stored != 0)
     consider(this->index_->offset / STORE_SECTOR + (this->index_->stored + STORE_SECTOR - 1) / STORE_SECTOR);
   if (this->pending_count_ != 0)
@@ -432,6 +622,15 @@ bool FileStore::write(uint32_t offset, uint32_t position, const uint8_t *data, s
   return true;
 }
 
+bool FileStore::read(uint32_t offset, uint32_t position, uint8_t *data, size_t len, Done &&done) {
+  if (!this->is_open() || this->busy_)
+    return false;
+  this->busy_ = true;
+  this->done_ = std::move(done);
+  this->read_at_(static_cast<uint64_t>(offset) + position, data, len, [this](bool ok) { this->finish_(ok); });
+  return true;
+}
+
 bool FileStore::commit(Done &&done) {
   if (!this->is_open())
     return false;
@@ -447,16 +646,21 @@ bool FileStore::commit(Done &&done) {
     return true;
   }
   StoreIndex &index = *this->index_;
-  const uint32_t length = index.length;
+  const uint32_t length = index.packed_length();
   const uint32_t count = (length + STORE_SECTOR - 1) / STORE_SECTOR;
   uint32_t first = 0;
   if (!this->find_(count, first))
     return false;
-  uint8_t *snapshot = blob_allocator().allocate(length);
-  if (snapshot == nullptr)
+  RAMAllocator<StoreRegion> region_list(RAMAllocator<StoreRegion>::ALLOC_EXTERNAL);
+  uint32_t region_count = 0;
+  StoreRegion *regions = index.regions(&region_count);
+  uint8_t *snapshot = regions != nullptr ? blob_allocator().allocate(length) : nullptr;
+  if (snapshot == nullptr) {
+    if (regions != nullptr)
+      region_list.deallocate(regions, region_count);
     return false;
-  index.serialize();
-  std::memcpy(snapshot, index.data, length);
+  }
+  index.pack(snapshot);
   const uint8_t target = this->copy_ ^ 1;
   this->heads_[target] =
       StoreHead{STORE_MAGIC, this->sequence_ + 1, first * STORE_SECTOR, length, esp_rom_crc32_le(0, snapshot, length), 0};
@@ -466,8 +670,10 @@ bool FileStore::commit(Done &&done) {
   this->busy_ = true;
   this->done_ = std::move(done);
   this->write_at_(static_cast<uint64_t>(first) * STORE_SECTOR, snapshot, length,
-                  [this, snapshot, length, target](bool ok) {
+                  [this, snapshot, length, target, regions, region_count](bool ok) {
                     if (!ok) {
+                      RAMAllocator<StoreRegion>(RAMAllocator<StoreRegion>::ALLOC_EXTERNAL)
+                          .deallocate(regions, region_count);
                       blob_allocator().deallocate(snapshot, length);
                       this->writing_count_ = 0;
                       this->finish_closed_(false);
@@ -475,13 +681,17 @@ bool FileStore::commit(Done &&done) {
                     }
                     this->write_at_(static_cast<uint64_t>(target) * STORE_SECTOR,
                                     reinterpret_cast<const uint8_t *>(&this->heads_[target]), sizeof(StoreHead),
-                                    [this, snapshot, length, target](bool ok2) {
+                                    [this, snapshot, length, target, regions, region_count](bool ok2) {
                                       blob_allocator().deallocate(snapshot, length);
-                                      if (ok2) {
+                                      if (!ok2 || this->index_ == nullptr) {
+                                        RAMAllocator<StoreRegion>(RAMAllocator<StoreRegion>::ALLOC_EXTERNAL)
+                                            .deallocate(regions, region_count);
+                                      } else {
                                         this->copy_ = target;
                                         this->sequence_ = this->heads_[target].sequence;
                                         this->index_->offset = this->heads_[target].offset;
                                         this->index_->stored = length;
+                                        this->index_->keep(regions, region_count);
                                       }
                                       this->writing_count_ = 0;
                                       this->finish_closed_(ok2);
@@ -500,7 +710,7 @@ bool FileStore::code(const StoreEntry &entry, CodeDone &&done) {
     this->code_done_ = std::move(done);
     return true;
   }
-  uint8_t *code = static_cast<uint8_t *>(heap_caps_aligned_alloc(CODE_ALIGN, entry.length, MALLOC_CAP_SPIRAM));
+  uint8_t *code = take_code_buffer(this->index_, entry.length);
   if (code == nullptr) {
     ESP_LOGE(TAG, "%s: no PSRAM for %" PRIu32 " bytes of code", entry.name, entry.length);
     return false;
@@ -510,7 +720,7 @@ bool FileStore::code(const StoreEntry &entry, CodeDone &&done) {
   const uint32_t length = entry.length;
   this->read_at_(entry.offset, code, length, [this, code, length, next](bool ok) {
     if (!ok) {
-      heap_caps_free(code);
+      FileStore::free_code(code, length);
       (*next)(nullptr);
       this->finish_closed_(false);
       return;
@@ -526,8 +736,21 @@ bool FileStore::code(const StoreEntry &entry, CodeDone &&done) {
 }
 
 void FileStore::free_code(uint8_t *code, uint32_t length) {
-  if (code != nullptr)
-    heap_caps_free(code);
+  if (code == nullptr)
+    return;
+  if (code == code_buffer) {
+    code_in_use = false;
+    return;
+  }
+  heap_caps_free(code);
+}
+
+void FileStore::release_code_buffer() {
+  if (code_in_use || code_buffer == nullptr)
+    return;
+  heap_caps_free(code_buffer);
+  code_buffer = nullptr;
+  code_capacity = 0;
 }
 
 }

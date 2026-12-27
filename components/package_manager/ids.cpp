@@ -96,6 +96,21 @@ void *query(const char *name, uint32_t type) {
   return found != nullptr && found->type == type ? found->addr : nullptr;
 }
 
+uint8_t list_ids(uint32_t type, const char **names, uint8_t max) {
+  uint8_t count = 0;
+  for (size_t i = 0; i < core_count && count < max; i++) {
+    if (core_entries[i].type == type)
+      names[count++] = core_entries[i].name;
+  }
+  for (uint8_t t = 0; t < table_count; t++) {
+    for (size_t i = 0; i < tables[t].count && count < max; i++) {
+      if (tables[t].entries[i].type == type)
+        names[count++] = tables[t].entries[i].name;
+    }
+  }
+  return count;
+}
+
 static Handler **handlers = nullptr;
 static uint16_t handler_count = 0;
 static uint16_t handler_capacity = 0;
@@ -144,13 +159,35 @@ bool call(const char *name, const std::string &text, int number) {
   return false;
 }
 
+bool call_all(const char *name, const std::string &text, int number) {
+  bool answered = false;
+  for (uint16_t i = 0; i < handler_count;) {
+    Handler *handler = handlers[i];
+    if (std::strcmp(handler->get_name(), name) == 0 && handler->run(text, number))
+      answered = true;
+    if (i < handler_count && handlers[i] == handler)
+      i++;
+  }
+  return answered;
+}
+
 bool entity_key_free(const EntityBase *entity) {
-  const uint32_t key = entity->get_object_id_hash();
+  const uint32_t key = entity->get_entity_key();
+#ifdef USE_DEVICES
+  const uint32_t device_id = entity->get_device_id();
 #define ENTITY_TYPE_(type, singular, plural, count, upper) \
   for (auto *other : App.get_##plural()) { \
-    if (static_cast<const EntityBase *>(other) != entity && other->get_object_id_hash() == key) \
+    if (static_cast<const EntityBase *>(other) != entity && other->get_entity_key() == key && \
+        other->get_device_id() == device_id) \
       return false; \
   }
+#else
+#define ENTITY_TYPE_(type, singular, plural, count, upper) \
+  for (auto *other : App.get_##plural()) { \
+    if (static_cast<const EntityBase *>(other) != entity && other->get_entity_key() == key) \
+      return false; \
+  }
+#endif
 #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
   ENTITY_TYPE_(type, singular, plural, count, upper)
 #include "esphome/core/entity_types.h"

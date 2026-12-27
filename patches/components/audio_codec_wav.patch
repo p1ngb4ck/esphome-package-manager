@@ -1,0 +1,12 @@
+diff --git a/esphome/components/audio_codec_wav/__init__.py b/esphome/components/audio_codec_wav/__init__.py
+index e7572ebfcc515a0a30ac2ff8a0f74ae703516999..aaa50e5a9d2f79912c7fbd8894e123dbcc75eb86 100644
+--- a/esphome/components/audio_codec_wav/__init__.py
++++ b/esphome/components/audio_codec_wav/__init__.py
+@@ -6,6 +6,7 @@ from esphome.types import ConfigType
+ 
+ AUTO_LOAD = ["audio"]
+ CODEOWNERS = ["@p1ngb4ck"]
++PACKAGE_CORE_DEFINES = ("USE_AUDIO_WAV_SUPPORT",)
+ 
+ CONFIG_SCHEMA = audio.codec_schema(audio.CONF_WAV)
+ 

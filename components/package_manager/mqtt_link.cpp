@@ -1,6 +1,6 @@
-#include "package_manager.h"
+#include "esphome/components/package_manager/package_manager.h"
 
-#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER) && defined(USE_PACKAGE_MANAGER_MQTT)
+#if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER) && (defined(USE_PACKAGE_MANAGER_MQTT) || defined(USE_MQTT))
 
 #include "esphome/components/mqtt/mqtt_client.h"
 
@@ -59,8 +59,14 @@ void PackageManager::mqtt_command_(JsonObject root) {
     ok = this->set_hold(name, op == "hold");
   } else if (op == "download_folder") {
     ok = this->set_download_folder(root["folder"] | "");
+  } else if (op == "download_override") {
+    ok = this->set_download_override(root["enabled"] | false, root["keep"] | true);
   } else if (op == "option_set") {
     ok = this->set_option(name, root["path"] | "", root["value"] | "");
+  } else if (op == "record_set") {
+    ok = this->set_record(name, root["list"] | "", root["record"] | "", root["field"] | "", root["value"] | "");
+  } else if (op == "record_remove") {
+    ok = this->remove_record(name, root["list"] | "", root["record"] | "");
   } else if (op == "disk_create") {
     ok = this->disk_create(root["path"] | "", root["size_mb"] | 0u);
   } else if (op == "disk_add") {

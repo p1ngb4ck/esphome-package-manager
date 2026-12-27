@@ -1,0 +1,77 @@
+diff --git a/esphome/components/usb_uvc/__init__.py b/esphome/components/usb_uvc/__init__.py
+index cbc7c922cad1ab7a6e8f87595d638b0772e65bbe..dee286d98011d63c5ef1fad61ba438ad970d5f4d 100644
+--- a/esphome/components/usb_uvc/__init__.py
++++ b/esphome/components/usb_uvc/__init__.py
+@@ -30,6 +30,7 @@ CODEOWNERS = ["@p1ngb4ck"]
+ DEPENDENCIES = ["esp32"]
+ AUTO_LOAD = ["usb_host", "camera"]
+ MULTI_CONF = True
++PACKAGE_CORE_REQUIRES = (esp32.require_hw_jpeg,)
+ 
+ CONF_FORMAT = "format"
+ CONF_WIDTH = "width"
+diff --git a/esphome/components/usb_uvc/usb_uvc.cpp b/esphome/components/usb_uvc/usb_uvc.cpp
+index 6b1953505d84027c90c666abaa68e2850358acac..1036cca2a4774e9349fbfb11cbf1078a3bdfff86 100644
+--- a/esphome/components/usb_uvc/usb_uvc.cpp
++++ b/esphome/components/usb_uvc/usb_uvc.cpp
+@@ -977,7 +977,7 @@ void UvcCamera::stop_encoder_() {
+   }
+ }
+ 
+-camera::CameraImageReader *UvcCamera::create_image_reader() { return new UvcImageReader(); }
++camera::CameraImageReader *UvcCamera::create_image_reader() { return new UvcImageReader(&this->readers_); }
+ 
+ bool UvcCamera::teardown() {
+   if (this->single_ != 0 || this->streaming_ != 0 || this->h264_ != 0) {
+@@ -986,6 +986,14 @@ bool UvcCamera::teardown() {
+     this->h264_ = 0;
+     this->update_stream_();
+   }
++  if (!package_stopping)
++    return true;
++  if (this->encoded_held_.load() || this->readers_.load() != 0)
++    return false;
++  this->stop_encoder_();
++  note_registration_target_gone(&this->listeners_);
++  note_registration_target_gone(this);
++  std::vector<camera::CameraListener *>().swap(this->listeners_);
+   return true;
+ }
+ 
+diff --git a/esphome/components/usb_uvc/usb_uvc.h b/esphome/components/usb_uvc/usb_uvc.h
+index 11903676f95cd06cc8a15c27f0948a8d5117e42c..c7a9424d475be9e14e1c936d4485810b9741e52c 100644
+--- a/esphome/components/usb_uvc/usb_uvc.h
++++ b/esphome/components/usb_uvc/usb_uvc.h
+@@ -303,6 +303,8 @@ class UvcEncodedImage : public camera::CameraImage {
+ 
+ class UvcImageReader : public camera::CameraImageReader {
+  public:
++  explicit UvcImageReader(std::atomic<uint8_t> *count) : count_(count) { this->count_->fetch_add(1); }
++  ~UvcImageReader() override { this->count_->fetch_sub(1); }
+   void set_image(std::shared_ptr<camera::CameraImage> image) override {
+     this->image_ = std::move(image);
+     this->offset_ = 0;
+@@ -315,6 +317,7 @@ class UvcImageReader : public camera::CameraImageReader {
+   void return_image() override { this->image_.reset(); }
+ 
+  protected:
++  std::atomic<uint8_t> *count_;
+   std::shared_ptr<camera::CameraImage> image_;
+   size_t offset_{0};
+ };
+@@ -336,6 +339,7 @@ class UvcCamera : public camera::Camera {
+     if (camera::has_listener(this->listeners_, listener))
+       return;
+     this->listeners_.push_back(listener);
++    camera::note_listener(this->listeners_, listener);
+   }
+   camera::CameraImageReader *create_image_reader() override;
+   bool teardown() override;
+@@ -359,6 +363,7 @@ class UvcCamera : public camera::Camera {
+   bool h264_picked_{false};
+   bool encoder_started_{false};
+   std::atomic<bool> encoded_held_{false};
++  std::atomic<uint8_t> readers_{0};
+   bool h264_warned_{false};
+   std::vector<camera::CameraListener *> listeners_{};
+   uint8_t single_{0};     // requesters waiting for one image

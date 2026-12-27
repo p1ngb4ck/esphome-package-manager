@@ -1,0 +1,319 @@
+diff --git a/esphome/components/esphome/ota/__init__.py b/esphome/components/esphome/ota/__init__.py
+index e4b67f3537a7f5378b633049b5170ef1b939af8c..9778c8d8e9ce1dd7669201a6e70fc242ed138b85 100644
+--- a/esphome/components/esphome/ota/__init__.py
++++ b/esphome/components/esphome/ota/__init__.py
+@@ -69,13 +69,14 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
+     # final validation can merge ota blocks, and a merged block must not lack sha256
+     if CONF_PASSWORD in config:
+         base.append("sha256")
+-    if CONF_ENCRYPTION in config:
++    if CONF_ENCRYPTION in config or _KEY_API_ENCRYPTION in config:
+         base.append("noise")
+     return base
+ 
+ 
+ esphome = cg.esphome_ns.namespace("esphome")
+ ESPHomeOTAComponent = esphome.class_("ESPHomeOTAComponent", OTAComponent)
++_KEY_API_ENCRYPTION = "_api_encryption"
+ 
+ 
+ def _check_same_port_merge(merged: ConfigType, ota_conf: ConfigType) -> None:
+@@ -141,6 +142,8 @@ def ota_esphome_final_validate(config: ConfigType) -> None:
+ 
+     api_conf = full_conf.get(CONF_API) or {}
+     for ota_conf in merged_ota_esphome_configs_by_port.values():
++        if CONF_ENCRYPTION in api_conf:
++            ota_conf[_KEY_API_ENCRYPTION] = dict(api_conf[CONF_ENCRYPTION])
+         # Merging same-port blocks can combine a password from one block with
+         # encryption from another; re-check the exclusion on the merged result.
+         _validate_no_password_with_encryption(ota_conf)
+@@ -388,6 +391,9 @@ async def to_code(config: ConfigType) -> None:
+     # One key per device: an api encryption block supplies it (static or
+     # runtime) and offers; the ota block only adds the requirement
+     api_conf = CORE.config.get(CONF_API) or {}
++    api_outside = CONF_API not in CORE.config and _KEY_API_ENCRYPTION in config
++    if api_outside:
++        api_conf = {CONF_ENCRYPTION: config[_KEY_API_ENCRYPTION]}
+     if key := static_encryption_key(config) or static_encryption_key(api_conf):
+         # Build time key: the ota keeps its own pointer so safe mode, which
+         # has no api server, still has it
+@@ -397,6 +403,8 @@ async def to_code(config: ConfigType) -> None:
+         # Runtime key: found in the api server, or in preferences in safe mode
+         cg.add_define("USE_OTA_ENCRYPTION")
+         cg.add_define("USE_OTA_ENCRYPTION_PROVISIONED")
++        if api_outside:
++            cg.add_define("USE_OTA_KEY_FROM_PREFERENCES")
+     if CONF_ENCRYPTION in config:
+         cg.add_define("USE_OTA_ENCRYPTION_REQUIRED")
+ 
+diff --git a/esphome/components/esphome/ota/ota_esphome.cpp b/esphome/components/esphome/ota/ota_esphome.cpp
+index f58f6145f1a78eec7240a448f671e7f804a876a7..d427447c65265403136ae7d51b808f92a7a218a7 100644
+--- a/esphome/components/esphome/ota/ota_esphome.cpp
++++ b/esphome/components/esphome/ota/ota_esphome.cpp
+@@ -1,5 +1,5 @@
+ #include "ota_esphome.h"
+-#ifdef USE_OTA_ENCRYPTION_PROVISIONED
++#if defined(USE_OTA_ENCRYPTION_PROVISIONED) && !defined(USE_OTA_KEY_FROM_PREFERENCES)
+ #include "esphome/components/api/api_server.h"
+ #endif
+ #ifdef USE_OTA
+@@ -21,6 +21,9 @@
+ #ifdef USE_LWIP_FAST_SELECT
+ #include "esphome/core/lwip_fast_select.h"
+ #endif
++#ifdef USE_SAFE_MODE_OTA_SWITCH
++#include "esphome/components/safe_mode/safe_mode.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -34,7 +37,7 @@ ESPHOME_LOG_TAG(TAG, "esphome.ota");
+ 
+ #ifdef USE_OTA_ENCRYPTION
+ const noise::NoiseContext &ESPHomeOTAComponent::noise_context_() const {
+-#ifdef USE_OTA_ENCRYPTION_PROVISIONED
++#if defined(USE_OTA_ENCRYPTION_PROVISIONED) && !defined(USE_OTA_KEY_FROM_PREFERENCES)
+   // The api server holds the live key; safe mode never constructs it, and then
+   // noise_ctx_ holds the saved key setup() found, if any
+   if (api::global_api_server != nullptr)
+@@ -43,6 +46,21 @@ const noise::NoiseContext &ESPHomeOTAComponent::noise_context_() const {
+   return this->noise_ctx_;
+ }
+ #endif
++#ifdef USE_OTA_ENCRYPTION_PROVISIONED
++void ESPHomeOTAComponent::load_saved_psk_() {
++  noise::psk_t psk;
++  if (!noise::load_saved_noise_psk(psk)) {
++    this->noise_ctx_.set_psk(nullptr);
++    return;
++  }
++  if (this->saved_psk_ == nullptr) {
++    this->saved_psk_ = RAMAllocator<noise::psk_t>().make_unique(psk);
++  } else {
++    *this->saved_psk_ = psk;
++  }
++  this->noise_ctx_.set_psk(this->saved_psk_ != nullptr ? this->saved_psk_->data() : nullptr);
++}
++#endif
+ static constexpr uint16_t OTA_BLOCK_SIZE = 8192;
+ static constexpr uint32_t OTA_SOCKET_TIMEOUT_HANDSHAKE = 60000;  // milliseconds for initial handshake
+ // Milliseconds for data transfer. Covers the lwIP retransmit run seen in
+@@ -67,15 +85,12 @@ extern "C" void esphome_wake_ota_component_any_context() {
+ }
+ 
+ void ESPHomeOTAComponent::setup() {
+-#ifdef USE_OTA_ENCRYPTION_PROVISIONED
++#ifdef USE_OTA_KEY_FROM_PREFERENCES
++  this->load_saved_psk_();
++#elif defined(USE_OTA_ENCRYPTION_PROVISIONED)
+   // Safe mode never constructs the api server, so read the key it saved
+-  noise::psk_t psk;
+-  if (api::global_api_server == nullptr && api::load_saved_noise_psk(psk)) {
+-    this->saved_psk_ = RAMAllocator<noise::psk_t>().make_unique(psk);
+-    if (this->saved_psk_ != nullptr) {
+-      this->noise_ctx_.set_psk(this->saved_psk_->data());
+-    }
+-  }
++  if (api::global_api_server == nullptr)
++    this->load_saved_psk_();
+ #endif
+   // monitored for incoming connections
+   if (!this->server_.open(socket::IP_DOMAIN, SOCK_STREAM, 0, true)) {
+@@ -121,10 +136,6 @@ void ESPHomeOTAComponent::setup() {
+   // no wakes fire and loop() falls back to the self-disable safety net.
+   esphome_fast_select_set_ota_listener_sock(esphome_lwip_get_sock(this->server_.get_fd()));
+ #endif
+-
+-#ifdef USE_OTA_PARTITIONS
+-  ota::get_running_app_position(this->running_app_offset_, this->running_app_size_);
+-#endif
+ }
+ 
+ void ESPHomeOTAComponent::dump_config() {
+@@ -157,14 +168,16 @@ void ESPHomeOTAComponent::dump_config() {
+   }
+ #endif
+ #ifdef USE_OTA_PARTITIONS
+-  ESP_LOGCONFIG(TAG,
+-                "  Partition access allowed\n"
+-                "  Running app:\n"
+-                "    Partition address: 0x%" PRIX32 "\n"
+-                "    Used size: %zu bytes (0x%zX)",
+-                this->running_app_offset_, this->running_app_size_, this->running_app_size_);
+-
++  ESP_LOGCONFIG(TAG, "  Partition access allowed");
+ #ifdef USE_ESP32
++  const esp_partition_t *running = esp_ota_get_running_partition();
++  if (running != nullptr) {
++    ESP_LOGCONFIG(TAG,
++                  "  Running app:\n"
++                  "    Partition address: 0x%" PRIX32 "\n"
++                  "    Partition size: %" PRIu32 " bytes (0x%" PRIX32 ")",
++                  running->address, running->size, running->size);
++  }
+   ESP_LOGCONFIG(TAG,
+                 "  Partition table:\n"
+                 "    %-12s %-4s %-8s %-10s %-10s",
+@@ -207,6 +220,7 @@ static constexpr uint8_t CLIENT_FEATURE_SUPPORTS_NOISE = 0x08;
+ static constexpr uint8_t CLIENT_FEATURE_SUPPORTS_DEFLATE = 0x10;
+ #ifdef ESPHOME_OTA_UDP
+ static constexpr uint8_t CLIENT_FEATURE_SUPPORTS_UDP = 0x20;
++static constexpr uint8_t CLIENT_FEATURE_SUPPORTS_WRITE_PROGRESS = 0x80;
+ #endif
+ // Noise needs the extended protocol: the prologue binds the 2-byte feature ack
+ static constexpr uint8_t CLIENT_NOISE_FEATURES =
+@@ -267,6 +281,9 @@ void ESPHomeOTAComponent::handle_handshake_() {
+       return;
+     }
+     this->log_start_(LOG_STR("handshake"));
++#if defined(USE_OTA_KEY_FROM_PREFERENCES) && defined(USE_PREFERENCE_KEY_LOOKUP)
++    this->load_saved_psk_();
++#endif
+     this->client_connect_time_ = App.get_loop_component_start_time();
+     this->handshake_buf_pos_ = 0;  // Reset handshake buffer position
+     this->ota_state_ = OTAState::MAGIC_READ;
+@@ -427,6 +444,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
+         // No password, move directly to data phase. Not a fallthrough: the next
+         // case is AUTH_SEND, which would demand a password that is not set.
+         this->transition_ota_state_(OTAState::DATA);
++        if (!this->safe_mode_ready_())
++          return;
+         this->handle_data_();
+         return;
+       }
+@@ -456,6 +475,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
+ #endif
+ 
+     case OTAState::DATA:
++      if (!this->safe_mode_ready_())
++        return;
+       this->handle_data_();
+       return;
+ 
+@@ -465,6 +486,8 @@ void ESPHomeOTAComponent::handle_handshake_() {
+         return;
+       }
+       this->transition_ota_state_(OTAState::DATA);
++      if (!this->safe_mode_ready_())
++        return;
+       this->handle_data_();
+       return;
+ #endif
+@@ -474,6 +497,22 @@ void ESPHomeOTAComponent::handle_handshake_() {
+   }
+ }
+ 
++bool ESPHomeOTAComponent::safe_mode_ready_() {
++#ifdef USE_SAFE_MODE_OTA_SWITCH
++  auto *safe = safe_mode::global_safe_mode_component;
++  if (safe == nullptr)
++    return true;
++  if (safe->get_level() == safe_mode::LEVEL_NORMAL && !safe->switch_to_safe_mode()) {
++    ESP_LOGW(TAG, "Update refused: %s", safe->get_refusal());
++    this->send_error_and_cleanup_(ota::OTA_RESPONSE_ERROR_UPDATE_BUSY);
++    return false;
++  }
++  return true;
++#else
++  return true;
++#endif
++}
++
+ void ESPHomeOTAComponent::handle_data_() {
+   /// Handle the OTA data transfer and update process.
+   ///
+@@ -587,6 +626,8 @@ void ESPHomeOTAComponent::handle_data_() {
+     goto error;  // NOLINT(cppcoreguidelines-avoid-goto)
+   }
+   image_size = xfer.ota_size;
++  this->update_size_ = xfer.ota_size;
++  this->writing_ = false;
+ #ifdef USE_OTA_DEFLATE
+   if (this->inflate_ != nullptr && !this->read_size_(buf, image_size, LOG_STR("image size"))) {
+     this->log_read_error_(LOG_STR("image size"));
+@@ -656,6 +697,15 @@ void ESPHomeOTAComponent::handle_data_() {
+ 
+   // Acknowledge receive OK - 1 byte
+   this->data_write_byte_(ota::OTA_RESPONSE_RECEIVE_OK);
++  this->writing_ = true;
++#ifdef USE_OTA_STATE_LISTENER
++  this->notify_state_(ota::OTA_IN_PROGRESS, 0.0f, 0);
++#endif
++#if defined(USE_ESP32) && defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++  this->backend_->set_write_progress(
++      [](void *context, float percent) { static_cast<ESPHomeOTAComponent *>(context)->write_progress_(percent); },
++      this);
++#endif
+ 
+   error_code = this->backend_->end();
+   if (error_code != ota::OTA_RESPONSE_OK) {
+@@ -716,6 +766,18 @@ error:
+ #endif
+ }
+ 
++#if defined(USE_ESP32) && defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++void ESPHomeOTAComponent::write_progress_(float percent) {
++  if ((this->ota_features_ & CLIENT_FEATURE_SUPPORTS_WRITE_PROGRESS) != 0) {
++    this->data_write_byte_(ota::OTA_RESPONSE_WRITE_PROGRESS);
++    this->data_write_byte_(static_cast<uint8_t>(percent));
++  }
++#ifdef USE_OTA_STATE_LISTENER
++  this->notify_state_(ota::OTA_IN_PROGRESS, percent, 0);
++#endif
++}
++#endif
++
+ bool ESPHomeOTAComponent::readall_(uint8_t *buf, size_t len) {
+   uint32_t start = millis();
+   uint32_t at = 0;
+diff --git a/esphome/components/esphome/ota/ota_esphome.h b/esphome/components/esphome/ota/ota_esphome.h
+index cb7c99c8df5539a09bbe44d08c4d0dfe28d25de4..e334f28f7e02f6970bbdc3c7c31158c6c8a290c0 100644
+--- a/esphome/components/esphome/ota/ota_esphome.h
++++ b/esphome/components/esphome/ota/ota_esphome.h
+@@ -80,10 +80,17 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
+   void loop() override;
+ 
+   uint16_t get_port() const { return this->port_; }
++  size_t get_update_size() const { return this->update_size_; }
++  bool is_writing() const { return this->writing_; }
+ 
+  protected:
++  size_t update_size_{0};
++  bool writing_{false};
+   void handle_handshake_();
+   void handle_data_();
++#if defined(USE_ESP32) && defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++  void write_progress_(float percent);
++#endif
+ 
+ #ifdef ESPHOME_OTA_UDP
+   // UDP transport for the data phase; wire format in ota_esphome_udp.cpp
+@@ -173,6 +180,9 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
+   // The api server's live context when it exists, otherwise our own (a build
+   // time key, or the saved key loaded in safe mode)
+   const noise::NoiseContext &noise_context_() const;
++#ifdef USE_OTA_ENCRYPTION_PROVISIONED
++  void load_saved_psk_();
++#endif
+   // True once the feature ack offers noise and the client asked for it
+   bool noise_offered_() const;
+   void noise_reserve_session_();
+@@ -244,6 +254,7 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
+ 
+   bool try_read_(size_t to_read, const LogString *desc);
+   bool try_write_(size_t to_write, const LogString *desc);
++  bool safe_mode_ready_();
+ 
+   inline bool would_block_(int error_code) const { return error_code == EAGAIN || error_code == EWOULDBLOCK; }
+   bool handle_read_error_(ssize_t read, const LogString *desc);
+@@ -342,10 +353,6 @@ class ESPHomeOTAComponent final : public ota::OTAComponent {
+   static constexpr uint8_t MAGIC_BYTES[5] PROGMEM = {0x6C, 0x26, 0xF7, 0x5C, 0x45};
+   // Derived from the feature byte; storing it would pad the trailing bytes
+   bool extended_proto_() const;
+-#ifdef USE_OTA_PARTITIONS
+-  uint32_t running_app_offset_{0};
+-  size_t running_app_size_{0};
+-#endif
+   uint16_t port_;
+   uint8_t handshake_buf_[HANDSHAKE_BUF_SIZE];
+   OTAState ota_state_{OTAState::IDLE};

@@ -21,6 +21,7 @@ struct PackageExit {
 class LoadedPackage {
  public:
   bool ok() const { return this->ready_; }
+  bool releasing() const { return this->releasing_; }
   void *symbol(const char *name) const;
   uint32_t data_bytes() const { return this->data_end_ - this->data_start_; }
   bool owns(const void *address) const;
@@ -53,7 +54,10 @@ class LoadedPackage {
   uintptr_t init_{0};
   uintptr_t init_array_{0};
   uint32_t init_bytes_{0};
+  uintptr_t release_next_{0};
+  uint8_t release_part_{0};
   bool ready_{false};
+  bool releasing_{false};
 };
 
 class PackageLoader {
@@ -62,6 +66,8 @@ class PackageLoader {
   void finish(LoadedPackage &pkg);
   bool load_block(uint8_t *block, size_t size, size_t capacity, LoadedPackage &pkg);
   void unload(LoadedPackage &pkg);
+  void begin_unload(LoadedPackage &pkg);
+  bool release_step(LoadedPackage &pkg);
   const char *last_error() const { return this->error_; }
   static int at_exit(void (*fn)(void *), void *arg, void *dso);
 
@@ -72,6 +78,11 @@ class PackageLoader {
     void *mapped;
     uint16_t users;
   };
+  struct PageRun {
+    uint8_t *memory;
+    uint16_t used;
+    uint8_t pages;
+  };
 
   bool fail_(const char *error);
   bool load_window_(const uint8_t *image, size_t size, LoadedPackage &pkg, uint8_t *own = nullptr,
@@ -80,7 +91,10 @@ class PackageLoader {
   bool write_code_(uintptr_t base, const uint8_t *image, uint32_t bytes, uint32_t mapped);
   void release_(LoadedPackage &pkg);
   void unmap_pages_(uintptr_t start, uintptr_t end);
+  bool release_page_(uintptr_t vaddr);
   DataPage *page_(uintptr_t vaddr);
+  void *take_page_();
+  void give_page_(void *memory);
   bool relocate_(LoadedPackage &pkg, const uint8_t *table, uint32_t bytes, SymbolLookup lookup, void *ctx);
   bool relocate_relr_(LoadedPackage &pkg, const uint8_t *image, size_t size, uint32_t table);
   uintptr_t resolve_(const LoadedPackage &pkg, uint32_t index, SymbolLookup lookup, void *ctx);
@@ -88,6 +102,9 @@ class PackageLoader {
   DataPage *pages_{nullptr};
   uint16_t page_count_{0};
   uint16_t page_capacity_{0};
+  PageRun *runs_{nullptr};
+  uint16_t run_count_{0};
+  uint16_t run_capacity_{0};
   const char *error_{nullptr};
   char detail_[96]{};
 };

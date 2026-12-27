@@ -1,0 +1,57 @@
+diff --git a/esphome/components/spi_ethernet/__init__.py b/esphome/components/spi_ethernet/__init__.py
+index bf3d8722f0c920e5461928b1da992b8733a81ffd..87e5f4ad6112a1c8215748958a31212ef3e9a72c 100644
+--- a/esphome/components/spi_ethernet/__init__.py
++++ b/esphome/components/spi_ethernet/__init__.py
+@@ -14,6 +14,7 @@ from esphome.components.ethernet import (
+     MANUAL_IP_SCHEMA,
+     SPI_ETHERNET_DEFAULT_POLLING_INTERVAL,
+     SPI_ETHERNET_TYPES,
++    _option_pass,
+ )
+ from esphome.components.network import get_network_priority, ip_address_literal
+ import esphome.config_validation as cv
+@@ -98,6 +99,8 @@ CONFIG_SCHEMA = cv.All(
+ 
+ 
+ def _final_validate(config: ConfigType) -> None:
++    if _option_pass():
++        return
+     cv.Schema(
+         {
+             cv.Required(spi.CONF_SPI_ID): fv.id_declaration_match_schema(
+diff --git a/esphome/components/spi_ethernet/spi_ethernet.cpp b/esphome/components/spi_ethernet/spi_ethernet.cpp
+index 22822b4f56570fafdf6b79b8c9d1fe17238f16f1..9ce1fad431a01cb33c1da25ac86c471cc6a92931 100644
+--- a/esphome/components/spi_ethernet/spi_ethernet.cpp
++++ b/esphome/components/spi_ethernet/spi_ethernet.cpp
+@@ -290,6 +290,7 @@ void SPIEthernet::start_done_() {
+   };
+   global_spi_ethernet = this;
+   network::addon_spi_ethernet = &ADDON;
++  note_registration(&SPIEthernet::release_registration_, this, nullptr, nullptr);
+   this->state_ = SPIEthernetState::SPI_ETHERNET_STATE_RUNNING;
+   network::interface_state_changed();
+ }
+@@ -487,6 +488,11 @@ bool SPIEthernet::release_() {
+   return true;
+ }
+ 
++void SPIEthernet::release_registration_(void *target, void *first, void *second) {
++  if (target != nullptr && !static_cast<SPIEthernet *>(target)->release_())
++    retry_registration_undo();
++}
++
+ bool SPIEthernet::teardown() { return this->release_(); }
+ 
+ void SPIEthernet::dump_config() {
+diff --git a/esphome/components/spi_ethernet/spi_ethernet.h b/esphome/components/spi_ethernet/spi_ethernet.h
+index 3e7e536578bbeb604a82700ac0f2b2ec27b7ccba..8db4fb2c18a408770229a9a6b684b1146e658a7e 100644
+--- a/esphome/components/spi_ethernet/spi_ethernet.h
++++ b/esphome/components/spi_ethernet/spi_ethernet.h
+@@ -97,6 +97,7 @@ class SPIEthernet final : public Component {
+ 
+   static void eth_event_handler_(void *arg, esp_event_base_t base, int32_t id, void *data);
+   static void ip_event_handler_(void *arg, esp_event_base_t base, int32_t id, void *data);
++  static void release_registration_(void *target, void *first, void *second);
+   static bool addon_connected_();
+   static bool addon_link_up_();
+   static esp_netif_t *addon_netif_();

@@ -1,0 +1,17 @@
+diff --git a/esphome/components/media_player/__init__.py b/esphome/components/media_player/__init__.py
+index 4c32296044dbfa7624bb0042fdd4904582adeabe..984f108205f2d605fb6150ca57fa8167f1adb7e9 100644
+--- a/esphome/components/media_player/__init__.py
++++ b/esphome/components/media_player/__init__.py
+@@ -77,6 +77,12 @@ def AUTO_LOAD(config=None) -> list[str]:
+ 
+ 
+ def new_option(id_, class_):
++    try:
++        from esphome.components.package_manager.build import package_pass
++    except ImportError:
++        package_pass = None
++    if package_pass is not None and package_pass():
++        return cg.new_Pvariable(id_)
+     return cg.Pvariable(id_, cg.MockObj(str(class_), "::").create())
+ 
+ 

@@ -32,6 +32,7 @@ static constexpr uint16_t ET_EXEC = 2;
 static constexpr uint16_t ET_DYN = 3;
 static constexpr uint32_t PT_LOAD = 1;
 static constexpr uint32_t PF_X = 1;
+static constexpr uint32_t PF_W = 2;
 static constexpr uint32_t PT_DYNAMIC = 2;
 static constexpr int32_t DT_NULL = 0;
 static constexpr int32_t DT_PLTRELSZ = 2;
@@ -72,6 +73,17 @@ struct ElfRela {
 };
 
 static LoadedPackage *loaded_head = nullptr;
+
+static bool ranges_clash(uintptr_t a, uintptr_t a_end, uintptr_t b, uintptr_t b_end) {
+  return a < a_end && b < b_end && a < b_end && b < a_end;
+}
+
+static void drop_data_lines(uintptr_t base, uint32_t data_start, uint32_t data_end) {
+  if (data_end <= data_start || data_start >= DATA_WINDOW)
+    return;
+  esp_cache_msync(reinterpret_cast<void *>(base + data_start), ((data_end + LINE - 1) & ~(LINE - 1)) - data_start,
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+}
 
 template<typename T> static T read_at(const uint8_t *base, size_t offset) {
   T value;
@@ -153,6 +165,60 @@ PackageLoader::DataPage *PackageLoader::page_(uintptr_t vaddr) {
   return nullptr;
 }
 
+void *PackageLoader::take_page_() {
+  for (uint16_t i = 0; i < this->run_count_; i++) {
+    PageRun &run = this->runs_[i];
+    for (uint8_t slot = 0; slot < run.pages; slot++) {
+      if ((run.used & (1U << slot)) == 0) {
+        run.used |= static_cast<uint16_t>(1U << slot);
+        return run.memory + slot * PAGE;
+      }
+    }
+  }
+  if (this->run_count_ == this->run_capacity_) {
+    const uint16_t capacity = this->run_capacity_ == 0 ? 8 : this->run_capacity_ * 2;
+    RAMAllocator<PageRun> allocator(RAMAllocator<PageRun>::ALLOC_EXTERNAL);
+    PageRun *grown = allocator.allocate(capacity);
+    if (grown == nullptr)
+      return nullptr;
+    if (this->runs_ != nullptr) {
+      std::memcpy(grown, this->runs_, this->run_count_ * sizeof(PageRun));
+      allocator.deallocate(this->runs_, this->run_capacity_);
+    }
+    this->runs_ = grown;
+    this->run_capacity_ = capacity;
+  }
+  for (uint8_t pages = 16; pages != 0; pages /= 2) {
+    auto *memory = static_cast<uint8_t *>(
+        heap_caps_aligned_alloc(PAGE, static_cast<size_t>(pages) * PAGE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (memory != nullptr) {
+      this->runs_[this->run_count_++] = PageRun{memory, 1, pages};
+      return memory;
+    }
+  }
+  return nullptr;
+}
+
+void PackageLoader::give_page_(void *memory) {
+  auto *address = static_cast<uint8_t *>(memory);
+  for (uint16_t i = 0; i < this->run_count_; i++) {
+    PageRun &run = this->runs_[i];
+    if (address < run.memory || address >= run.memory + static_cast<size_t>(run.pages) * PAGE)
+      continue;
+    run.used &= static_cast<uint16_t>(~(1U << ((address - run.memory) / PAGE)));
+    if (run.used == 0) {
+      heap_caps_free(run.memory);
+      run = this->runs_[--this->run_count_];
+      if (this->run_count_ == 0) {
+        RAMAllocator<PageRun>(RAMAllocator<PageRun>::ALLOC_EXTERNAL).deallocate(this->runs_, this->run_capacity_);
+        this->runs_ = nullptr;
+        this->run_capacity_ = 0;
+      }
+    }
+    return;
+  }
+}
+
 bool PackageLoader::write_code_(uintptr_t base, const uint8_t *image, uint32_t bytes, uint32_t mapped) {
   for (uint32_t done = 0; done < mapped;) {
     const uintptr_t vaddr = base + done;
@@ -195,7 +261,7 @@ bool PackageLoader::map_pages_(uintptr_t start, uintptr_t end, uint32_t caps) {
       this->pages_ = grown;
       this->page_capacity_ = capacity;
     }
-    void *memory = heap_caps_aligned_alloc(PAGE, PAGE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void *memory = this->take_page_();
     if (memory == nullptr) {
       this->unmap_pages_(first, vaddr);
       return this->fail_("no PSRAM for the package data");
@@ -210,7 +276,7 @@ bool PackageLoader::map_pages_(uintptr_t start, uintptr_t end, uint32_t caps) {
                              ESP_MMU_MMAP_FLAG_PADDR_SHARED, &mapped);
     }
     if (err != ESP_OK) {
-      heap_caps_free(memory);
+      this->give_page_(memory);
       this->unmap_pages_(first, vaddr);
       snprintf(this->detail_, sizeof(this->detail_), "mapping data page 0x%08x failed: %s",
                static_cast<unsigned>(vaddr), esp_err_to_name(err));
@@ -224,20 +290,24 @@ bool PackageLoader::map_pages_(uintptr_t start, uintptr_t end, uint32_t caps) {
 void PackageLoader::unmap_pages_(uintptr_t start, uintptr_t end) {
   const uintptr_t first = start & ~(PAGE - 1);
   const uintptr_t last = (end + PAGE - 1) & ~(PAGE - 1);
-  for (uintptr_t vaddr = first; vaddr < last; vaddr += PAGE) {
-    DataPage *page = this->page_(vaddr);
-    if (page == nullptr || --page->users != 0)
-      continue;
-    esp_cache_msync(reinterpret_cast<void *>(vaddr), PAGE, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
-    esp_mmu_unmap(page->mapped);
-    heap_caps_free(page->memory);
-    *page = this->pages_[--this->page_count_];
-  }
+  for (uintptr_t vaddr = first; vaddr < last; vaddr += PAGE)
+    this->release_page_(vaddr);
+}
+
+bool PackageLoader::release_page_(uintptr_t vaddr) {
+  DataPage *page = this->page_(vaddr);
+  if (page == nullptr || --page->users != 0)
+    return false;
+  esp_cache_msync(reinterpret_cast<void *>(vaddr), PAGE, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+  esp_mmu_unmap(page->mapped);
+  this->give_page_(page->memory);
+  *page = this->pages_[--this->page_count_];
   if (this->page_count_ == 0 && this->pages_ != nullptr) {
     RAMAllocator<DataPage>(RAMAllocator<DataPage>::ALLOC_EXTERNAL).deallocate(this->pages_, this->page_capacity_);
     this->pages_ = nullptr;
     this->page_capacity_ = 0;
   }
+  return true;
 }
 
 uintptr_t PackageLoader::resolve_(const LoadedPackage &pkg, uint32_t index, SymbolLookup lookup, void *ctx) {
@@ -355,7 +425,7 @@ bool PackageLoader::prepare(const uint8_t *image, size_t size, LoadedPackage &pk
     if (type == PT_DYNAMIC) {
       dyn_offset = offset;
       dyn_bytes = filesz;
-    } else if (type == PT_LOAD && vaddr >= DATA_WINDOW) {
+    } else if (type == PT_LOAD && (read_at<uint32_t>(ph, 24) & PF_W)) {
       data_start = std::min(data_start, vaddr);
       data_end = std::max(data_end, vaddr + memsz);
       load_align = std::max(load_align, read_at<uint32_t>(ph, 28));
@@ -370,23 +440,41 @@ bool PackageLoader::prepare(const uint8_t *image, size_t size, LoadedPackage &pk
     return this->fail_("no dynamic section");
   if (data_start == UINT32_MAX)
     data_start = data_end = DATA_WINDOW;
-  if (code_bytes == 0 || code_bytes > DATA_WINDOW || data_end - DATA_WINDOW > DATA_WINDOW)
-    return this->fail_("package does not fit a code window");
   const uint32_t code_mapped = (code_bytes + LINE - 1) & ~(LINE - 1);
-  const uint32_t data_mapped = (data_end - DATA_WINDOW + LINE - 1) & ~(LINE - 1);
-  const uint32_t span = std::max<uint32_t>(code_mapped, data_mapped);
+  const uint32_t data_to = data_end > data_start ? (data_end + LINE - 1) & ~(LINE - 1) : data_start;
+  const bool behind_code = data_end > data_start && data_start < DATA_WINDOW;
+  if (code_bytes == 0 || code_bytes > DATA_WINDOW || data_to > 2 * DATA_WINDOW ||
+      (behind_code && (data_start < code_mapped || data_start % LINE != 0)))
+    return this->fail_("package does not fit a code window");
   const uintptr_t align = std::clamp<uint32_t>(load_align, LINE, PAGE);
+  const uintptr_t limit = CODE_WINDOWS + 2 * DATA_WINDOW;
   uintptr_t base = CODE_WINDOWS;
-  for (bool moved = true; moved;) {
+  for (bool moved = true; moved && base < limit;) {
     moved = false;
-    for (const LoadedPackage *other = loaded_head; other != nullptr; other = other->next_) {
-      if (other->span_ != 0 && base < other->base_ + other->span_ && other->base_ < base + span) {
-        base = (other->base_ + other->span_ + align - 1) & ~(align - 1);
-        moved = true;
+    for (const LoadedPackage *other = loaded_head; other != nullptr && !moved; other = other->next_) {
+      if (other->span_ == 0)
+        continue;
+      const uintptr_t taken[2][2] = {
+          {other->base_, other->base_ + other->code_bytes_},
+          {other->base_ + other->data_start_,
+           other->data_end_ > other->data_start_ ? other->base_ + ((other->data_end_ + LINE - 1) & ~(LINE - 1))
+                                                 : other->base_ + other->data_start_}};
+      for (const auto &range : taken) {
+        uintptr_t next = 0;
+        if (ranges_clash(base, base + code_mapped, range[0], range[1])) {
+          next = range[1];
+        } else if (ranges_clash(base + data_start, base + data_to, range[0], range[1])) {
+          next = range[1] - data_start;
+        }
+        if (next != 0) {
+          base = (next + align - 1) & ~(align - 1);
+          moved = true;
+          break;
+        }
       }
     }
   }
-  if (base + span > CODE_WINDOWS + DATA_WINDOW)
+  if (base + std::max<uint32_t>(code_mapped, data_to) > limit)
     return this->fail_("no free code window");
   if (!this->map_pages_(base, base + code_mapped, CODE_CAPS))
     return false;
@@ -394,12 +482,13 @@ bool PackageLoader::prepare(const uint8_t *image, size_t size, LoadedPackage &pk
     this->unmap_pages_(base, base + code_mapped);
     return this->fail_("package code page missing");
   }
-  if (data_end > data_start && !this->map_pages_(base + data_start, base + data_end, DATA_CAPS)) {
+  if (data_end > data_start &&
+      !this->map_pages_(base + data_start, base + data_end, behind_code ? CODE_CAPS : DATA_CAPS)) {
     this->unmap_pages_(base, base + code_mapped);
     return false;
   }
   pkg.base_ = base;
-  pkg.span_ = span;
+  pkg.span_ = code_mapped;
   pkg.image_ = image;
   pkg.data_start_ = data_start;
   pkg.data_end_ = data_end;
@@ -408,7 +497,7 @@ bool PackageLoader::prepare(const uint8_t *image, size_t size, LoadedPackage &pk
   for (uint16_t i = 0; i < phnum; i++) {
     const uint8_t *ph = image + phoff + i * phentsize;
     const uint32_t vaddr = read_at<uint32_t>(ph, 8);
-    if (read_at<uint32_t>(ph, 0) != PT_LOAD || vaddr < DATA_WINDOW)
+    if (read_at<uint32_t>(ph, 0) != PT_LOAD || !(read_at<uint32_t>(ph, 24) & PF_W))
       continue;
     const uint32_t filesz = read_at<uint32_t>(ph, 16);
     const uint32_t memsz = read_at<uint32_t>(ph, 20);
@@ -557,41 +646,44 @@ bool PackageLoader::load_window_(const uint8_t *image, size_t size, LoadedPackag
     return this->fail_("no code window");
   const uint32_t mapped_bytes = (code_bytes + PAGE - 1) & ~(PAGE - 1);
   const bool in_place = own != nullptr && reinterpret_cast<uintptr_t>(own) % PAGE == 0 && capacity >= mapped_bytes;
-  void *block = in_place ? own : heap_caps_aligned_alloc(PAGE, mapped_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (block == nullptr)
-    return this->fail_("no PSRAM for the window code");
-  if (!in_place)
-    std::memcpy(block, image, code_bytes);
-  esp_cache_msync(block, mapped_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-  esp_paddr_t paddr = 0;
-  mmu_target_t target{};
   void *mapped = nullptr;
-  esp_err_t err = esp_mmu_vaddr_to_paddr(block, &paddr, &target);
-  if (err == ESP_OK) {
-    err = esp_mmu_map_virt(window, paddr, mapped_bytes, MMU_TARGET_PSRAM0,
-                           static_cast<mmu_mem_caps_t>(MMU_MEM_CAP_EXEC | MMU_MEM_CAP_READ | MMU_MEM_CAP_32BIT),
-                           ESP_MMU_MMAP_FLAG_PADDR_SHARED, &mapped);
+  if (in_place) {
+    esp_cache_msync(own, mapped_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    esp_paddr_t paddr = 0;
+    mmu_target_t target{};
+    esp_err_t err = esp_mmu_vaddr_to_paddr(own, &paddr, &target);
+    if (err == ESP_OK) {
+      err = esp_mmu_map_virt(window, paddr, mapped_bytes, MMU_TARGET_PSRAM0, static_cast<mmu_mem_caps_t>(CODE_CAPS),
+                             ESP_MMU_MMAP_FLAG_PADDR_SHARED, &mapped);
+    }
+    if (err != ESP_OK) {
+      snprintf(this->detail_, sizeof(this->detail_), "mapping window 0x%08x failed: %s",
+               static_cast<unsigned>(window), esp_err_to_name(err));
+      return this->fail_(this->detail_);
+    }
+    esp_cache_msync(reinterpret_cast<void *>(window), mapped_bytes,
+                    ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+  } else {
+    if (!this->map_pages_(window, window + mapped_bytes, CODE_CAPS))
+      return false;
+    if (!this->write_code_(window, image, code_bytes, mapped_bytes)) {
+      this->unmap_pages_(window, window + mapped_bytes);
+      return this->fail_("package code page missing");
+    }
   }
-  if (err != ESP_OK) {
-    if (!in_place)
-      heap_caps_free(block);
-    snprintf(this->detail_, sizeof(this->detail_), "mapping window 0x%08x failed: %s", static_cast<unsigned>(window),
-             esp_err_to_name(err));
-    return this->fail_(this->detail_);
-  }
-  esp_cache_msync(reinterpret_cast<void *>(window), mapped_bytes,
-                  ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
   const auto *descriptor = reinterpret_cast<const package_window_t *>(entry);
   if (descriptor->magic != PACKAGE_WINDOW_MAGIC || descriptor->abi_version != ESPHOME_MODULE_ABI_VERSION) {
-    esp_mmu_unmap(mapped);
-    if (!in_place)
-      heap_caps_free(block);
+    if (in_place)
+      esp_mmu_unmap(mapped);
+    else
+      this->unmap_pages_(window, window + mapped_bytes);
     return this->fail_("window descriptor does not match this core");
   }
   if (data_end > data_start && !this->map_pages_(data_start, data_end, DATA_CAPS)) {
-    esp_mmu_unmap(mapped);
-    if (!in_place)
-      heap_caps_free(block);
+    if (in_place)
+      esp_mmu_unmap(mapped);
+    else
+      this->unmap_pages_(window, window + mapped_bytes);
     return false;
   }
   for (uint16_t i = 0; i < phnum; i++) {
@@ -611,7 +703,8 @@ bool PackageLoader::load_window_(const uint8_t *image, size_t size, LoadedPackag
   pkg.window_ = descriptor;
   pkg.code_mapped_ = mapped;
   pkg.code_bytes_ = mapped_bytes;
-  pkg.code_block_ = in_place ? nullptr : block;
+  pkg.code_pages_ = in_place ? 0 : mapped_bytes;
+  pkg.code_block_ = nullptr;
   pkg.next_ = loaded_head;
   loaded_head = &pkg;
   for (auto *fn = descriptor->init_start; fn != nullptr && fn < descriptor->init_end; fn++) {
@@ -624,6 +717,37 @@ bool PackageLoader::load_window_(const uint8_t *image, size_t size, LoadedPackag
 }
 
 void PackageLoader::unload(LoadedPackage &pkg) {
+  this->begin_unload(pkg);
+  while (!this->release_step(pkg)) {
+  }
+}
+
+bool PackageLoader::release_step(LoadedPackage &pkg) {
+  if (!pkg.releasing_)
+    return true;
+  const uintptr_t ends[2] = {pkg.data_end_ > pkg.data_start_ ? pkg.base_ + pkg.data_end_ : 0,
+                             pkg.code_pages_ != 0 ? pkg.base_ + pkg.code_pages_ : 0};
+  while (pkg.release_part_ < 2) {
+    const uintptr_t end = (ends[pkg.release_part_] + PAGE - 1) & ~(PAGE - 1);
+    if (pkg.release_next_ >= end) {
+      pkg.release_part_++;
+      pkg.release_next_ = pkg.release_part_ == 1 ? pkg.base_ & ~(PAGE - 1) : 0;
+      continue;
+    }
+    const uintptr_t vaddr = pkg.release_next_;
+    pkg.release_next_ += PAGE;
+    if (this->release_page_(vaddr))
+      return false;
+  }
+  if (pkg.code_mapped_ != nullptr)
+    esp_mmu_unmap(pkg.code_mapped_);
+  if (pkg.code_block_ != nullptr)
+    heap_caps_free(pkg.code_block_);
+  pkg = LoadedPackage{};
+  return true;
+}
+
+void PackageLoader::begin_unload(LoadedPackage &pkg) {
   if (!pkg.ok())
     return;
   for (LoadedPackage **link = &loaded_head; *link != nullptr; link = &(*link)->next_) {
@@ -644,12 +768,24 @@ void PackageLoader::unload(LoadedPackage &pkg) {
       reinterpret_cast<void (*)()>(pkg.fini_)();
     break;
   }
-  this->release_(pkg);
+  if (pkg.exits_ != nullptr)
+    RAMAllocator<PackageExit>(RAMAllocator<PackageExit>::ALLOC_EXTERNAL).deallocate(pkg.exits_, pkg.exit_capacity_);
+  pkg.exits_ = nullptr;
+  pkg.exit_count_ = 0;
+  pkg.exit_capacity_ = 0;
+  if (pkg.window_ == nullptr)
+    drop_data_lines(pkg.base_, pkg.data_start_, pkg.data_end_);
+  pkg.ready_ = false;
+  pkg.releasing_ = true;
+  pkg.release_part_ = 0;
+  pkg.release_next_ = (pkg.base_ + pkg.data_start_) & ~(PAGE - 1);
 }
 
 void PackageLoader::release_(LoadedPackage &pkg) {
   if (pkg.exits_ != nullptr)
     RAMAllocator<PackageExit>(RAMAllocator<PackageExit>::ALLOC_EXTERNAL).deallocate(pkg.exits_, pkg.exit_capacity_);
+  if (pkg.window_ == nullptr)
+    drop_data_lines(pkg.base_, pkg.data_start_, pkg.data_end_);
   if (pkg.data_end_ > pkg.data_start_)
     this->unmap_pages_(pkg.base_ + pkg.data_start_, pkg.base_ + pkg.data_end_);
   if (pkg.code_pages_ != 0)

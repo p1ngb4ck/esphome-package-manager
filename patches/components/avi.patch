@@ -1,0 +1,174 @@
+diff --git a/esphome/components/avi/__init__.py b/esphome/components/avi/__init__.py
+index 9ccb4b473ecf6ddca5fae862b40c0b2b88fcea8d..e9607b343302eccaa735e064236795f30c2bd583 100644
+--- a/esphome/components/avi/__init__.py
++++ b/esphome/components/avi/__init__.py
+@@ -1,6 +1,17 @@
+ import esphome.codegen as cg
++from esphome.core import CORE
+ 
+ CODEOWNERS = ["@p1ngb4ck"]
+ DEPENDENCIES = ["storage"]
+ 
++
++def _require_jpeg_backend() -> None:
++    if CORE.is_esp32:
++        from esphome.components.esp32 import require_hw_jpeg
++
++        require_hw_jpeg()
++
++
++PACKAGE_CORE_REQUIRES = (_require_jpeg_backend,)
++
+ avi_ns = cg.esphome_ns.namespace("avi")
+diff --git a/esphome/components/avi/buffered_file_reader.cpp b/esphome/components/avi/buffered_file_reader.cpp
+index 6beb658b5c12a019fab67e88e0a0ffe06df22b52..f2d07999b2894a55d8dce9c2dc58ed6c7a6cd2ca 100644
+--- a/esphome/components/avi/buffered_file_reader.cpp
++++ b/esphome/components/avi/buffered_file_reader.cpp
+@@ -99,15 +99,20 @@ void BufferedFileReader::service() {
+ }
+ 
+ bool BufferedFileReader::submit_(Op op, uint32_t seq) {
+-  auto done = [this, seq](storage::StorageError e) { this->on_sync_done_(seq, e); };
++  auto done = [this, seq](storage::StorageError e) {
++    this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
++    this->on_sync_done_(seq, e);
++  };
+   storage::StorageWorker *worker = storage::global_storage_worker;
+   storage::StorageError err;
++  this->sync_out_.fetch_add(1, std::memory_order_acq_rel);
+   switch (op) {
+     case Op::BEGIN_READ: {
+       const char *rel = nullptr;
+       storage::PathStorage *ps = storage::global_storage_registry->resolve_path(this->op_path_.c_str(), &rel);
+       if (ps == nullptr) {
+         ESP_LOGE(TAG, "'%s' does not resolve to a mounted storage", this->op_path_.c_str());
++        this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
+         this->on_sync_done_(seq, storage::StorageError::STORAGE_ERROR_NOT_FOUND);
+         return true;
+       }
+@@ -124,8 +129,11 @@ bool BufferedFileReader::submit_(Op op, uint32_t seq) {
+       err = worker->tell(this->handle_, &this->op_tell_, done);
+       break;
+     default:
++      this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
+       return true;
+   }
++  if (err != storage::StorageError::STORAGE_ERROR_OK)
++    this->sync_out_.fetch_sub(1, std::memory_order_acq_rel);
+   if (err == storage::StorageError::STORAGE_ERROR_NOT_READY)
+     return false;
+   if (err != storage::StorageError::STORAGE_ERROR_OK)
+diff --git a/esphome/components/avi/buffered_file_reader.h b/esphome/components/avi/buffered_file_reader.h
+index 2f7a88dade7fa311a21ebd0ff69be8492a36edf8..8b18e4560e7d27f8218b421d81355375553a1e9a 100644
+--- a/esphome/components/avi/buffered_file_reader.h
++++ b/esphome/components/avi/buffered_file_reader.h
+@@ -49,6 +49,10 @@ class BufferedFileReader {
+   bool open(const char *path);
+   void close();
+   bool is_open() const { return this->open_; }
++  bool busy() const {
++    return this->fill_in_flight_.load(std::memory_order_acquire) ||
++           this->op_.load(std::memory_order_acquire) != Op::NONE || this->sync_out_.load(std::memory_order_acquire) != 0;
++  }
+   /// A read of the file failed; seek() starts over.
+   bool failed() const { return this->fill_err_.load(std::memory_order_acquire); }
+ 
+@@ -146,6 +150,7 @@ class BufferedFileReader {
+   TaskHandle_t waiting_task_{nullptr};
+   std::atomic<TaskHandle_t> data_waiter_{nullptr};
+   std::atomic<bool> sync_done_{false};
++  std::atomic<uint8_t> sync_out_{0};
+   storage::StorageError sync_result_{storage::StorageError::STORAGE_ERROR_OK};
+   const volatile bool *abort_flag_{nullptr};
+ 
+diff --git a/esphome/components/avi/media_player/avi_media_player.cpp b/esphome/components/avi/media_player/avi_media_player.cpp
+index 56e58b2fcb7e0cdf55084e329e1e7372bcf7b589..73fab4b2c4fc0ba80789cc8dc7870db498b0e68c 100644
+--- a/esphome/components/avi/media_player/avi_media_player.cpp
++++ b/esphome/components/avi/media_player/avi_media_player.cpp
+@@ -164,6 +164,19 @@ void AviMediaPlayer::set_canvas(display::VideoCanvas *canvas, uint16_t width, ui
+   this->file_canvas_ = canvas;
+   this->file_canvas_w_ = canvas != nullptr ? width : 0;
+   this->file_canvas_h_ = canvas != nullptr ? height : 0;
++  if (canvas != nullptr)
++    note_registration(&AviMediaPlayer::undo_canvas_, this, canvas, nullptr);
++}
++
++void AviMediaPlayer::undo_canvas_(void *target, void *canvas, void *unused) {
++  auto *player = static_cast<AviMediaPlayer *>(target);
++  if (player->file_canvas_ == canvas)
++    player->set_canvas(nullptr, 0, 0);
++  if (player->canvas_ != canvas || !player->holds_() || !retry_registration_undo())
++    return;
++  player->advance_ = false;
++  player->pending_ = -1;
++  player->stop_();
+ }
+ 
+ void AviMediaPlayer::set_fullscreen(bool fullscreen) {
+@@ -426,25 +439,49 @@ bool AviMediaPlayer::teardown() {
+     this->overlay_->set_repaint(nullptr, nullptr);
+     this->overlay_ = nullptr;
+   }
++  note_registration_target_gone(this);
+   return true;
+ }
+ 
+ #ifdef USE_SPEAKER
+ void AviMediaPlayer::set_speaker(speaker::Speaker *speaker) {
+   this->speaker_ = speaker;
++  if (speaker != nullptr)
++    note_registration(&AviMediaPlayer::undo_speaker_, this, speaker, nullptr);
+   if (this->sound_out_ == nullptr || this->sound_out_ == speaker)
+     return;
+   this->advance_ = false;
+   this->pending_ = -1;
+   this->stop_();
+ }
++
++void AviMediaPlayer::undo_speaker_(void *target, void *speaker, void *unused) {
++  auto *player = static_cast<AviMediaPlayer *>(target);
++  if (player->speaker_ == speaker)
++    player->set_speaker(nullptr);
++  if (player->sound_out_ != speaker || !retry_registration_undo())
++    return;
++  player->advance_ = false;
++  player->pending_ = -1;
++  player->stop_();
++}
+ #endif
+ 
+-void AviMediaPlayer::set_audio_latency_lambda(int32_t (*latency)()) { this->latency_fn_ = latency; }
++void AviMediaPlayer::set_audio_latency_lambda(int32_t (*latency)()) {
++  this->latency_fn_ = latency;
++  if (latency != nullptr)
++    note_registration(&AviMediaPlayer::undo_latency_, this, reinterpret_cast<void *>(latency), nullptr);
++}
++
++void AviMediaPlayer::undo_latency_(void *target, void *latency, void *unused) {
++  auto *player = static_cast<AviMediaPlayer *>(target);
++  if (reinterpret_cast<void *>(player->latency_fn_) == latency)
++    player->latency_fn_ = nullptr;
++}
+ 
+ void AviMediaPlayer::end_() {
+   this->sink_.store(nullptr);
+-  if (this->sink_users_.load() != 0) {
++  if (this->sink_users_.load() != 0 || (package_stopping && this->reader_ != nullptr && this->reader_->busy())) {
+     this->run_.store(RUN_STOPPING);
+     this->ended_.store(true);
+     return;
+diff --git a/esphome/components/avi/media_player/avi_media_player.h b/esphome/components/avi/media_player/avi_media_player.h
+index be70d34be13d5773bd26b47a5ea85272bdd0e4ab..01715335fddfe69d0a724f444625411f14bc88eb 100644
+--- a/esphome/components/avi/media_player/avi_media_player.h
++++ b/esphome/components/avi/media_player/avi_media_player.h
+@@ -99,7 +99,10 @@ class AviMediaPlayer : public Component, public media_player::MediaPlayer {
+   void sound_chunk_(const uint8_t *data, size_t len);
+   static void sound_entry_(void *arg);
+   void sound_loop_();
++  static void undo_speaker_(void *target, void *speaker, void *unused);
+ #endif
++  static void undo_latency_(void *target, void *latency, void *unused);
++  static void undo_canvas_(void *target, void *canvas, void *unused);
+   static void pace_cb_(void *arg);
+   static void repaint_cb_(void *arg);
+   void seek_now_();

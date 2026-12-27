@@ -1,0 +1,96 @@
+diff --git a/esphome/components/stream_receiver/media_player/stream_media_player.cpp b/esphome/components/stream_receiver/media_player/stream_media_player.cpp
+index 5ea163ee445b04ccd12170d8b34b546dd16e320f..7424a660d01f9c69c995f82533336a6e7d0746eb 100644
+--- a/esphome/components/stream_receiver/media_player/stream_media_player.cpp
++++ b/esphome/components/stream_receiver/media_player/stream_media_player.cpp
+@@ -227,17 +227,66 @@ bool StreamMediaPlayer::teardown() {
+     ::close(this->wake_fd_);
+     this->wake_fd_ = -1;
+   }
++  note_registration_target_gone(this);
+   return true;
+ }
+ 
++void StreamMediaPlayer::undo_sound_(void *target, void *given, void *unused) {
++  auto *self = static_cast<StreamMediaPlayer *>(target);
+ #ifdef USE_SPEAKER
+-void StreamMediaPlayer::set_speaker(speaker::Speaker *speaker) { this->speaker_.store(speaker); }
++  if (self->speaker_.load() == given)
++    self->set_speaker(nullptr);
+ #endif
++  if (self->resampler_.load() == given)
++    self->set_resampler(nullptr);
++  if (!self->connected_.load() && !self->avi_streaming_.load())
++    return;
++  if (!retry_registration_undo())
++    return;
++  self->drop_.store(true);
++  self->wake_();
++}
+ 
+-void StreamMediaPlayer::set_resampler(resampler::ResamplerSpeaker *resampler) { this->resampler_.store(resampler); }
++void StreamMediaPlayer::undo_avi_(void *target, void *given, void *unused) {
++  auto *self = static_cast<StreamMediaPlayer *>(target);
++  if (self->avi_.load() == given)
++    self->set_avi_player(nullptr);
++  if (!self->avi_streaming_.load() || !retry_registration_undo())
++    return;
++  self->drop_.store(true);
++  self->wake_();
++}
++
++void StreamMediaPlayer::undo_canvas_(void *target, void *given, void *unused) {
++  auto *self = static_cast<StreamMediaPlayer *>(target);
++  if (self->page_canvas_.load() == given)
++    self->set_canvas(nullptr, 0, 0);
++  if (self->canvas_ != given || !self->holds_() || !retry_registration_undo())
++    return;
++  if (self->fullscreen_.load()) {
++    self->drop_.store(true);
++    self->wake_();
++  }
++}
++
++#ifdef USE_SPEAKER
++void StreamMediaPlayer::set_speaker(speaker::Speaker *speaker) {
++  this->speaker_.store(speaker);
++  if (speaker != nullptr)
++    note_registration(&StreamMediaPlayer::undo_sound_, this, speaker, nullptr);
++}
++#endif
++
++void StreamMediaPlayer::set_resampler(resampler::ResamplerSpeaker *resampler) {
++  this->resampler_.store(resampler);
++  if (resampler != nullptr)
++    note_registration(&StreamMediaPlayer::undo_sound_, this, resampler, nullptr);
++}
+ 
+ void StreamMediaPlayer::set_avi_player(avi::AviMediaPlayer *player) {
+   avi::AviMediaPlayer *old = this->avi_.exchange(player);
++  if (player != nullptr)
++    note_registration(&StreamMediaPlayer::undo_avi_, this, player, nullptr);
+   if (old == nullptr || old == player)
+     return;
+   this->avi_wanted_.store(false);
+@@ -261,6 +310,8 @@ void StreamMediaPlayer::set_canvas(display::VideoCanvas *canvas, uint16_t width,
+   this->page_canvas_.store(nullptr);
+   this->canvas_size_.store(size);
+   this->page_canvas_.store(canvas);
++  if (canvas != nullptr)
++    note_registration(&StreamMediaPlayer::undo_canvas_, this, canvas, nullptr);
+   if (!this->fullscreen_.load())
+     this->retarget_();
+ }
+diff --git a/esphome/components/stream_receiver/media_player/stream_media_player.h b/esphome/components/stream_receiver/media_player/stream_media_player.h
+index 33e3a11e8432250b644b6208fd0c8c83de86736a..816848c168feb339ce42500748440a72aa1f7dee 100644
+--- a/esphome/components/stream_receiver/media_player/stream_media_player.h
++++ b/esphome/components/stream_receiver/media_player/stream_media_player.h
+@@ -103,6 +103,9 @@ class StreamMediaPlayer : public Component, public media_player::MediaPlayer {
+   void wake_();
+   static void room_cb_(void *arg);
+   static void seek_cb_(void *arg, uint32_t mark_ms);
++  static void undo_sound_(void *target, void *given, void *unused);
++  static void undo_avi_(void *target, void *given, void *unused);
++  static void undo_canvas_(void *target, void *given, void *unused);
+   bool take_buffers_();
+   void give_buffers_();
+   void feed_(const uint8_t *data, size_t len);

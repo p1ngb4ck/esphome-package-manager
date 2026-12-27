@@ -1,0 +1,146 @@
+diff --git a/esphome/components/usb_storage/__init__.py b/esphome/components/usb_storage/__init__.py
+index 3b83ffa87c21d2c4ffe21657890282163732dfbf..d60944703b31d6fcc2f58f672a660d4ccdbe57c4 100644
+--- a/esphome/components/usb_storage/__init__.py
++++ b/esphome/components/usb_storage/__init__.py
+@@ -17,6 +17,7 @@ from esphome.components.esp32 import (
+ from esphome.components.storage import (
+     CONF_MOUNT_PATH,
+     FILE_SYSTEM_SCHEMA_ENTRY,
++    fatfs_package_libs,
+     file_system_to_code,
+     final_validate_file_system,
+     register_mount_path,
+@@ -54,6 +55,26 @@ DEFAULT_MAX_DEVICES = 4
+ DEFAULT_MOUNT_PATH = "/usb"
+ 
+ 
++def _require_fatfs_in_core() -> None:
++    from esphome.components.storage import _esp32_exfat_enabled
++    from esphome.core import CORE
++
++    require_vfs_dir()
++    require_vfs_select()
++    require_fatfs(DEFAULT_MAX_DEVICES)
++    include_builtin_idf_component("fatfs")
++    include_builtin_idf_component("esp_vfs_fat")
++    if _esp32_exfat_enabled(CORE.config):
++        cg.add_define("USE_STORAGE_FILE_SYSTEM_SELECT")
++
++
++PACKAGE_CORE_REQUIRES = (_require_fatfs_in_core,)
++
++
++def PACKAGE_LIBS() -> list[dict]:
++    return fatfs_package_libs(sd_card=False)
++
++
+ usb_storage_ns = cg.esphome_ns.namespace("usb_storage")
+ 
+ USBStorageClient = usb_storage_ns.class_(
+diff --git a/esphome/components/usb_storage/usb_storage.cpp b/esphome/components/usb_storage/usb_storage.cpp
+index b44ff13f1e37f0b0a9cb23445d2928b6627d0049..a580af582e718d69b21f802404bcc9844a6ae060 100644
+--- a/esphome/components/usb_storage/usb_storage.cpp
++++ b/esphome/components/usb_storage/usb_storage.cpp
+@@ -458,7 +458,8 @@ bool USBStorageDevice::alloc_data_() {
+   return ok;
+ }
+ 
+-// False while a SCSI command of the storage worker is still in progress.
++// Waits for a SCSI command of the storage worker in progress; the device is gone, so its
++// transfers come back at once.
+ bool USBStorageDevice::free_data_() {
+   if (xSemaphoreTake(this->io_lock_, 0) != pdTRUE)
+     return false;
+@@ -547,6 +548,47 @@ bool USBStorageDevice::scsi_write_(uint32_t lba, const uint8_t *buf, uint32_t co
+ // USBStorageClient -- the sticks
+ // ─────────────────────────────────────────────────────────────────────────────
+ 
++static constexpr uint32_t SCAN_TIMER_ID = 1;
++static constexpr uint32_t SCAN_STEP_MS = 1000;
++
++void USBStorageClient::setup() {
++  usb_host::USBClient::setup();
++  if (this->is_failed() || storage::global_storage_registry == nullptr)
++    return;
++  storage::global_storage_registry->removable_scan_begin();
++  this->scan_running_ = true;
++  this->host_->add_on_boot_settled_callback([this]() { this->scan_step_(); });
++}
++
++void USBStorageClient::on_shutdown() {
++  if (!this->scan_running_)
++    return;
++  this->scan_running_ = false;
++  this->cancel_timeout(SCAN_TIMER_ID);
++  if (storage::global_storage_registry != nullptr)
++    storage::global_storage_registry->removable_scan_end();
++}
++
++void USBStorageClient::scan_step_() {
++  if (!this->scan_running_)
++    return;
++  bool done = !this->host_->reroute_pending();
++  for (const auto &dev : this->devices())
++    done = done && dev->opened;
++  for (auto *stick : this->sticks_) {
++    bool connecting = !stick->disk_ready_;
++    connecting = connecting && stick->cdrom_ == nullptr;
++    done = done && !connecting;
++  }
++  if (done) {
++    this->scan_running_ = false;
++    if (storage::global_storage_registry != nullptr)
++      storage::global_storage_registry->removable_scan_end();
++    return;
++  }
++  this->set_timeout(SCAN_TIMER_ID, SCAN_STEP_MS, [this]() { this->scan_step_(); });
++}
++
+ void USBStorageClient::loop() {
+   // A safe eject waits until nothing references its stick
+   bool waiting = false;
+diff --git a/esphome/components/usb_storage/usb_storage.h b/esphome/components/usb_storage/usb_storage.h
+index 09589173f4188dbf28d0ed655ae50b4e82d5be30..509de8de3e34b4a6821a2ba0aa8759c1c38806ea 100644
+--- a/esphome/components/usb_storage/usb_storage.h
++++ b/esphome/components/usb_storage/usb_storage.h
+@@ -71,9 +71,16 @@ class USBStorageClient : public usb_host::USBClient {
+     this->entry_count_ = count;
+   }
+   void set_max_devices(uint8_t max_devices) { this->max_devices_ = max_devices; }
+-  void set_cdrom(CdromDriver *cdrom) { this->cdrom_ = cdrom; }
++  void set_cdrom(CdromDriver *cdrom) {
++    this->cdrom_ = cdrom;
++    note_registration(&USBStorageClient::clear_cdrom_, this, cdrom, nullptr);
++    if (this->host_ != nullptr)
++      this->host_->forget_declined(this);
++  }
+ 
++  void setup() override;
+   void loop() override;
++  void on_shutdown() override;
+ 
+   /// A stick is mounted (any, or the one at @p mount_path).
+   bool is_mounted() const { return this->find_mounted(nullptr) != nullptr; }
+@@ -97,7 +104,14 @@ class USBStorageClient : public usb_host::USBClient {
+   /// The entry naming this stick, else one for any stick, whose mount path is free (-1: none).
+   int find_entry_(uint16_t vid, uint16_t pid) const;
+   bool path_in_use_(const char *mount_path) const;
++  void scan_step_();
++  static void clear_cdrom_(void *target, void *cdrom, void *unused) {
++    auto *client = static_cast<USBStorageClient *>(target);
++    if (client->cdrom_ == cdrom)
++      client->cdrom_ = nullptr;
++  }
+ 
++  bool scan_running_{false};
+   const USBStorageEntry *entries_{nullptr};
+   uint8_t entry_count_{0};
+   uint8_t max_devices_{1};
+@@ -149,6 +163,7 @@ class USBStorageDevice : public esphome::storage::FilesystemStorage, public esph
+   uint32_t get_sector_count() const { return this->sector_count_; }
+   uint32_t get_sector_size() const { return this->sector_size_; }
+   bool is_disk_ready() const { return this->disk_ready_; }
++  bool removable_media() const override { return true; }
+ 
+   // storage::FilesystemStorage interface
+   storage::StorageError get_info(storage::StorageInfo *info) override;

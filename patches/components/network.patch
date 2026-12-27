@@ -1,0 +1,31 @@
+diff --git a/esphome/components/network/__init__.py b/esphome/components/network/__init__.py
+index dbd93ec75db76e428832c58be71f9a61b00a336c..7d9bd6e90ba33b9bb6c2e01a9c9e6b22e1ad17b8 100644
+--- a/esphome/components/network/__init__.py
++++ b/esphome/components/network/__init__.py
+@@ -126,6 +126,14 @@ _request_active_interface_listener_slot = cg.slot_counter(
+ )
+ 
+ 
++async def package_triggers_to_code(var, config):
++    for conf in config.get(CONF_ON_ACTIVE_INTERFACE, []):
++        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID])
++        _request_active_interface_listener_slot()
++        cg.add(var.add_active_interface_listener(trigger))
++        await automation.build_automation(trigger, [], conf)
++
++
+ def has_active_interface() -> bool:
+     """Return True when NetworkComponent tracks the interface holding the default route.
+ 
+diff --git a/esphome/components/network/network_component.h b/esphome/components/network/network_component.h
+index 04ac00a155368917005c36a0509dd4a58c3b4083..49960f6143a29b54d0941db3e2ebd8506d2a124b 100644
+--- a/esphome/components/network/network_component.h
++++ b/esphome/components/network/network_component.h
+@@ -2,6 +2,7 @@
+ #include "esphome/core/defines.h"
+ #if defined(USE_NETWORK) && defined(USE_ESP32)
+ #include "esphome/core/component.h"
++#include "esphome/core/entity_list.h"
+ #include "esphome/core/helpers.h"
+ 
+ #ifdef USE_NETWORK_DEFAULT_ROUTE

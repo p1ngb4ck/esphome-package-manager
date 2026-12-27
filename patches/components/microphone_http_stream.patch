@@ -1,0 +1,13 @@
+diff --git a/esphome/components/microphone_http_stream/__init__.py b/esphome/components/microphone_http_stream/__init__.py
+index 265190b3d66a6952331f27e45ab917343c75b74c..776dd5445e5efa4352c2ba233407773456cac74c 100644
+--- a/esphome/components/microphone_http_stream/__init__.py
++++ b/esphome/components/microphone_http_stream/__init__.py
+@@ -55,7 +55,7 @@ def _register_httpd_clients(config: ConfigType) -> ConfigType:
+ 
+ 
+ def _require_plain_http(config: ConfigType) -> ConfigType:
+-    # AsyncStreamResponse answers 501 on an HTTPS server
++    # AsyncStreamResponse answers 501 with set_ssl_credentials()
+     web_server_idf.require_plain_http(DOMAIN)
+     return config
+ 

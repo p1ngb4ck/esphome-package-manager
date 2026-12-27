@@ -8,16 +8,19 @@ updates go into PSRAM and safe mode runs in tiers.
 ## How it works
 - Every document named under `package_manager: packages:` is built as its own package next to the firmware and
   published with each build; a data partition `packages` and storages hold the installed packages.
-- `package_manager` installs, runs, stops and removes packages from repositories (signatures checked); package code
-  is loaded through Espressif's elf_loader, `package_handler` gives packages named firmware functions.
+- `package_manager` installs, runs, stops and removes packages from repositories (signatures checked) and loads their
+  code, `package_handler` gives packages named firmware functions, `api_core` and `commands` one list of commands for
+  every interface, `web_packages`, `web_settings` and `web_publishing` are its pages in the web server.
 - Core changes make registrations undoable and entities addable at runtime, so a stopped package leaves nothing
   behind in `api`, `mqtt`, `lvgl`, `web_server`, `script`, `interval` and the other extended components.
 - OTA is received into PSRAM and written from there (one app partition); safe mode runs in tiers in place.
-- The core changes cannot come through `external_components`: the whole install is `github://p1ngb4ck/esphome@dev`.
+- The changes to the ESPHome core and to components of ESPHome and of the other topics are in [`patches/`](patches).
+- The core changes cannot come through `external_components`: install
+  [`p1ngb4ck/esphome`](https://github.com/p1ngb4ck/esphome) `dev`, which contains all of it.
 
 ## Quick start
 Chips: ESP32, ESP32-S2, ESP32-S3, ESP32-P4
-Needs: `github://p1ngb4ck/esphome@dev` as the whole ESPHome install (the core changes cannot come through
+Needs: `p1ngb4ck/esphome` `dev` as the whole ESPHome install (the core changes cannot come through
 `external_components`): `pip install https://github.com/p1ngb4ck/esphome/archive/dev.zip`.
 ```yaml
 storage:
@@ -49,9 +52,11 @@ Every option, action and interface: [ALL-OPTIONS.md](ALL-OPTIONS.md).
 - Components: `package_manager`
   ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_manager)),
   `package_handler`
-  ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_handler));
-  package-system hooks in `esphome`, `ota`, `safe_mode`, `http_request`, `script`, `interval`, `esp32_camera`
-  (in `components/` beside them; they need the fork's core; options in [ALL-OPTIONS.md](ALL-OPTIONS.md)).
+  ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_handler)),
+  `api_core`, `commands`, `web_packages`, `web_settings`, `web_publishing`
+  ([folders](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components)).
+- Patches ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/patches)): `core.patch` changes the
+  ESPHome core, `components/<name>.patch` one component each (see [Patches](#patches)).
 - Branches: [main][main], [pr/core-runtime-entities][core-runtime-entities],
   [pr/core-undoable-registrations][core-undoable-registrations], [pr/core-safe-mode-tiers][core-safe-mode-tiers],
   [pr/build-packages][build-packages], [pr/storage-packages][storage-packages], [pr/package-manager][pm],
@@ -69,11 +74,13 @@ Every option, action and interface: [ALL-OPTIONS.md](ALL-OPTIONS.md).
   [pr/camera-packages][camera-packages], [pr/esp32-camera-packages][esp32-camera-packages],
   [pr/mipi-csi-packages][mipi-csi-packages], [pr/usb-uvc-packages][usb-uvc-packages],
   [pr/runtime-language-packages][runtime-language-packages].
-- Needed: the whole install `github://p1ngb4ck/esphome@dev`; it contains the topic repos this system uses:
+- Needed: the whole install `p1ngb4ck/esphome` `dev`; it contains the topic repos this system uses:
   [esphome-storage-interface](https://github.com/p1ngb4ck/esphome-storage-interface) (`storage`, `web_server`),
-  [esphome-storage-drivers](https://github.com/p1ngb4ck/esphome-storage-drivers) (`preferences`),
-  [esphome-network](https://github.com/p1ngb4ck/esphome-network) (`mqtt` publish ways).
-- All topics together: `github://p1ngb4ck/esphome@dev`.
+  [esphome-storage-drivers](https://github.com/p1ngb4ck/esphome-storage-drivers) (`preferences`, `binary_storage`),
+  [esphome-network](https://github.com/p1ngb4ck/esphome-network) (`network`, `mqtt`),
+  [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform) (`esp32`),
+  [esphome-uart-tcp](https://github.com/p1ngb4ck/esphome-uart-tcp) (`noise`).
+- All topics together: [`p1ngb4ck/esphome`](https://github.com/p1ngb4ck/esphome) `dev`.
 
 [main]: https://github.com/p1ngb4ck/esphome-package-manager/tree/main
 [core-runtime-entities]: https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/core-runtime-entities
@@ -167,7 +174,7 @@ remaining points are done.
 Chips: ESP32, ESP32-S2, ESP32-S3, ESP32-P4 (`package_manager` is ESP-IDF only; `execute_from_psram` needs a chip with
 PSRAM).
 
-The package system needs the fork's core: install ESPHome from `github://p1ngb4ck/esphome@dev` as a whole
+The package system needs its own core: install ESPHome from `p1ngb4ck/esphome` `dev` as a whole
 (`external_components` brings components only, the core and build changes ([foundations](#foundations)) come with the
 ESPHome install). That install contains every topic repo; `storage` and `web_server` are those of
 [esphome-storage-interface](https://github.com/p1ngb4ck/esphome-storage-interface), `preferences` that of
@@ -249,10 +256,24 @@ safe_mode:
 
 **Every option, action and interface: [ALL-OPTIONS.md](ALL-OPTIONS.md).**
 
+## Patches
+
+ESPHome `dev` at `d09d54a773`, with the components of every topic repo's `main` in place and all patches applied, is
+`p1ngb4ck/esphome` `dev`. A patch holds only what the package system changes: unload registrations and hooks, code
+generation per package, entities added at runtime, safe mode in tiers, the command list.
+
+```
+git apply patches/core.patch patches/components/*.patch
+```
+
+The patches of ESPHome's own components `debug`, `esp32_camera`, `esphome`, `http_request`, `interval`, `microphone_http_stream`, `ota`, `output`,
+`prometheus`, `remote_base`, `safe_mode` and `script` apply to ESPHome's version, all others to the version in their
+topic repo.
+
 ## Branches
 
-One branch per change, each with a detailed README: open a branch to read what it brings. `main` contains every branch.
-Base: ESPHome `dev` at `994a87176f`.
+One branch per change, each with a detailed README: open a branch to read what it brings. The branches show how each
+change started; the current state is `main`. Base: ESPHome `dev` at `d09d54a773`.
 
 ### Foundations
 
@@ -333,25 +354,18 @@ The core system with safe mode and partitions is described in this repository's 
 
 ## Thanks
 
-Package code is loaded through Espressif's elf_loader (Apache-2.0); signatures are checked with libsodium (ISC).
+Signatures are checked with libsodium (ISC).
 Everyone this project builds on: [ATTRIBUTIONS.md](https://github.com/p1ngb4ck/esphome/blob/dev/ATTRIBUTIONS.md).
 
 ## Branch structure
 
-Every branch holds only this topic's components in `components/` (`package_manager`, `package_handler`, the
-package-system hooks named above and the components with the package system's parts named below); the ESPHome core and every other component come from the installed ESPHome or
-from the topic repos named above. Each `pr/` branch holds one part of this topic and says in its `BRANCH.md` what it
-is based on. `main` holds all of them.
+`main` holds this topic's own components in `components/` and its changes to everything else in `patches/`. Each `pr/`
+branch holds one part of this topic and says in its `BRANCH.md` what it is based on.
 
 The foundations `pr/core-runtime-entities`, `pr/core-undoable-registrations`, `pr/core-safe-mode-tiers`,
 `pr/build-packages` and `pr/storage-packages` change the ESPHome core, the build and `storage`, no component of this
-topic: these branches hold no `components/`; their change is part of the whole install `github://p1ngb4ck/esphome@dev`.
-
-The package system's parts in other topics' components (unload registrations and hooks) belong to this topic, so this
-repository carries those components whole: `api`, `camera`, `esp32_camera`, `ethernet`, `lvgl`, `mipi_csi`, `mqtt`,
-`network`, `usb_uvc`, `web_server` and `wifi`, each in the state of `github://p1ngb4ck/esphome@dev` plus the package
-system's part. Take these components from this repository (not from their owner topics) when the package system is
-used; `main` holds all of them, each `*-packages` branch the component it names.
+topic: these branches hold no `components/`; their change is in `patches/core.patch` of `main`. A `*-packages` branch
+holds the component it names whole, with the package system's part in it.
 
 | Branch | Based on |
 |---|---|

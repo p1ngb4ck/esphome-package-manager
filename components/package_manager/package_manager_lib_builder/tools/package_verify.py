@@ -9,7 +9,23 @@ WEAK = re.compile(r"^extern int (\w+) __attribute__\(\(weak\)\);", re.M)
 RULES = {
     "F1": "a symbol the package needs is in neither the core's symbol table nor a built package",
     "F2": "a core table entry is weak and no built package exports it",
+    "F3": "a symbol the package needs is exported only by packages it does not depend on",
 }
+
+
+def dependency_names(entry) -> set:
+    return {alt.strip().replace("-", "_") for token in entry.get("depends", []) for alt in token.split("|") if alt.strip()}
+
+
+def closure(packages, name) -> set:
+    seen, todo = set(), list(dependency_names(packages.get(name, {})))
+    while todo:
+        dep = todo.pop()
+        if dep in seen:
+            continue
+        seen.add(dep)
+        todo.extend(dependency_names(packages.get(dep, {})))
+    return seen
 
 
 def table_entries(libs: Path):
@@ -25,6 +41,11 @@ def check(libs: Path, core_symbols, packages, exported) -> dict:
     dangling_file = libs / "lib_dangling.json"
     dangling = set(json.loads(dangling_file.read_text(encoding="utf-8"))) if dangling_file.is_file() else set()
     available = strong | (weak & core) | provided | dangling
+    in_core = strong | (weak & core) | dangling
+    exporters = {}
+    for owner, names in (exported or {}).items():
+        for name in names:
+            exporters.setdefault(name, set()).add(owner.replace("-", "_"))
     findings = []
     for name in sorted(weak - core - provided - dangling):
         findings.append({"rule": "F2", "package": "", "symbol": name})
@@ -34,6 +55,12 @@ def check(libs: Path, core_symbols, packages, exported) -> dict:
         missing = sorted(set(entry["needs"]) - available)
         for name in missing:
             findings.append({"rule": "F1", "package": package, "symbol": name})
+        reach = closure(packages, package) | {package.replace("-", "_")}
+        unreached = sorted(name for name in set(entry["needs"]) - in_core
+                           if exporters.get(name) and not exporters[name] & reach)
+        for name in unreached:
+            findings.append({"rule": "F3", "package": package,
+                             "symbol": f"{name} (in {', '.join(sorted(exporters[name]))})"})
         report[package] = {
             "version": entry.get("version", ""),
             "depends": entry.get("depends", []),
