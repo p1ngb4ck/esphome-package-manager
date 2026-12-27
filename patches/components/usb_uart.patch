@@ -1,8 +1,8 @@
 diff --git a/esphome/components/usb_uart/__init__.py b/esphome/components/usb_uart/__init__.py
-index 96680a63218412d0a5b527a2b3875985037518ff..c2ff70bf88bf8e47eec6311c8006839643097c6d 100644
+index 3f912bac642c4e226fbbff59ac9f34d83e7c733b..0d4532113edeed92177ca4e9ab6c62936b38658f 100644
 --- a/esphome/components/usb_uart/__init__.py
 +++ b/esphome/components/usb_uart/__init__.py
-@@ -18,6 +18,7 @@ from esphome.components.uart import (
+@@ -13,6 +13,7 @@ from esphome.components.uart import (
      UARTComponent,
      UARTParityOptions,
      mark_unclocked,
@@ -10,7 +10,7 @@ index 96680a63218412d0a5b527a2b3875985037518ff..c2ff70bf88bf8e47eec6311c80068396
      restore_line_settings,
  )
  from esphome.components.usb_host import (
-@@ -445,6 +446,7 @@ FINAL_VALIDATE_SCHEMA = _final_validate
+@@ -441,6 +442,7 @@ FINAL_VALIDATE_SCHEMA = _final_validate
  
  
  async def to_code(config: ConfigType) -> None:
@@ -19,7 +19,7 @@ index 96680a63218412d0a5b527a2b3875985037518ff..c2ff70bf88bf8e47eec6311c80068396
      # The output chunk pool/queue are compile-time-sized templates shared by all channel
      # instances. Add one extra slot because LockFreeQueue<T,N> is a ring buffer that wastes
 diff --git a/esphome/components/usb_uart/usb_uart.cpp b/esphome/components/usb_uart/usb_uart.cpp
-index 15ff97900a19c956cd4f53282f91fbe2a070211a..2e4cd5048d0095702dc72df5695962df2ae87793 100644
+index 912cb0082cd14b0ce904068a1cf369654e260fe9..a1edd4e460126807c74c470220884363d128f9b5 100644
 --- a/esphome/components/usb_uart/usb_uart.cpp
 +++ b/esphome/components/usb_uart/usb_uart.cpp
 @@ -1032,6 +1032,40 @@ USBUartClient::USBUartClient(uint16_t vid, uint16_t pid) : usb_host::USBClient(v
@@ -103,7 +103,7 @@ index 15ff97900a19c956cd4f53282f91fbe2a070211a..2e4cd5048d0095702dc72df5695962df
 +    // All ports of a multiplexed adapter are on one interface
 +    if (adapter->type_ == UartType::CH934X)
 +      length += snprintf(name + length, size - length, "_%u", channel->get_port_number());
-+    // Two of a type without a serial number
++    // Two of a type without a serial id
 +    for (uint8_t n = 2; n < 10 && package_manager::query(name, UART_PORT_ID_TYPE) != nullptr; n++)
 +      snprintf(name + length, size - length, "-%u", n);
 +    channel->port_id_ = package_manager::IdEntry{channel->port_name_, channel, UART_PORT_ID_TYPE};
@@ -125,7 +125,7 @@ index 15ff97900a19c956cd4f53282f91fbe2a070211a..2e4cd5048d0095702dc72df5695962df
    for (auto *channel : adapter->channels_) {
      if (channel == this->string_channel_)
 diff --git a/esphome/components/usb_uart/usb_uart.h b/esphome/components/usb_uart/usb_uart.h
-index f96527d35c4dc6e3ba34120e753c32cca964053e..82d8c45b564647ea0f5f14a24eddac4190b88c0e 100644
+index 22461d1d5679f627b9fead7855f0f922cccde234..c5a90a763c52dbda88752cd83a6670fe732c4852 100644
 --- a/esphome/components/usb_uart/usb_uart.h
 +++ b/esphome/components/usb_uart/usb_uart.h
 @@ -8,6 +8,9 @@

@@ -1,8 +1,8 @@
 diff --git a/esphome/components/usb_host/__init__.py b/esphome/components/usb_host/__init__.py
-index f38b4095c2baab2f1312f68a6ecd3eb88bddeb36..7939b9a31302291cfa151b43104039b853d31ed7 100644
+index fbb2c08852ffba609c63a4b98485eab96be1d52e..e809d4b89415889124e2cc0acc42c3a05f595741 100644
 --- a/esphome/components/usb_host/__init__.py
 +++ b/esphome/components/usb_host/__init__.py
-@@ -197,11 +197,16 @@ def note_usb_whitelist_used() -> None:
+@@ -193,11 +193,16 @@ def note_usb_whitelist_used() -> None:
  @coroutine_with_priority(CoroPriority.FINAL)
  async def _usb_match_guards() -> None:
      data = CORE.data.get(DOMAIN, {})
