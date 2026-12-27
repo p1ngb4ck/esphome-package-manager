@@ -19,7 +19,7 @@ no longer exists.
 ## Files
 
 This branch changes the ESPHome core, not a component of the topic. It holds the changed core files on upstream
-`dev` 994a87176f: `esphome/core/helpers.h`, `esphome/core/helpers.cpp`, `esphome/core/scheduler.h`,
+`dev` d09d54a773: `esphome/core/helpers.h`, `esphome/core/helpers.cpp`, `esphome/core/scheduler.h`,
 `esphome/core/scheduler.cpp`. `external_components` loads components only, so these files replace the installed
 core's files of the same paths.
 
