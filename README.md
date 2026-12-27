@@ -18,7 +18,7 @@ those tables. This branch is what makes a package's sensor, switch or light a no
 ## Files
 
 This branch changes the ESPHome core, not a component of the topic. It holds the changed core files on upstream
-`dev` 994a87176f: `esphome/core/application.h`, `esphome/core/component.cpp`, `esphome/core/component.h`,
+`dev` d09d54a773: `esphome/core/application.h`, `esphome/core/component.cpp`, `esphome/core/component.h`,
 `esphome/core/entity_base.cpp`, `esphome/core/entity_base.h`, `esphome/core/entity_helpers.py`,
 `esphome/core/entity_list.h`, `esphome/cpp_helpers.py`, `esphome/components/web_server/event_source.cpp`,
 `esphome/components/web_server/event_source.h`. `external_components` loads components only, so these files replace
