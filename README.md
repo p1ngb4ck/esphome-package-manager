@@ -21,7 +21,7 @@ itself. This branch is the code generation and startup underneath the safe mode 
 ## Files
 
 This branch changes the ESPHome core, not a component. It holds the changed core files on upstream `dev`
-994a87176f: `esphome/__main__.py`, `esphome/automation.py`, `esphome/config.py`, `esphome/config_helpers.py`,
+d09d54a773: `esphome/__main__.py`, `esphome/automation.py`, `esphome/config.py`, `esphome/config_helpers.py`,
 `esphome/core/__init__.py`, `esphome/core/config.py`, `esphome/core/application.h`, `esphome/core/application.cpp`.
 `external_components` loads components only, so these files replace the installed core's files of the same paths.
 The `safe_mode` of [`pr/safe-mode-packages`](https://github.com/p1ngb4ck/esphome-package-manager/tree/pr/safe-mode-packages)
