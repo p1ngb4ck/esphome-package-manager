@@ -462,54 +462,26 @@ struct IDFWiFiEvent;
 struct LTWiFiEvent;
 #endif
 
-/** Listener interface for WiFi IP state changes.
- *
- * Components can implement this interface to receive IP address updates
- * without the overhead of std::function callbacks.
- *
- * @note Components must call wifi.request_wifi_ip_state_listener() in their
- *       Python to_code() to register for this listener type.
- */
+/// Deprecated: pass bind_method<&MyClass::handler>(this) to WiFiComponent::add_ip_state_callback() instead.
 class WiFiIPStateListener {
  public:
   virtual void on_ip_state(const network::IPAddresses &ips, const network::IPAddress &dns1,
                            const network::IPAddress &dns2) = 0;
 };
 
-/** Listener interface for WiFi scan results.
- *
- * Components can implement this interface to receive scan results
- * without the overhead of std::function callbacks.
- *
- * @note Components must call wifi.request_wifi_scan_results_listener() in their
- *       Python to_code() to register for this listener type.
- */
+/// Deprecated: pass bind_method<&MyClass::handler>(this) to WiFiComponent::add_scan_results_callback() instead.
 class WiFiScanResultsListener {
  public:
   virtual void on_wifi_scan_results(const wifi_scan_vector_t<WiFiScanResult> &results) = 0;
 };
 
-/** Listener interface for WiFi connection state changes.
- *
- * Components can implement this interface to receive connection updates
- * without the overhead of std::function callbacks.
- *
- * @note Components must call wifi.request_wifi_connect_state_listener() in their
- *       Python to_code() to register for this listener type.
- */
+/// Deprecated: pass bind_method<&MyClass::handler>(this) to WiFiComponent::add_connect_state_callback() instead.
 class WiFiConnectStateListener {
  public:
   virtual void on_wifi_connect_state(StringRef ssid, std::span<const uint8_t, 6> bssid) = 0;
 };
 
-/** Listener interface for WiFi power save mode changes.
- *
- * Components can implement this interface to receive power save mode updates
- * without the overhead of std::function callbacks.
- *
- * @note Components must call wifi.request_wifi_power_save_listener() in their
- *       Python to_code() to register for this listener type.
- */
+/// Deprecated: pass bind_method<&MyClass::handler>(this) to WiFiComponent::add_power_save_callback() instead.
 class WiFiPowerSaveListener {
  public:
   virtual void on_wifi_power_save(WiFiPowerSaveMode mode) = 0;
@@ -718,10 +690,10 @@ class WiFiComponent final : public Component {
   void force_roam_check();
 
 #ifdef USE_WIFI_CONNECT_TRIGGER
-  Trigger<> *get_connect_trigger() { return &this->connect_trigger_; }
+  void set_on_connect(void (*callback)()) { set_slot_(this->on_connect_, callback); }
 #endif
 #ifdef USE_WIFI_DISCONNECT_TRIGGER
-  Trigger<> *get_disconnect_trigger() { return &this->disconnect_trigger_; }
+  void set_on_disconnect(void (*callback)()) { set_slot_(this->on_disconnect_, callback); }
 #endif
 #ifdef USE_WIFI_AP_START_TRIGGER
   void set_on_ap_start(void (*callback)()) { this->on_ap_start_ = callback; }
@@ -733,17 +705,26 @@ class WiFiComponent final : public Component {
   int32_t get_wifi_channel();
 
 #ifdef USE_WIFI_IP_STATE_LISTENERS
-  /** Add a listener for IP state changes.
-   * Listener receives: IP addresses, DNS address 1, DNS address 2
+  /** Add a callback for IP state changes; needs wifi.request_ip_state_listener() in to_code.
+   * Receives: IP addresses, DNS address 1, DNS address 2
    */
+  template<typename F> void add_ip_state_callback(F &&cb) { this->ip_state_callbacks_.add(std::forward<F>(cb)); }
+  ESPDEPRECATED("Pass bind_method<&MyClass::handler>(this) to add_ip_state_callback() instead. Removed in 2027.7.0.",
+                "2027.1.0")
   void add_ip_state_listener(WiFiIPStateListener *listener) {
-    this->add_listener_(this->ip_state_listeners_, listener);
+    this->add_ip_state_callback(bind_method<&WiFiIPStateListener::on_ip_state>(listener));
   }
 #endif  // USE_WIFI_IP_STATE_LISTENERS
 #ifdef USE_WIFI_SCAN_RESULTS_LISTENERS
-  /// Add a listener for WiFi scan results
+  /// Add a callback for scan results; needs wifi.request_scan_results_listener() in to_code.
+  template<typename F> void add_scan_results_callback(F &&cb) {
+    this->scan_results_callbacks_.add(std::forward<F>(cb));
+  }
+  ESPDEPRECATED(
+      "Pass bind_method<&MyClass::handler>(this) to add_scan_results_callback() instead. Removed in 2027.7.0.",
+      "2027.1.0")
   void add_scan_results_listener(WiFiScanResultsListener *listener) {
-    this->add_listener_(this->scan_results_listeners_, listener);
+    this->add_scan_results_callback(bind_method<&WiFiScanResultsListener::on_wifi_scan_results>(listener));
   }
 #endif  // USE_WIFI_SCAN_RESULTS_LISTENERS
   /// The WiFi start-up is done (main loop, once per boot): connected, or the first attempt ended without a
@@ -754,19 +735,26 @@ class WiFiComponent final : public Component {
   }
   bool is_startup_done() const { return this->startup_done_; }
 #ifdef USE_WIFI_CONNECT_STATE_LISTENERS
-  /** Add a listener for WiFi connection state changes.
-   * Listener receives: SSID, BSSID
+  /** Add a callback for connection state changes; needs wifi.request_connect_state_listener() in to_code.
+   * Receives: SSID, BSSID (empty SSID on disconnect)
    */
+  template<typename F> void add_connect_state_callback(F &&cb) {
+    this->connect_state_callbacks_.add(std::forward<F>(cb));
+  }
+  ESPDEPRECATED(
+      "Pass bind_method<&MyClass::handler>(this) to add_connect_state_callback() instead. Removed in 2027.7.0.",
+      "2027.1.0")
   void add_connect_state_listener(WiFiConnectStateListener *listener) {
-    this->add_listener_(this->connect_state_listeners_, listener);
+    this->add_connect_state_callback(bind_method<&WiFiConnectStateListener::on_wifi_connect_state>(listener));
   }
 #endif  // USE_WIFI_CONNECT_STATE_LISTENERS
 #ifdef USE_WIFI_POWER_SAVE_LISTENERS
-  /** Add a listener for WiFi power save mode changes.
-   * Listener receives: WiFiPowerSaveMode
-   */
+  /// Add a callback for power save mode changes; needs wifi.request_power_save_listener() in to_code.
+  template<typename F> void add_power_save_callback(F &&cb) { this->power_save_callbacks_.add(std::forward<F>(cb)); }
+  ESPDEPRECATED("Pass bind_method<&MyClass::handler>(this) to add_power_save_callback() instead. Removed in 2027.7.0.",
+                "2027.1.0")
   void add_power_save_listener(WiFiPowerSaveListener *listener) {
-    this->add_listener_(this->power_save_listeners_, listener);
+    this->add_power_save_callback(bind_method<&WiFiPowerSaveListener::on_wifi_power_save>(listener));
   }
 #endif  // USE_WIFI_POWER_SAVE_LISTENERS
 
@@ -1101,27 +1089,35 @@ class WiFiComponent final : public Component {
   std::vector<WiFiSTAPriority> sta_priorities_;
   // Guarded by ScanResultsLock (see below this class)
   wifi_scan_vector_t<WiFiScanResult> scan_result_;
-  template<typename L> static void remove_listener_(void *list, void *listener, void *unused) {
-    static_cast<L *>(list)->remove(static_cast<typename L::value_type>(listener));
-  }
-  template<typename L> void add_listener_(L &list, typename L::value_type listener) {
-    list.push_back(listener);
-    note_registration(&WiFiComponent::remove_listener_<L>, &list, listener, nullptr);
+  // A package's automation leaves the slot when the package stops
+  static void set_slot_(void (*&slot)(), void (*callback)()) {
+    slot = callback;
+    note_registration(
+        [](void *target, void *fn, void *) {
+          auto *slot = static_cast<void (**)()>(target);
+          if (reinterpret_cast<void *>(*slot) == fn)
+            *slot = nullptr;
+        },
+        &slot, reinterpret_cast<void *>(callback), nullptr);
   }
 #ifdef WIFI_SCAN_RESULTS_LOCK_ENABLED
   Mutex scan_result_lock_;
 #endif
 #ifdef USE_WIFI_IP_STATE_LISTENERS
-  EntityList<WiFiIPStateListener *, ESPHOME_WIFI_IP_STATE_LISTENERS> ip_state_listeners_;
+  StaticCallbackManager<ESPHOME_WIFI_IP_STATE_LISTENERS,
+                        void(const network::IPAddresses &, const network::IPAddress &, const network::IPAddress &)>
+      ip_state_callbacks_;
 #endif
 #ifdef USE_WIFI_SCAN_RESULTS_LISTENERS
-  EntityList<WiFiScanResultsListener *, ESPHOME_WIFI_SCAN_RESULTS_LISTENERS> scan_results_listeners_;
+  StaticCallbackManager<ESPHOME_WIFI_SCAN_RESULTS_LISTENERS, void(const wifi_scan_vector_t<WiFiScanResult> &)>
+      scan_results_callbacks_;
 #endif
 #ifdef USE_WIFI_CONNECT_STATE_LISTENERS
-  EntityList<WiFiConnectStateListener *, ESPHOME_WIFI_CONNECT_STATE_LISTENERS> connect_state_listeners_;
+  StaticCallbackManager<ESPHOME_WIFI_CONNECT_STATE_LISTENERS, void(StringRef, std::span<const uint8_t, 6>)>
+      connect_state_callbacks_;
 #endif
 #ifdef USE_WIFI_POWER_SAVE_LISTENERS
-  EntityList<WiFiPowerSaveListener *, ESPHOME_WIFI_POWER_SAVE_LISTENERS> power_save_listeners_;
+  StaticCallbackManager<ESPHOME_WIFI_POWER_SAVE_LISTENERS, void(WiFiPowerSaveMode)> power_save_callbacks_;
 #endif
   ESPPreferenceObject pref_;
 #ifdef USE_WIFI_SAVED_NETWORKS
@@ -1146,10 +1142,10 @@ class WiFiComponent final : public Component {
   uint32_t lease_cache_max_age_{0};  // 0 = no cap
 #endif
 #ifdef USE_WIFI_CONNECT_TRIGGER
-  Trigger<> connect_trigger_;
+  void (*on_connect_)(){nullptr};
 #endif
 #ifdef USE_WIFI_DISCONNECT_TRIGGER
-  Trigger<> disconnect_trigger_;
+  void (*on_disconnect_)(){nullptr};
 #endif
 #ifdef USE_WIFI_AP_START_TRIGGER
   void (*on_ap_start_)(){nullptr};
