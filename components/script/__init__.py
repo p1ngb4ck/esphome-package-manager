@@ -207,7 +207,8 @@ async def to_code(config):
         with CORE.codegen_unit((DOMAIN, index)):
             await automation.build_automation(trigger, func_args, conf)
             if (stop_conf := conf.get(CONF_ON_STOP)) is not None:
-                await automation.build_automation(trigger.get_stop_trigger(), [], stop_conf)
+                callback = await automation.build_trigger_callback([], stop_conf, params=[])
+                cg.add(trigger.set_on_stop(callback))
 
 
 @automation.register_action(
