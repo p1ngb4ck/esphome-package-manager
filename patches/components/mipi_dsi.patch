@@ -1,5 +1,5 @@
 diff --git a/esphome/components/mipi_dsi/display.py b/esphome/components/mipi_dsi/display.py
-index 8ecf7161f04477fc720e7a08acf9e37f132389b8..59c9fb308067b1e7b405c848fe20db792cc240c1 100644
+index 5a9b952624e74c3fb3959305f3f90f71acc46a44..c8acb9778cfb63088028fcf6d03a571c06097842 100644
 --- a/esphome/components/mipi_dsi/display.py
 +++ b/esphome/components/mipi_dsi/display.py
 @@ -305,6 +305,7 @@ def _final_validate(config: ConfigType) -> None:

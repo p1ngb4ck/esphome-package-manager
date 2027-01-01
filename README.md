@@ -14,6 +14,9 @@ updates go into PSRAM and safe mode runs in tiers.
 - Core changes make registrations undoable and entities addable at runtime, so a stopped package leaves nothing
   behind in `api`, `mqtt`, `lvgl`, `web_server`, `script`, `interval` and the other extended components.
 - OTA is received into PSRAM and written from there (one app partition); safe mode runs in tiers in place.
+- The firmware can update itself from its repositories (an `update` entity), or from one update file: on a storage, over
+  OTA, from the web page, and also on a device that runs official ESPHome.
+- `io_expander` makes the pins of an IO expander chip usable as pins of other packages.
 - The changes to the ESPHome core and to components of ESPHome and of the other topics are in [`patches/`](patches).
 - The core changes cannot come through `external_components`: install
   [`p1ngb4ck/esphome`](https://github.com/p1ngb4ck/esphome) `dev`, which contains all of it.
@@ -41,6 +44,8 @@ Packages built with the firmware: `packages: {my_sensor: my_sensor.yaml}` and a 
 | [`package_manager: packages`](ALL-OPTIONS.md) | documents built as packages: a file, or `file`, `title` ... | - |
 | [`repositories`](ALL-OPTIONS.md) | package repositories: `name`, `url` | - |
 | [`http_request_id`](ALL-OPTIONS.md) | the `http_request` used for downloads | - |
+| [`update: platform: package_manager`](ALL-OPTIONS.md#update-of-the-firmware) | the firmware's own update | - |
+| [`io_expander`](ALL-OPTIONS.md#io_expander) | an IO expander chip as a pin source for packages | - |
 | [`esp32: ... execute_from_psram`](ALL-OPTIONS.md) | firmware runs from PSRAM; one app partition | - |
 | [`safe_mode: keep_components`](ALL-OPTIONS.md) | components kept in the safe mode tier | - |
 | [`safe_mode: includes`](ALL-OPTIONS.md) | documents built into safe mode (e.g. a recovery UI) | - |
@@ -53,7 +58,7 @@ Every option, action and interface: [ALL-OPTIONS.md](ALL-OPTIONS.md).
   ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_manager)),
   `package_handler`
   ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components/package_handler)),
-  `api_core`, `commands`, `web_packages`, `web_settings`, `web_publishing`
+  `api_core`, `commands`, `io_expander`, `web_packages`, `web_settings`, `web_publishing`
   ([folders](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/components)).
 - Patches ([folder](https://github.com/p1ngb4ck/esphome-package-manager/tree/main/patches)): `core.patch` changes the
   ESPHome core, `components/<name>.patch` one component each (see [Patches](#patches)).

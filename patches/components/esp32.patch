@@ -1,5 +1,5 @@
 diff --git a/esphome/components/esp32/__init__.py b/esphome/components/esp32/__init__.py
-index 00057d6bbcf9d85136fa9a8aec826896115a3210..c326560c91a4f8ff71d0d0947cb3dd32bbb13d05 100644
+index bd9641be2d0c2c4942b7c7a9558c9b6dba3f3157..4fc118e446967e6b23c1bfe810d700407eeeed36 100644
 --- a/esphome/components/esp32/__init__.py
 +++ b/esphome/components/esp32/__init__.py
 @@ -112,6 +112,7 @@ from .const import (

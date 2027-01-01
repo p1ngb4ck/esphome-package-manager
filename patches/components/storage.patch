@@ -63,10 +63,10 @@ index 9a130b4ca4359b64e003583f3b7e9d978760bcf7..683b8ae5dd5c0370609f4e5f7c3a7ef4
    // Log regardless of get_info()'s result -- an unmounted-but-registered device (e.g. before
    // its medium is mounted) must still show up, per the get_info() contract on Storage above.
 diff --git a/esphome/components/storage/storage_worker.cpp b/esphome/components/storage/storage_worker.cpp
-index b7c88202c561ce1c7da42c7062912cae4257972f..4647735052233f2088784e78b660cb0c239acc73 100644
+index addd685a4b07f320a749bcb7d0067c0d90ef4242..71b21aecaa2a266cf3a85d626a64c10b26cd1d25 100644
 --- a/esphome/components/storage/storage_worker.cpp
 +++ b/esphome/components/storage/storage_worker.cpp
-@@ -350,6 +350,28 @@ bool StorageWorker::has_active_task_io(const storage::Storage *storage) const {
+@@ -349,6 +349,28 @@ bool StorageWorker::has_active_task_io(const storage::Storage *storage) const {
    return false;
  }
  
@@ -96,10 +96,10 @@ index b7c88202c561ce1c7da42c7062912cae4257972f..4647735052233f2088784e78b660cb0c
                                      const char *dst_path, CompletionCallback &&on_done, TransferJob *job_out,
                                      bool overwrite) {
 diff --git a/esphome/components/storage/storage_worker.h b/esphome/components/storage/storage_worker.h
-index 965c1aa2454636e2ff86ac58eb90f846a98783c7..361dec05ba74fbce91e84d52f7cfa771d865d3e7 100644
+index 2b8510769651d74d93b462a8674757a3fdc84f83..ef3394c0de58b0af766eff439266ce142d498af1 100644
 --- a/esphome/components/storage/storage_worker.h
 +++ b/esphome/components/storage/storage_worker.h
-@@ -624,6 +624,7 @@ class StorageWorker : public PollingComponent {
+@@ -629,6 +629,7 @@ class StorageWorker : public PollingComponent {
    // so while this is true would put two threads into one medium -- the corruption the cross-engine
    // serialization prevents. Always false without the task.
    bool has_active_task_io(const storage::Storage *storage) const;

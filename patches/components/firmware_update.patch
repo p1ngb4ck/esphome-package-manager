@@ -10,3 +10,25 @@ index 779035958f5505da20c1f45057b040602e5d5ea0..806252f319b1c7701f936c39fa84bf02
  )
  import esphome.config_validation as cv
  from esphome.const import CONF_ID, CONF_PATH
+diff --git a/esphome/components/firmware_update/firmware_update.cpp b/esphome/components/firmware_update/firmware_update.cpp
+index d55080bfcbd489e30bdab3e17a27ed4638f7aab0..d4568cdadbb364cb519f2ccf452b82dc7600d55d 100644
+--- a/esphome/components/firmware_update/firmware_update.cpp
++++ b/esphome/components/firmware_update/firmware_update.cpp
+@@ -166,6 +166,17 @@ void FirmwareUpdateComponent::flash() {
+     this->fail_("No firmware selected");
+     return;
+   }
++#if defined(USE_ESP32) && defined(USE_OTA_SELF_UPDATE) && defined(USE_OTA_PARTITIONS)
++  if (auto *handler = ota::get_update_file_handler(); handler != nullptr) {
++    if (!handler->update_path(this->path_)) {
++      this->fail_(handler->update_error());
++#ifdef USE_OTA_STATE_LISTENER
++      this->notify_state_(ota::OTA_ERROR, 0.0f, ota::OTA_RESPONSE_ERROR_UPDATE_FILE);
++#endif
++    }
++    return;
++  }
++#endif
+ #ifdef USE_FIRMWARE_UPDATE_ASYNC
+   if (this->running_) {
+     ESP_LOGW(TAG, "An update is already running");

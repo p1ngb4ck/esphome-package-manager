@@ -47,7 +47,7 @@ index e4b67f3537a7f5378b633049b5170ef1b939af8c..9778c8d8e9ce1dd7669201a6e70fc242
          cg.add_define("USE_OTA_ENCRYPTION_REQUIRED")
  
 diff --git a/esphome/components/esphome/ota/ota_esphome.cpp b/esphome/components/esphome/ota/ota_esphome.cpp
-index f58f6145f1a78eec7240a448f671e7f804a876a7..d427447c65265403136ae7d51b808f92a7a218a7 100644
+index f58f6145f1a78eec7240a448f671e7f804a876a7..a86dd3d6780726ef20b52c333b537a89b683f2d8 100644
 --- a/esphome/components/esphome/ota/ota_esphome.cpp
 +++ b/esphome/components/esphome/ota/ota_esphome.cpp
 @@ -1,5 +1,5 @@
@@ -247,7 +247,15 @@ index f58f6145f1a78eec7240a448f671e7f804a876a7..d427447c65265403136ae7d51b808f92
  
    error_code = this->backend_->end();
    if (error_code != ota::OTA_RESPONSE_OK) {
-@@ -716,6 +766,18 @@ error:
+@@ -692,6 +742,7 @@ void ESPHomeOTAComponent::handle_data_() {
+   }
+ #endif
+   App.safe_reboot();
++  return;
+ 
+ error:
+   this->data_write_byte_(static_cast<uint8_t>(error_code));
+@@ -716,6 +767,18 @@ error:
  #endif
  }
  

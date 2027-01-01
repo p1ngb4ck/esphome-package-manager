@@ -95,10 +95,25 @@ index 021e803143d01f23dac621900c0e292198b1f657..18651404b41e89e59a7b29526c2b5935
  }
  
 diff --git a/esphome/components/mipi_csi/mipi_csi.h b/esphome/components/mipi_csi/mipi_csi.h
-index 5e1c03a47e9246a5956c3f509e70941c6c8c0519..a8fbdb377a633f50f647630196fdb80bc652b8f4 100644
+index 5e1c03a47e9246a5956c3f509e70941c6c8c0519..96fd053757a306d2e3e60c84b905db4a33219925 100644
 --- a/esphome/components/mipi_csi/mipi_csi.h
 +++ b/esphome/components/mipi_csi/mipi_csi.h
-@@ -198,6 +198,7 @@ class MipiCsiCamera final : public camera::Camera {
+@@ -177,7 +177,13 @@ class MipiCsiCamera final : public camera::Camera {
+   uint8_t get_framerate() const { return this->framerate_; }
+   uint8_t get_jpeg_quality() const { return this->jpeg_quality_; }
+   void set_frame_buffer_count(uint8_t count) { this->frame_buffer_count_ = count; }
+-  void set_i2c_bus(i2c::InternalI2CBus *bus) { this->i2c_bus_ = bus; }
++  void set_i2c_bus(i2c::InternalI2CBus *bus) {
++    this->i2c_bus_ = bus;
++#ifdef USE_I2C_NVS_PINS
++    if (bus != nullptr)
++      bus->use();
++#endif
++  }
+   void set_sccb_frequency(uint32_t frequency) { this->sccb_frequency_ = frequency; }
+   void set_init_ldo(bool init_ldo) { this->init_ldo_ = init_ldo; }
+   void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
+@@ -198,6 +204,7 @@ class MipiCsiCamera final : public camera::Camera {
      if (camera::has_listener(this->listeners_, listener))
        return;
      this->listeners_.push_back(listener);
@@ -106,7 +121,7 @@ index 5e1c03a47e9246a5956c3f509e70941c6c8c0519..a8fbdb377a633f50f647630196fdb80b
    }
    camera::CameraImageReader *create_image_reader() override { return new MipiCsiImageReader(this); }  // NOLINT
    void request_image(camera::CameraRequester requester) override;
-@@ -304,6 +305,8 @@ class MipiCsiCamera final : public camera::Camera {
+@@ -304,6 +311,8 @@ class MipiCsiCamera final : public camera::Camera {
  
    static void capture_task(void *param);
  

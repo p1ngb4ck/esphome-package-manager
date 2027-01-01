@@ -480,7 +480,7 @@ index 3d437a0e181766fd04763c006cea36e1fa65d49f..e99479d59a005f7c28335fc80c9a0f92
      for upper, direct_define, count_define, reason in _FIXED_LISTS:
          objs = state.lists.get(upper)
 diff --git a/esphome/core/application.cpp b/esphome/core/application.cpp
-index b9f374af647c18edfaae875654d9a1fb9599da3e..8eaee66202637e15bdf313d29dc0d751a46ba0fc 100644
+index b9f374af647c18edfaae875654d9a1fb9599da3e..3eeab1f0f00ff071fb02741f4776d3b9a5bddbb5 100644
 --- a/esphome/core/application.cpp
 +++ b/esphome/core/application.cpp
 @@ -10,10 +10,13 @@
@@ -866,7 +866,32 @@ index b9f374af647c18edfaae875654d9a1fb9599da3e..8eaee66202637e15bdf313d29dc0d751
  #ifndef ESPHOME_THREAD_SINGLE
    // Timers set in update() wait in to_add_, where next_schedule_in() cannot see them
    this->scheduler.process_to_add();
-@@ -278,51 +537,84 @@ void Application::run_powerdown_hooks() {
+@@ -241,7 +500,15 @@ bool Application::any_component_has_status_flag_(uint8_t flag) const {
+   return false;
+ }
+ 
++bool Application::reboot_refused_() const {
++  if (this->reboot_locked_)
++    ESP_LOGW(TAG, "No reboot while the firmware is being written");
++  return this->reboot_locked_;
++}
++
+ void Application::reboot() {
++  if (this->reboot_refused_())
++    return;
+   ESP_LOGI(TAG, "Forcing a reboot");
+   for (auto &component : std::ranges::reverse_view(this->components_)) {
+     component->on_shutdown();
+@@ -251,6 +518,8 @@ void Application::reboot() {
+   arch_restart();
+ }
+ void Application::safe_reboot() {
++  if (this->reboot_refused_())
++    return;
+   ESP_LOGI(TAG, "Rebooting safely");
+   this->safe_shutdown(TEARDOWN_TIMEOUT_REBOOT_MS);
+   arch_restart();
+@@ -278,51 +547,84 @@ void Application::run_powerdown_hooks() {
  }
  
  void Application::teardown_components(uint32_t timeout_ms) {
@@ -979,7 +1004,7 @@ index b9f374af647c18edfaae875654d9a1fb9599da3e..8eaee66202637e15bdf313d29dc0d751
    }
  }
 diff --git a/esphome/core/application.h b/esphome/core/application.h
-index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..dccb08d99aa580e81993d7a43252cb0f0fbcccc5 100644
+index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..3315a6e714d2c654bff3f52888d3bc980255d74b 100644
 --- a/esphome/core/application.h
 +++ b/esphome/core/application.h
 @@ -37,6 +37,7 @@
@@ -1097,7 +1122,17 @@ index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..dccb08d99aa580e81993d7a43252cb0f
  
    /// Minimum interval between real arch_feed_wdt() calls in Application::loop(); component loops and scheduler
    /// items still feed after every op. Set per platform by loop_wdt_limits_ms() in core/config.py.
-@@ -332,6 +420,36 @@ class Application {
+@@ -306,6 +394,9 @@ class Application {
+ 
+   void safe_reboot();
+ 
++  void set_reboot_locked(bool locked) { this->reboot_locked_ = locked; }
++  bool is_reboot_locked() const { return this->reboot_locked_; }
++
+   /// Run the safe shutdown hooks, give components up to timeout_ms to tear down, then run the powerdown hooks.
+   void safe_shutdown(uint32_t timeout_ms);
+ 
+@@ -332,6 +423,36 @@ class Application {
    /// (bit 6) to avoid costing additional RAM.
    bool is_setup_complete() const { return (this->app_state_ & APP_STATE_SETUP_COMPLETE) != 0; }
  
@@ -1134,7 +1169,7 @@ index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..dccb08d99aa580e81993d7a43252cb0f
  // Helper macro for entity getter method declarations
  #ifdef USE_DEVICES
  #define GET_ENTITY_METHOD(entity_type, entity_name, entities_member) \
-@@ -364,7 +482,7 @@ class Application {
+@@ -364,7 +485,7 @@ class Application {
  // Entity getter methods (generated from entity_types.h)
  // NOLINTBEGIN(bugprone-macro-parentheses)
  #define ENTITY_TYPE_(type, singular, plural, count, upper) \
@@ -1143,7 +1178,17 @@ index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..dccb08d99aa580e81993d7a43252cb0f
    GET_ENTITY_METHOD(type, singular, plural)
  #define ENTITY_CONTROLLER_TYPE_(type, singular, plural, count, upper, callback) \
    ENTITY_TYPE_(type, singular, plural, count, upper)
-@@ -561,12 +679,38 @@ class Application {
+@@ -443,6 +564,9 @@ class Application {
+   /// this->app_state_ (the app-wide "any component has this status" indicator).
+   bool any_component_has_status_flag_(uint8_t flag) const;
+ 
++  bool reboot_refused_() const;
++  bool reboot_locked_{false};
++
+   /// Register a component, detecting loop() override at compile time.
+   /// Uses HasLoopOverride<T> which handles ambiguous &T::loop from multiple inheritance.
+   /// Optionally sets the component source index in the same call to avoid emitting
+@@ -561,12 +685,38 @@ class Application {
    uint16_t current_loop_index_{0};             // For safe reentrant modifications during iteration
  
    // 1-byte members (grouped together to minimize padding)
@@ -1183,7 +1228,7 @@ index 7243f4ea1b22d21cb9ddc0325632b4439a3990d2..dccb08d99aa580e81993d7a43252cb0f
  };
  
  /// Global storage of Application pointer - only one Application can exist.
-@@ -691,13 +835,13 @@ inline uint32_t ESPHOME_ALWAYS_INLINE Application::scheduler_tick_(uint32_t now)
+@@ -691,13 +841,13 @@ inline uint32_t ESPHOME_ALWAYS_INLINE Application::scheduler_tick_(uint32_t now)
    return now;
  }
  
@@ -3558,7 +3603,7 @@ index 72c214402f8d691d4f0a3a80863af778fa4c3fff..5901887ca0a82fb46ceab26ffd094f39
      # invocation, so an install that previously failed on the openocd libusb
      # check recovers on the next build.
 diff --git a/esphome/espota2.py b/esphome/espota2.py
-index d4c62b2e6bc51c06f6a856ffd0774e34123bd8f9..a32ebc6cea6206614f111fdf5855685384105722 100644
+index d4c62b2e6bc51c06f6a856ffd0774e34123bd8f9..0fafb191e883a548833f9f76f0234c3d28fd0473 100644
 --- a/esphome/espota2.py
 +++ b/esphome/espota2.py
 @@ -57,6 +57,7 @@ RESPONSE_UPDATE_END_OK = 0x45
@@ -3569,7 +3614,15 @@ index d4c62b2e6bc51c06f6a856ffd0774e34123bd8f9..a32ebc6cea6206614f111fdf58556853
  
  RESPONSE_ERROR_MAGIC = 0x80
  RESPONSE_ERROR_UPDATE_PREPARE = 0x81
-@@ -93,6 +94,7 @@ CLIENT_FEATURE_SUPPORTS_EXTENDED_PROTOCOL = 0x04
+@@ -80,6 +81,7 @@ RESPONSE_ERROR_BOOTLOADER_UPDATE = 0x92
+ RESPONSE_ERROR_VERSION_DOWNGRADE = 0x93
+ RESPONSE_ERROR_ENCRYPTION_REQUIRED = 0x94
+ RESPONSE_ERROR_UPDATE_BUSY = 0x95
++RESPONSE_ERROR_UPDATE_FILE = 0x97
+ RESPONSE_ERROR_UNKNOWN = 0xFF
+ 
+ OTA_VERSION_1_0 = 1
+@@ -93,6 +95,7 @@ CLIENT_FEATURE_SUPPORTS_EXTENDED_PROTOCOL = 0x04
  CLIENT_FEATURE_SUPPORTS_NOISE = 0x08
  CLIENT_FEATURE_SUPPORTS_DEFLATE = 0x10
  CLIENT_FEATURE_SUPPORTS_UDP = 0x20
@@ -3577,7 +3630,18 @@ index d4c62b2e6bc51c06f6a856ffd0774e34123bd8f9..a32ebc6cea6206614f111fdf58556853
  SERVER_FEATURE_SUPPORTS_COMPRESSION = 0x01
  SERVER_FEATURE_SUPPORTS_PARTITION_ACCESS = 0x02
  SERVER_FEATURE_SUPPORTS_NOISE = 0x04
-@@ -1090,6 +1092,7 @@ def _negotiate_session(
+@@ -311,6 +314,10 @@ _ERROR_MESSAGES: dict[int, str] = {
+         "The device is busy with another update that writes to its flash. "
+         "Wait for it to finish, then retry."
+     ),
++    RESPONSE_ERROR_UPDATE_FILE: (
++        "The device only takes update files made for its board and display, not a "
++        "plain firmware image. Its log names what does not fit."
++    ),
+     RESPONSE_ERROR_UNKNOWN: "Unknown error from ESP",
+ }
+ 
+@@ -1090,6 +1097,7 @@ def _negotiate_session(
          | CLIENT_FEATURE_SUPPORTS_EXTENDED_PROTOCOL
          | CLIENT_FEATURE_SUPPORTS_DEFLATE
          | CLIENT_FEATURE_SUPPORTS_UDP
@@ -3585,7 +3649,7 @@ index d4c62b2e6bc51c06f6a856ffd0774e34123bd8f9..a32ebc6cea6206614f111fdf58556853
      )
      if rtl8710b:
          features_to_send &= ~CLIENT_FEATURE_SUPPORTS_DEFLATE
-@@ -1411,7 +1414,22 @@ def perform_ota(
+@@ -1411,7 +1419,22 @@ def perform_ota(
          try:
              receive_exactly(sock, 1, "update receive result", RESPONSE_RECEIVE_OK)
              try:

@@ -1,3 +1,18 @@
+diff --git a/esphome/components/esp32_camera/esp32_camera.cpp b/esphome/components/esp32_camera/esp32_camera.cpp
+index ff4d2d1b3dada1732b643a3d40024efb992a8191..7c2bddccd9e3d031f514a790af352723402c9620 100644
+--- a/esphome/components/esp32_camera/esp32_camera.cpp
++++ b/esphome/components/esp32_camera/esp32_camera.cpp
+@@ -386,6 +386,10 @@ void ESP32Camera::set_i2c_pins(uint8_t sda, uint8_t scl) {
+ #ifdef USE_I2C
+ void ESP32Camera::set_i2c_id(i2c::InternalI2CBus *i2c_bus) {
+   this->i2c_bus_ = i2c_bus;
++#ifdef USE_I2C_NVS_PINS
++  if (i2c_bus != nullptr)
++    i2c_bus->use();
++#endif
+   this->config_.pin_sccb_sda = -1;
+   this->config_.pin_sccb_scl = -1;
+ }
 diff --git a/esphome/components/esp32_camera/esp32_camera.h b/esphome/components/esp32_camera/esp32_camera.h
 index 90141b6448b8b0298d3cfae888dcdb05e40e9e7f..efed83586e218f100a74f9e06d782957fab7a7f8 100644
 --- a/esphome/components/esp32_camera/esp32_camera.h

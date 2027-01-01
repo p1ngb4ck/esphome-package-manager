@@ -14,7 +14,7 @@ import sys
 import tempfile
 from typing import Any
 
-from esphome.const import CONF_ANY, CONF_COMPONENTS, CONF_DEFAULT, CONF_FILE, CONF_ICON, CONF_PLATFORM
+from esphome.const import CONF_AFTER, CONF_ANY, CONF_COMPONENTS, CONF_DEFAULT, CONF_FILE, CONF_ICON, CONF_PLATFORM
 from esphome.config_helpers import defined_in as _config_defined_in, range_document as _config_range_document
 from esphome.core import CORE, ID, EsphomeError, Lambda
 from esphome.cpp_generator import MockObjClass
@@ -692,6 +692,11 @@ def build_packages(packages: dict[str, Any]) -> list[dict[str, Any]]:
                 f"{', '.join(sorted(lib_package(component) for component in needed)) or 'none'})"
             )
         item["optional"] = entry["optional"]
+        after = list(packages[name].get(CONF_AFTER, []))
+        if any(line.split("\t")[3].endswith("*") for line in item.get("options", [])):
+            after += [dep for dep in shared.get("io_expander", []) if dep not in after and dep != name]
+        if after:
+            item["after"] = after
         features = feature_text(packages[name])
         if features:
             item["features"] = features
@@ -1706,7 +1711,7 @@ SETTER_ALIASES = {"address": ("i2c_address",), "i2c_id": ("i2c_bus",), "spi_id":
                   "cs_pin": ("cs_pin_number",), "pin": ("pin_number",), "power_pin": ("power_pin_number",),
                   "file_system": ("requested_file_system",), "i2s_lrclk_pin": ("lrclk_pin",),
                   "i2s_bclk_pin": ("bclk_pin",), "i2s_mclk_pin": ("mclk_pin",), "i2s_dout_pin": ("dout_pin",),
-                  "i2s_din_pin": ("din_pin",)}
+                  "i2s_din_pin": ("din_pin",), "deviceaddress": ("device_address",)}
 SETTER_LITERALS = {"bool": r"(?:true|false)\)", "int": r"-?\d", "float": r"-?[\d.]", "time": r"\d", "string": r'"',
                    "secret": r'"'}
 OPTION_TEXT_KINDS = ("string", "secret", "usb_list", "usb_modeswitch")
@@ -1776,6 +1781,32 @@ def _setter(option: dict, main_texts: list[str]) -> str | None:
     return found
 
 
+def _hub_pin_body(option: dict, index: int, body: str, main_texts: list[str], paths: set[str]) -> str:
+    var = option.get("var")
+    if not option.get("any_pin") or not var:
+        return body
+    pin = f"package_hub_pin_{index}_"
+    if option["key"] == "pin":
+        owner = next((m.group(1) for text in main_texts
+                      for m in [re.search(rf"\b(\w+->set_\w+\()\s*{re.escape(var)}\s*\)", text)] if m), None)
+        source, before = var, ""
+    else:
+        owner = f"{var}->set_{option['key']}("
+        source = f"&package_hub_from_{index}_"
+        before = (f"static esphome::InternalGPIOPin package_hub_from_{index}_; "
+                  f"package_hub_from_{index}_.set_flags(esphome::gpio::FLAG_OUTPUT); ")
+        inverted = f"{option['path']}_inverted"
+        if inverted in paths:
+            before += (f'char i[8]; package_hub_from_{index}_.set_inverted(host->setting_get(host->ctx, '
+                       f'"{_value_key(inverted)}", i, sizeof(i)) > 0 && std::strcmp(i, "true") == 0); ')
+    if owner is None:
+        return body
+    option["allowed"] = [*option["allowed"], "*"]
+    return (f"{before}static esphome::package_manager::HubPin {pin}; "
+            f"if ({pin}.take(v, {source})) {owner}&{pin}); "
+            f"else if (std::strchr(v, ':') == nullptr) {{ {body} }}")
+
+
 def _value_key(path: str) -> str:
     value = 2166136261
     for byte in path.encode("utf-8"):
@@ -1796,6 +1827,7 @@ def _option_apply(options: list[dict], main_texts: list[str], external: dict[str
     names: dict[str, tuple[int, str]] = {}
     hashes: dict[str, int] = {}
     must_pins: set[str] = set()
+    paths = {item["path"] for item in options}
     fram_prefixes = {item["path"][: -len("type")] for item in options
                      if item.get("typed") and item["key"] == "type" and item["path"].startswith("binary_storage.")
                      and str(item["value"]).upper() in ("FRAM", "I2C_FRAM")}
@@ -1857,6 +1889,8 @@ def _option_apply(options: list[dict], main_texts: list[str], external: dict[str
                 ) or None
             elif setter is not None and _option_value(option) is not None:
                 body = f"{setter}{_option_value(option)});"
+                if option["kind"] == "pin":
+                    body = _hub_pin_body(option, index, body, main_texts, paths)
         if body is None and option.get("unset"):
             continue
         option["editable"] = body is not None
@@ -1894,6 +1928,9 @@ def _option_apply(options: list[dict], main_texts: list[str], external: dict[str
             pins.append(f'  ok = esphome::package_manager::pin_claim({json.dumps(option["path"])}, '
                         f'host->setting_get != nullptr && host->setting_get(host->ctx, "{key}", v, sizeof(v)) > 0 '
                         f'? v : {fallback}, {"true" if option.get("shared") and not option.get("must_set") else "false"}) && ok;')
+        elif option["kind"] == "pin" and ":" in option["value"]:
+            pins.append(f'  ok = esphome::package_manager::pin_claim({json.dumps(option["path"])}, '
+                        f'{json.dumps(option["value"])}, true) && ok;')
         elif option["kind"] == "pin" and option["value"] not in ("-", "?"):
             pins.append(f'  esphome::package_manager::pin_claim({json.dumps(option["path"])}, '
                         f'{json.dumps(option["value"])}, true);')
@@ -2150,6 +2187,8 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
     option_lines, option_code, option_names, option_live, option_pins = _option_apply(
         CORE.data.get("package_manager_option_list", []), main_texts, external
     )
+    option_code = [rename(text) for text in option_code]
+    option_live = [rename(text) for text in option_live]
     for i, text in enumerate(construct):
         for var, (index, key) in option_names.items():
             register = re.search(rf"\bApp\.register_\w+\(\s*{re.escape(var)}\s*,\s*", text)
@@ -2174,6 +2213,7 @@ def _write_package(name: str, target: str, owned: set[str], external: dict[str, 
             '#include "esphome/components/package_manager/ids.h"',
             '#include "esphome/components/package_manager/module_abi.h"',
             '#include "esphome/components/package_manager/options.h"',
+            '#include "esphome/components/package_manager/pin_hub.h"',
             "",
             '__attribute__((visibility("hidden"))) void *__dso_handle = &__dso_handle;',
             *pointers,
@@ -2841,6 +2881,8 @@ def _finish(package: _Package, plan: list[dict[str, Any]], core: dict[str, Any],
                    if not option.get("pin_inverted") or option["path"] in basic]
     for option in option_list:
         option["basic"] = option["path"] in basic
+        if "io_expander" in components:
+            option["any_pin"] = False
     unknown = sorted(basic - {option["path"] for option in option_list})
     CORE.data["package_manager_option_list"] = option_list
     platform_parts = list(entry.get("platforms", []))

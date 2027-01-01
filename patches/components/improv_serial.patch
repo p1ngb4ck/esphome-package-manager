@@ -1,5 +1,5 @@
 diff --git a/esphome/components/improv_serial/improv_serial_component.cpp b/esphome/components/improv_serial/improv_serial_component.cpp
-index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b06492451 100644
+index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..1ed42f4c871c361e61fef402e35842c97916aa2c 100644
 --- a/esphome/components/improv_serial/improv_serial_component.cpp
 +++ b/esphome/components/improv_serial/improv_serial_component.cpp
 @@ -1,10 +1,12 @@
@@ -68,8 +68,17 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
  
  #ifdef IMPROV_SERIAL_WIFI
    if (wifi_present() && !wifi_ready()) {
-@@ -389,9 +408,15 @@ void ImprovSerialComponent::loop() {
+@@ -387,11 +406,24 @@ void ImprovSerialComponent::loop() {
+ #endif
+ }
  
++void ImprovSerialComponent::take_frame(const uint8_t *data, size_t size) {
++  this->reset_rx_buffer_();
++  for (size_t i = 0; i < size && this->parse_improv_serial_byte_(data[i]); i++) {
++  }
++  this->reset_rx_buffer_();
++}
++
  void ImprovSerialComponent::dump_config() { ESP_LOGCONFIG(TAG, "Improv Serial:"); }
  
 -#ifdef USE_WEBSERVER
@@ -85,7 +94,7 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
    // The webserver listens on every interface, so advertise each one that has a usable IPv4.
    // network::get_ip_addresses() can't be used here: it returns only the highest-priority
    // interface's addresses, which are all-unset (0.0.0.0) when e.g. Ethernet has no link while
-@@ -447,7 +472,7 @@ void ImprovSerialComponent::send_settings_response_(improv::Command command) {
+@@ -447,7 +479,7 @@ void ImprovSerialComponent::send_settings_response_(improv::Command command) {
  #ifdef USE_IMPROV_NEXT_URL
    this->add_next_url_(builder, MAX_NEXT_URL_LEN);
  #endif
@@ -94,7 +103,7 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
    // This response only ever answers Wi-Fi provisioning, so lead with the Wi-Fi URL as it did
    // before other interfaces were reported.
    this->add_webserver_urls_(builder, /*wifi_first=*/true);
-@@ -742,6 +767,126 @@ bool ImprovSerialComponent::network_rpc_(uint8_t code) {
+@@ -742,6 +774,126 @@ bool ImprovSerialComponent::network_rpc_(uint8_t code) {
    }
  }
  
@@ -221,7 +230,7 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
  #ifdef IMPROV_SERIAL_IDENTITY_NAMESPACE
  bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
    const std::vector<std::string> args = this->rpc_strings_();
-@@ -779,6 +924,62 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
+@@ -779,6 +931,62 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
        this->send_ack_(code);
        return true;
      }
@@ -284,7 +293,7 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
      case RPC_GET_AP: {
        const std::string enable = stored("ap_enable") == "off" ? "off" : "on";
        const std::string name = stored("ap_name");
-@@ -916,6 +1117,8 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
+@@ -916,6 +1124,8 @@ bool ImprovSerialComponent::identity_rpc_(uint8_t code) {
  
  bool ImprovSerialComponent::parse_improv_payload_(improv::ImprovCommand &command) {
    const auto code = static_cast<uint8_t>(command.command);
@@ -293,7 +302,7 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
  #if defined(USE_ESP32) && !defined(USE_IMPROV_SERIAL_UART)
    if (code == RPC_SERIAL_SPEED && command.command != improv::BAD_CHECKSUM) {
      const std::vector<std::string> args = this->rpc_strings_();
-@@ -1050,7 +1253,7 @@ bool ImprovSerialComponent::parse_improv_payload_(improv::ImprovCommand &command
+@@ -1050,7 +1260,7 @@ bool ImprovSerialComponent::parse_improv_payload_(improv::ImprovCommand &command
        char flags_buf[4];  // uint8_t: max "255" + null
        char *flags_end = int8_to_str(flags_buf, static_cast<int8_t>(flags));
        builder.add_string(flags_buf, flags_end - flags_buf);
@@ -303,7 +312,7 @@ index 2a7b865e6960c8a2de6d0f60e1858edaafbe63cc..a4f3709fa234c04b07b4fe37e53bf17b
        // network::get_ip_addresses() does: a wifi-first network priority list leads with Wi-Fi.
        if (flags & improv::NETWORK_IS_ONLINE) {
 diff --git a/esphome/components/improv_serial/improv_serial_component.h b/esphome/components/improv_serial/improv_serial_component.h
-index 1ca6ab2fc0da508f19e810a6acda7e3012147670..1579429a79a23fad019202e76ba119b4c89918b6 100644
+index 1ca6ab2fc0da508f19e810a6acda7e3012147670..fd3b1aee838904d1587d35f519f60b3d17d74153 100644
 --- a/esphome/components/improv_serial/improv_serial_component.h
 +++ b/esphome/components/improv_serial/improv_serial_component.h
 @@ -51,7 +51,7 @@ static constexpr size_t MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_SERIAL_RESPONSE
@@ -315,7 +324,17 @@ index 1ca6ab2fc0da508f19e810a6acda7e3012147670..1579429a79a23fad019202e76ba119b4
  // length byte + "http://" + IPv4 + ":" + port. Reserves the first URL only; a device with
  // several interfaces online adds the rest best-effort and warns if one no longer fits.
  static constexpr size_t WEBSERVER_URL_RESERVE = 1 + 7 + 15 + 1 + 5;
-@@ -82,6 +82,10 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+@@ -74,6 +74,9 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+ 
+   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+ 
++  /// Runs a whole frame as if it had come over the serial port
++  void take_frame(const uint8_t *data, size_t size);
++
+ #ifdef USE_IMPROV_SERIAL_UART
+   void set_uart(uart::UARTComponent *uart) { this->uart_ = uart; }
+ #endif
+@@ -82,6 +85,10 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
    bool parse_improv_serial_byte_(uint8_t byte);
    bool parse_improv_payload_(improv::ImprovCommand &command);
    bool network_rpc_(uint8_t code);
@@ -326,7 +345,7 @@ index 1ca6ab2fc0da508f19e810a6acda7e3012147670..1579429a79a23fad019202e76ba119b4
  #ifdef IMPROV_SERIAL_IDENTITY_NAMESPACE
    bool identity_rpc_(uint8_t code);
  #endif
-@@ -105,7 +109,7 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+@@ -105,7 +112,7 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
    void on_wifi_connect_failed_();
  #endif
  
@@ -335,7 +354,7 @@ index 1ca6ab2fc0da508f19e810a6acda7e3012147670..1579429a79a23fad019202e76ba119b4
    /// Append one web server URL per interface that has a usable IPv4. With wifi_first the Wi-Fi
    /// URL leads, for responses to Wi-Fi provisioning; otherwise interfaces go in priority order.
    void add_webserver_urls_(improv::RpcResponseBuilder &builder, [[maybe_unused]] bool wifi_first);
-@@ -140,6 +144,14 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
+@@ -140,6 +147,14 @@ class ImprovSerialComponent final : public Component, public improv_base::Improv
    uint32_t last_read_byte_{0};
    bool wifi_state_pending_{false};
    void wifi_state_();

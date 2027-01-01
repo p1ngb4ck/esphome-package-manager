@@ -1,0 +1,110 @@
+diff --git a/esphome/components/i2c/i2c.h b/esphome/components/i2c/i2c.h
+index 01e763473b16973fb0384223e8c307cb067dde8a..5db19c465958fb9dfe9401900ce96670fa19366f 100644
+--- a/esphome/components/i2c/i2c.h
++++ b/esphome/components/i2c/i2c.h
+@@ -156,7 +156,13 @@ class I2CDevice {
+ 
+   /// @brief we store the pointer to the I2CBus to use
+   /// @param bus pointer to the I2CBus object
+-  void set_i2c_bus(I2CBus *bus) { bus_ = bus; }
++  void set_i2c_bus(I2CBus *bus) {
++    bus_ = bus;
++#ifdef USE_I2C_NVS_PINS
++    if (bus != nullptr)
++      bus->use();
++#endif
++  }
+ 
+   /// @brief calls the I2CRegister constructor
+   /// @param a_register address of the I²C register
+diff --git a/esphome/components/i2c/i2c_bus.h b/esphome/components/i2c/i2c_bus.h
+index b38b65ffb4d701b09f2a8386bead311b0f5800b1..4a1e2377bf8cef309b3d74538f80e6b680790f96 100644
+--- a/esphome/components/i2c/i2c_bus.h
++++ b/esphome/components/i2c/i2c_bus.h
+@@ -67,6 +67,11 @@ class I2CBus {
+   virtual uint32_t get_frequency() const { return 0; }
+ #endif
+ 
++#ifdef USE_I2C_NVS_PINS
++  /// A device uses this bus
++  virtual void use() {}
++#endif
++
+  protected:
+   /// @brief Scans the I2C bus and keeps each address that answered (ERROR_OK) or returned ERROR_UNKNOWN
+   void i2c_scan_();
+diff --git a/esphome/components/i2c/i2c_bus_esp_idf.cpp b/esphome/components/i2c/i2c_bus_esp_idf.cpp
+index e480a4bfe60aa41fc7888a78f3d596a93a1caba5..d54e5cefb7a57808215ea5476f233e3609cc425a 100644
+--- a/esphome/components/i2c/i2c_bus_esp_idf.cpp
++++ b/esphome/components/i2c/i2c_bus_esp_idf.cpp
+@@ -16,6 +16,9 @@
+ #ifdef USE_PREFERENCES_BACKUP
+ #include "esphome/components/preferences/nvs_slots.h"
+ #endif
++#ifdef USE_SAFE_MODE_SPLIT
++#include "esphome/components/safe_mode/safe_mode.h"
++#endif
+ #endif
+ 
+ #ifdef USE_I2C_ISR_GUARD
+@@ -166,6 +169,12 @@ uint8_t IDFI2CBus::used_pins(int8_t *out, uint8_t max) const {
+   return 2;
+ }
+ 
++void IDFI2CBus::use() {
++  this->used_ = true;
++  if (this->held_)
++    this->setup();
++}
++
+ void IDFI2CBus::set_nvs_namespace(const char *ns) {
+   this->nvs_namespace_ = ns;
+ #ifdef USE_PREFERENCES_BACKUP
+@@ -215,6 +224,15 @@ void IDFI2CBus::setup() {
+       ESP_LOGD(TAG, "%s: no bus configured", this->nvs_namespace_);
+       return;
+     }
++#ifdef USE_SAFE_MODE_SPLIT
++    // Only packages that stay active in safe mode are loaded there
++    this->held_ = !this->used_ && safe_mode::global_safe_mode_component != nullptr &&
++                  safe_mode::global_safe_mode_component->get_target_level() < safe_mode::LEVEL_NORMAL;
++    if (this->held_) {
++      ESP_LOGD(TAG, "%s: not started, no device uses it", this->nvs_namespace_);
++      return;
++    }
++#endif
+   }
+ #endif
+ 
+@@ -309,6 +327,10 @@ void IDFI2CBus::dump_config() {
+     ESP_LOGCONFIG(TAG, "I2C Bus %s: not configured", this->nvs_namespace_);
+     return;
+   }
++  if (this->held_) {
++    ESP_LOGCONFIG(TAG, "I2C Bus %s: not started, no device uses it", this->nvs_namespace_);
++    return;
++  }
+ #endif
+   ESP_LOGCONFIG(TAG, "I2C Bus:");
+   ESP_LOGCONFIG(TAG,
+diff --git a/esphome/components/i2c/i2c_bus_esp_idf.h b/esphome/components/i2c/i2c_bus_esp_idf.h
+index 61d9d0efd5743d28182068cd844c67eebf4a32f0..b742ceb24be6b7c993ed1a98ef44746129d66b87 100644
+--- a/esphome/components/i2c/i2c_bus_esp_idf.h
++++ b/esphome/components/i2c/i2c_bus_esp_idf.h
+@@ -48,6 +48,7 @@ class IDFI2CBus final : public InternalI2CBus, public Component {
+     return (this->get_component_state() & COMPONENT_STATE_MASK) != COMPONENT_STATE_CONSTRUCTION;
+   }
+   uint8_t used_pins(int8_t *out, uint8_t max) const;
++  void use() override;
+ #ifdef USE_PREFERENCES_BACKUP
+   const char *bus_save(int sda, int scl, uint32_t frequency, bool pullup, preferences::NvsSlotsDone &&done,
+                        const void *owner = nullptr);
+@@ -91,6 +92,8 @@ class IDFI2CBus final : public InternalI2CBus, public Component {
+   const char *nvs_namespace_{nullptr};
+   bool nvs_configured_{true};
+   bool nvs_board_{false};
++  bool used_{false};
++  bool held_{false};
+ #endif
+   i2c_master_bus_handle_t bus_{};
+   i2c_port_t port_{};

@@ -1,5 +1,5 @@
 diff --git a/esphome/components/safe_mode/__init__.py b/esphome/components/safe_mode/__init__.py
-index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe8f8ae238 100644
+index c8de22b9de70ef095b3f8dd47d164ba19556e956..87b13adc4f7172d3a6176ab510adcccf7ee45aae 100644
 --- a/esphome/components/safe_mode/__init__.py
 +++ b/esphome/components/safe_mode/__init__.py
 @@ -1,24 +1,39 @@
@@ -63,7 +63,7 @@ index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe
              **preferences.storage_schema(),
          }
      ).extend(cv.COMPONENT_SCHEMA),
-@@ -52,6 +80,96 @@ CONFIG_SCHEMA = cv.All(
+@@ -52,6 +80,107 @@ CONFIG_SCHEMA = cv.All(
  )
  
  
@@ -157,10 +157,21 @@ index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe
 +)
 +
 +
++automation.register_apply_condition(
++    "safe_mode.is_active",
++    cv.Schema(
++        {
++            cv.GenerateID(): cv.use_id(SafeModeComponent),
++        }
++    ),
++    "is_active()",
++)
++
++
  automation.register_apply_action(
      "safe_mode.mark_successful",
      cv.Schema(
-@@ -65,23 +183,104 @@ automation.register_apply_action(
+@@ -65,23 +194,111 @@ automation.register_apply_action(
  
  _CALLBACK_AUTOMATIONS = (
      automation.CallbackAutomation(CONF_ON_SAFE_MODE, "add_on_safe_mode_callback"),
@@ -169,6 +180,13 @@ index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe
 +_request_safe_callback = cg.slot_counter("ESPHOME_SAFE_MODE_CALLBACK_COUNT")
 +_request_normal_callback = cg.slot_counter("ESPHOME_SAFE_MODE_NORMAL_CALLBACK_COUNT")
 +PACKAGE_CORE_DEFINES = ("USE_SAFE_MODE_CALLBACK",)
++
++
++def request_normal_mode_callback() -> None:
++    """Reserve a slot for one add_on_normal_mode_callback() of another component."""
++    cg.add_define("USE_SAFE_MODE_CALLBACK")
++    _request_safe_callback()
++    _request_normal_callback()
 +
 +
 +async def package_triggers_to_code(var, config: ConfigType) -> None:
@@ -267,7 +285,7 @@ index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe
  
          condition = var.should_enter_safe_mode(
              config[CONF_NUM_ATTEMPTS],
-@@ -89,7 +288,15 @@ async def to_code(config: ConfigType) -> None:
+@@ -89,7 +306,15 @@ async def to_code(config: ConfigType) -> None:
              config[CONF_BOOT_IS_GOOD_AFTER],
              preferences.is_in_flash(config[CONF_STORAGE]),
          )
@@ -285,7 +303,7 @@ index c8de22b9de70ef095b3f8dd47d164ba19556e956..a87a6e595cfdc4bfbd80fd941aa55cbe
      CORE.data[DOMAIN] = {}
      CORE.data[DOMAIN][KEY_PAST_SAFE_MODE] = True
 diff --git a/esphome/components/safe_mode/safe_mode.cpp b/esphome/components/safe_mode/safe_mode.cpp
-index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ada7089f6b 100644
+index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..3d5b14b2a3824bca37c7e8279d1de677df092598 100644
 --- a/esphome/components/safe_mode/safe_mode.cpp
 +++ b/esphome/components/safe_mode/safe_mode.cpp
 @@ -8,6 +8,10 @@
@@ -426,7 +444,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
    if (!this->boot_successful_ &&
        (App.get_loop_component_start_time() - this->safe_mode_start_time_) > this->safe_mode_boot_is_good_after_) {
      // successful boot, reset counter
-@@ -173,7 +248,263 @@ bool SafeModeComponent::get_safe_mode_pending() {
+@@ -173,7 +248,267 @@ bool SafeModeComponent::get_safe_mode_pending() {
    return this->read_rtc_() == SafeModeComponent::ENTER_SAFE_MODE_MAGIC;
  }
  
@@ -634,6 +652,10 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
 +void SafeModeComponent::go_normal() {
 +  if (global_safe_level == LEVEL_NORMAL)
 +    return;
++  if (App.is_reboot_locked()) {
++    ESP_LOGW(TAG, "Safe mode stays on while a firmware is being written");
++    return;
++  }
 +  if (this->setup_cut_) {
 +    ESP_LOGI(TAG, "Restarting without safe mode");
 +    this->clean_rtc();
@@ -690,7 +712,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
    ESP_LOGI(TAG, "Restarting in safe mode");
    this->set_safe_mode_pending(true);
    App.safe_reboot();
-@@ -181,6 +512,12 @@ void SafeModeComponent::restart_in_safe_mode() {
+@@ -181,6 +516,12 @@ void SafeModeComponent::restart_in_safe_mode() {
  
  bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t enable_time, uint32_t boot_is_good_after,
                                                 bool in_flash) {
@@ -703,7 +725,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
    this->safe_mode_start_time_ = millis();
    this->safe_mode_enable_time_ = enable_time;
    this->safe_mode_boot_is_good_after_ = boot_is_good_after;
-@@ -190,9 +527,15 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
+@@ -190,9 +531,15 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
  #if defined(USE_ESP32) && defined(USE_OTA_ROLLBACK)
    // Check partition state to detect if bootloader supports rollback
    const esp_partition_t *running_part = esp_ota_get_running_partition();
@@ -720,7 +742,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
  #endif
  
    uint32_t rtc_val = this->read_rtc_();
-@@ -200,6 +543,49 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
+@@ -200,6 +547,49 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
  
    bool is_manual = rtc_val == SafeModeComponent::ENTER_SAFE_MODE_MAGIC;
  
@@ -770,7 +792,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
    if (is_manual) {
      ESP_LOGI(TAG, "Manual mode");
    } else {
-@@ -244,14 +630,18 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
+@@ -244,14 +634,18 @@ bool SafeModeComponent::should_enter_safe_mode(uint8_t num_attempts, uint32_t en
  #ifdef USE_PREFERENCE_SLOT_SEARCH
    rtc_pref_set_safe_mode(true);
  #endif
@@ -789,7 +811,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
  
    ESP_LOGW(TAG, "SAFE MODE IS ACTIVE");
  
-@@ -291,6 +681,9 @@ void SafeModeComponent::clean_rtc() {
+@@ -291,6 +685,9 @@ void SafeModeComponent::clean_rtc() {
  }
  
  void SafeModeComponent::on_safe_shutdown() {
@@ -800,7 +822,7 @@ index 336bf2a53442cf16cdfbc5b72b717f297e4fb3a5..1da5cb188bacdf7c29cd46a6f13a92ad
      this->clean_rtc();
  #if defined(USE_OTA_ROLLBACK) && defined(USE_SAFE_MODE_BOOT_IS_GOOD_ON_SHUTDOWN)
 diff --git a/esphome/components/safe_mode/safe_mode.h b/esphome/components/safe_mode/safe_mode.h
-index 6c020df9b727fd68bbb47680995ca20f16641d51..69ebdedeec237974cccfd6c1a0840154c7cf8646 100644
+index 6c020df9b727fd68bbb47680995ca20f16641d51..8cc0242cb75aeecadd642a00c072083c77602a75 100644
 --- a/esphome/components/safe_mode/safe_mode.h
 +++ b/esphome/components/safe_mode/safe_mode.h
 @@ -8,14 +8,35 @@
@@ -848,7 +870,7 @@ index 6c020df9b727fd68bbb47680995ca20f16641d51..69ebdedeec237974cccfd6c1a0840154
  
    void dump_config() override;
    float get_setup_priority() const override;
-@@ -42,9 +64,67 @@ class SafeModeComponent final : public Component {
+@@ -42,9 +64,68 @@ class SafeModeComponent final : public Component {
    template<typename F> void add_on_safe_mode_callback(F &&callback) {
      this->safe_mode_callback_.add(std::forward<F>(callback));
    }
@@ -862,6 +884,7 @@ index 6c020df9b727fd68bbb47680995ca20f16641d51..69ebdedeec237974cccfd6c1a0840154
 +  void go_normal();
 +  void enter_recovery();
 +  uint8_t get_level() const { return global_safe_level; }
++  bool is_active() const { return global_safe_mode_active; }
 +  uint8_t get_target_level() const { return this->target_level_; }
 +  bool is_safe_ready() const { return global_safe_level < LEVEL_NORMAL && !this->stopping_; }
 +  const char *get_refusal() const { return this->refusal_ != nullptr ? this->refusal_ : ""; }
@@ -916,7 +939,7 @@ index 6c020df9b727fd68bbb47680995ca20f16641d51..69ebdedeec237974cccfd6c1a0840154
    void write_rtc_(uint32_t val);
    uint32_t read_rtc_();
  #ifdef USE_OTA_ROLLBACK
-@@ -69,6 +149,7 @@ class SafeModeComponent final : public Component {
+@@ -69,6 +150,7 @@ class SafeModeComponent final : public Component {
    ESPPreferenceObject rtc_;
  #ifdef USE_SAFE_MODE_CALLBACK
    StaticCallbackManager<ESPHOME_SAFE_MODE_CALLBACK_COUNT, void()> safe_mode_callback_;

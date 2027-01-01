@@ -30,7 +30,7 @@ index 38deb50a131953134af1c2c2d4e5499a8b6a147c..21dae121090c274bea3152d0df093838
  
      table =_schema_table()
 diff --git a/esphome/components/mtproto/mtproto.cpp b/esphome/components/mtproto/mtproto.cpp
-index fd10b8217636f35f2d89159c83efd3f4299dd881..15d6909429e2123e95e4b7dedfb8da6750a51a39 100644
+index 69c35d08a1cdf26ec22f23a35bfab2f712a948a3..4112044d6f3b5f332690a5f26fb8994349591e79 100644
 --- a/esphome/components/mtproto/mtproto.cpp
 +++ b/esphome/components/mtproto/mtproto.cpp
 @@ -2,6 +2,8 @@
@@ -141,7 +141,7 @@ index fd10b8217636f35f2d89159c83efd3f4299dd881..15d6909429e2123e95e4b7dedfb8da67
  namespace {
  
  static constexpr uint32_t SESSION_VERSION = 1;
-@@ -275,6 +369,8 @@ void Mtproto::setup() {
+@@ -277,6 +371,8 @@ void Mtproto::setup() {
      this->mark_failed();
      return;
    }
@@ -151,7 +151,7 @@ index fd10b8217636f35f2d89159c83efd3f4299dd881..15d6909429e2123e95e4b7dedfb8da67
    this->set_state_(this->api_id_ == 0 ? State::NO_API : State::CONNECTING);
    this->disable_loop();
 diff --git a/esphome/components/mtproto/mtproto.h b/esphome/components/mtproto/mtproto.h
-index 9b5e25cfd02b6f45285a47f2b0dddc7b747a7b4f..c768a7f82a3eddd2a013b8f030be0f5b8d664296 100644
+index 24d20d09711bd35da89890c0c7c646c0a3e1d13c..b8ef2c050663bdb5429cb815fa390fa912699d64 100644
 --- a/esphome/components/mtproto/mtproto.h
 +++ b/esphome/components/mtproto/mtproto.h
 @@ -167,8 +167,10 @@ class Mtproto final : public Component

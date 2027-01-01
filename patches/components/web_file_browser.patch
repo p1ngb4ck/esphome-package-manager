@@ -1,8 +1,8 @@
 diff --git a/esphome/components/web_file_browser/file_explorer.cpp b/esphome/components/web_file_browser/file_explorer.cpp
-index e4f2291c618c132020384985bfa46df12e4a013f..c4a438e03b64ccb552e9a3f984b122e069665317 100644
+index 137205c1b303457c6d7957a839cafa5720e7b1e4..9fcd92b5b01c334d2c6b7e6701a77b883ca4e979 100644
 --- a/esphome/components/web_file_browser/file_explorer.cpp
 +++ b/esphome/components/web_file_browser/file_explorer.cpp
-@@ -76,6 +76,44 @@ void FileExplorerAssets::loop() {
+@@ -71,6 +71,44 @@ void FileExplorerAssets::loop() {
    this->finish_if_complete_();
  }
  
@@ -47,7 +47,7 @@ index e4f2291c618c132020384985bfa46df12e4a013f..c4a438e03b64ccb552e9a3f984b122e0
  bool FileExplorerAssets::load_from_flash_(Asset &asset) {
    RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
    uint8_t *buf = allocator.allocate(asset.flash_len);
-@@ -207,7 +245,9 @@ void FileExplorerAssets::abandon_load_(const char *reason, storage::StorageError
+@@ -211,7 +249,9 @@ void FileExplorerAssets::abandon_load_(const char *reason, storage::StorageError
    }
    if (this->stream_open_) {
      // Release the pool slot even after a failed chunk, as end_read()'s contract demands.
@@ -59,10 +59,10 @@ index e4f2291c618c132020384985bfa46df12e4a013f..c4a438e03b64ccb552e9a3f984b122e0
    }
    if (this->pending_buf_ != nullptr) {
 diff --git a/esphome/components/web_file_browser/file_explorer.h b/esphome/components/web_file_browser/file_explorer.h
-index aae21da74e979df8e562b322f922e9705ecd4d01..adbbb5bb5b01c90117e6b06dc5b9fa677a06a906 100644
+index 668e504671a4aacc709183a2c10f4acc31ef1819..e2b3148f7a82fbc3b47ff5f3a4762382f7663091 100644
 --- a/esphome/components/web_file_browser/file_explorer.h
 +++ b/esphome/components/web_file_browser/file_explorer.h
-@@ -52,6 +52,8 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
+@@ -53,6 +53,8 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
  
    void setup() override;
    void loop() override;
@@ -71,7 +71,7 @@ index aae21da74e979df8e562b322f922e9705ecd4d01..adbbb5bb5b01c90117e6b06dc5b9fa67
    float get_setup_priority() const override { return setup_priority::LATE; }
    void dump_config() override;
    void set_file_api(web_file_api::WebServerFileApi *api) { this->file_api_ = api; }
-@@ -105,11 +107,13 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
+@@ -102,11 +104,13 @@ class FileExplorerAssets : public Component, public web_file_api::WebAssetSource
    void abandon_load_(const char *reason, storage::StorageError err);
  #endif
  

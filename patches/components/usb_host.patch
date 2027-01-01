@@ -1,5 +1,5 @@
 diff --git a/esphome/components/usb_host/__init__.py b/esphome/components/usb_host/__init__.py
-index fbb2c08852ffba609c63a4b98485eab96be1d52e..e809d4b89415889124e2cc0acc42c3a05f595741 100644
+index 8da1ebc34db2ba9a140797c6b25b696c3e2ee553..0b6b977349b3de90607bfc09a0f2139e5603023f 100644
 --- a/esphome/components/usb_host/__init__.py
 +++ b/esphome/components/usb_host/__init__.py
 @@ -193,11 +193,16 @@ def note_usb_whitelist_used() -> None:

@@ -1,8 +1,8 @@
 diff --git a/esphome/components/preferences/__init__.py b/esphome/components/preferences/__init__.py
-index 0fa647667d729df0b4ef2efb49f3549b99863b03..4c76fdb09b817d3d018d8d2c78d46bf376f651ae 100644
+index f368c1443c01c8ec41e46fe2974e69bbbade4559..7e64acb7b6a77d3630142126ca266f458bfa048a 100644
 --- a/esphome/components/preferences/__init__.py
 +++ b/esphome/components/preferences/__init__.py
-@@ -552,7 +552,11 @@ async def _add_settings_entry_points() -> None:
+@@ -556,7 +556,11 @@ async def _add_settings_entry_points() -> None:
          )
      )
      if data.initial_settings:
@@ -15,12 +15,24 @@ index 0fa647667d729df0b4ef2efb49f3549b99863b03..4c76fdb09b817d3d018d8d2c78d46bf3
  
  
  async def _build_preferences_action(
+diff --git a/esphome/components/preferences/automation.h b/esphome/components/preferences/automation.h
+index ee8a2634a82f5cfc37c982602c1f669e4768369d..ce079153384484eb7ecff816145b031c9dc51b65 100644
+--- a/esphome/components/preferences/automation.h
++++ b/esphome/components/preferences/automation.h
+@@ -36,6 +36,7 @@ using namespace esphome::storage;  // NOLINT(google-build-using-namespace)
+ // device", which only the device itself knows.
+ template<typename... Ts> class PreferencesJobAction : public Action<Ts...> {
+  public:
++  PreferencesJobAction() { preferences_job_owner(this); }
+   TEMPLATABLE_VALUE(std::string, path)
+   TEMPLATABLE_VALUE(std::string, format)
+   Trigger<std::string> *get_done_trigger() { return &this->done_trigger_; }
 diff --git a/esphome/components/preferences/commands.cpp b/esphome/components/preferences/commands.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..eab246458c125b41d14ecb75567dcaa8a31cd4dc
+index 0000000000000000000000000000000000000000..cbc13a9f91e1998807fb88f4f275dff9ad1fc9a1
 --- /dev/null
 +++ b/esphome/components/preferences/commands.cpp
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,139 @@
 +#include "preferences_backup.h"
 +
 +#if defined(USE_PREFERENCES_COMMANDS) && defined(USE_PREFERENCES_BACKUP) && defined(USE_ESP32)
@@ -144,14 +156,9 @@ index 0000000000000000000000000000000000000000..eab246458c125b41d14ecb75567dcaa8
 +    const bool reboot = flag.is<const char *>() ? (std::strcmp(flag.as<const char *>(), "true") == 0 ||
 +                                                   std::strcmp(flag.as<const char *>(), "1") == 0)
 +                                                : flag.as<bool>();
-+    if (content[0] != '\0') {
-+      if (!settings_import_text(content, strlen(content), format, problem, reboot))
-+        return false;
-+      s_reboot = reboot;
-+      answer(call_id, true, "");
-+      return true;
-+    }
-+    if (!settings_import_start(path, format, &answer, call_id, problem, reboot))
++    if (!(content[0] != '\0'
++              ? settings_import_text(content, strlen(content), format, &answer, call_id, problem, reboot)
++              : settings_import_start(path, format, &answer, call_id, problem, reboot)))
 +      return false;
 +    s_reboot = reboot;
 +    return true;
@@ -305,10 +312,10 @@ index a68dc2fa5cca4d8159cd9072c84ee6a7ee9ca642..db316b0531184e937fc415b8f580f447
                             const void *owner = nullptr);
  const char *nvs_slots_clear(NvsSlots *slots, void *slot, NvsSlotsDone &&done, const void *owner = nullptr);
 diff --git a/esphome/components/preferences/preferences_backup.cpp b/esphome/components/preferences/preferences_backup.cpp
-index 9bf5c8994b099b9e5aa4ebfc667525a224cc1011..6d1e25f97a0f250809f61e37d9d78b58ace78f6b 100644
+index baa63693a0acd5d39a2c959f0db16fd15bbec564..61e81c9e87c24526c45369a2044ab4f018d105ca 100644
 --- a/esphome/components/preferences/preferences_backup.cpp
 +++ b/esphome/components/preferences/preferences_backup.cpp
-@@ -1258,6 +1258,17 @@ static constexpr size_t SECTION_NAME_MAX = 96;
+@@ -1282,6 +1282,17 @@ static constexpr size_t SECTION_NAME_MAX = 96;
  static const SettingsSection *s_sections[MAX_SECTIONS];
  static uint8_t s_section_count = 0;
  
@@ -326,7 +333,7 @@ index 9bf5c8994b099b9e5aa4ebfc667525a224cc1011..6d1e25f97a0f250809f61e37d9d78b58
  void register_settings_section(const SettingsSection *section) {
    if (section == nullptr || section->name == nullptr)
      return;
-@@ -1270,6 +1281,7 @@ void register_settings_section(const SettingsSection *section) {
+@@ -1294,6 +1305,7 @@ void register_settings_section(const SettingsSection *section) {
      return;
    }
    s_sections[s_section_count++] = section;
@@ -334,11 +341,75 @@ index 9bf5c8994b099b9e5aa4ebfc667525a224cc1011..6d1e25f97a0f250809f61e37d9d78b58
  }
  
  static const SettingsSection *find_section(const char *text, size_t len, char boundary, uint8_t *index) {
+@@ -2120,6 +2132,7 @@ struct FileJob {
+   bool exporting;
+   bool restart;
+   bool reboot;
++  bool dropped;
+   std::string text;
+   FileStat stat;
+   char rel[STORAGE_PATH_MAX];
+@@ -2269,6 +2282,10 @@ static void job_import() {
+   FileJob *job = s_job;
+   if (job == nullptr)
+     return;
++  if (job->dropped) {
++    job_finish(false, "its package was stopped");
++    return;
++  }
+   global_preferences->sync();
+   sweep_app_entities();
+   if (preferences::get_backup_store() == nullptr) {
+@@ -2569,6 +2586,10 @@ static FileJob *export_running(StorageError e) {
+   FileJob *job = s_job;
+   if (job == nullptr)
+     return nullptr;
++  if (job->dropped) {
++    job_finish(false, "its package was stopped");
++    return nullptr;
++  }
+   if (e != StorageError::STORAGE_ERROR_OK) {
+     ESP_LOGE(TAG, "Reading the preferences failed (%s)", error_to_string(e));
+     job_finish(false, error_to_string(e));
+@@ -2681,6 +2702,16 @@ bool settings_export_start(const char *path, const char *format, SettingsDone do
+   return export_begin(job, problem);
+ }
+ 
++static void job_owner_gone(void *, void *owner, void *) {
++  if (s_job == nullptr || s_job->owner != owner)
++    return;
++  s_job->owner = nullptr;
++  s_job->owner_done = nullptr;
++  s_job->dropped = true;
++}
++
++void preferences_job_owner(void *owner) { note_registration(&job_owner_gone, nullptr, owner, nullptr); }
++
+ static void job_own(FileJob *job, bool reboot, PreferencesJobDone done, void *owner) {
+   job->restart = reboot;
+   job->reboot = reboot;
+@@ -2788,6 +2819,8 @@ bool preferences_import_raw_start(RawStorage *device, uint64_t address, uint64_t
+ 
+ #else
+ 
++void preferences_job_owner(void *) {}
++
+ bool preferences_export_start(const char *, const char *, const PreferencesScope &, PreferencesJobDone, void *) {
+   return false;
+ }
 diff --git a/esphome/components/preferences/preferences_backup.h b/esphome/components/preferences/preferences_backup.h
-index ca7fee7ef7316e1fc70081b380eb551974eacf80..f720077034a12f11be3b697b6cda6293c1eded34 100644
+index eef21872a96488e8e690bbc68a7c43ce1599b10d..dc8f70501e8f1202e946307a5a880dcf8d3409fa 100644
 --- a/esphome/components/preferences/preferences_backup.h
 +++ b/esphome/components/preferences/preferences_backup.h
-@@ -161,6 +161,10 @@ void settings_restart_cancel();
+@@ -59,6 +59,7 @@ struct PreferencesScope {
+ };
+ 
+ using PreferencesJobDone = void (*)(void *owner, bool success);
++void preferences_job_owner(void *owner);
+ bool preferences_export_start(const char *path, const char *format, const PreferencesScope &scope,
+                               PreferencesJobDone done, void *owner);
+ bool preferences_import_start(const char *path, const char *format, bool reboot, const PreferencesScope &scope,
+@@ -162,6 +163,10 @@ void settings_restart_cancel();
  extern const PrefSelection SETTINGS_SELECTION[];
  #endif
  
@@ -350,7 +421,7 @@ index ca7fee7ef7316e1fc70081b380eb551974eacf80..f720077034a12f11be3b697b6cda6293
  void setup_initial_settings();
  void initial_settings_job_idle();
 diff --git a/esphome/components/preferences/preferences_store.cpp b/esphome/components/preferences/preferences_store.cpp
-index f890720659741f5ba79ccc39fc8707910a53b43b..e6263f7afb31bfa87e3bdd242f40d07e131f8904 100644
+index 60da2478f02628a8139c9f1d3b2fe75b829b11c9..b2f263f9120b2bc647ddecc56e436b119a77a6fc 100644
 --- a/esphome/components/preferences/preferences_store.cpp
 +++ b/esphome/components/preferences/preferences_store.cpp
 @@ -8,6 +8,7 @@
@@ -361,7 +432,7 @@ index f890720659741f5ba79ccc39fc8707910a53b43b..e6263f7afb31bfa87e3bdd242f40d07e
  #endif
  
  namespace esphome::preferences {
-@@ -48,6 +49,14 @@ storage::KeyValueStorage *get_backup_store() {
+@@ -53,6 +54,14 @@ const char *backup_store_namespace() {
  bool backup_store_ready() { return s_external == nullptr || s_external->is_initialized(); }
  
  #ifdef USE_ESP32_PREFERENCES_STORAGE
@@ -377,10 +448,10 @@ index f890720659741f5ba79ccc39fc8707910a53b43b..e6263f7afb31bfa87e3bdd242f40d07e
    auto *external = static_cast<binary_storage::NVSStore *>(s_external);
    if (external != nullptr && external->is_initialized() && external->get_partition_label() != nullptr)
 diff --git a/esphome/components/preferences/preferences_store.h b/esphome/components/preferences/preferences_store.h
-index bbb7c7f9fffe28d76ff877a5d1694c59ec63b3ed..c4ced70665dcc676c9327ca36461792d6884ddec 100644
+index b354a42a094bb4c48bcddd83d9e132263a286393..399676cb979f50a67268e26b590fe239bac19aaa 100644
 --- a/esphome/components/preferences/preferences_store.h
 +++ b/esphome/components/preferences/preferences_store.h
-@@ -24,6 +24,7 @@ storage::KeyValueStorage *get_backup_store();
+@@ -25,6 +25,7 @@ const char *backup_store_namespace();
  bool backup_store_ready();
  
  #ifdef USE_ESP32_PREFERENCES_STORAGE

@@ -46,7 +46,7 @@ index e7afdb4a7afa164c2fa780c21c64a8ab2497b31f..cf302daed59be977008728dd6f104c75
          if config[CONF_BLUEDROID] and not _splits_with_esp32_ble(full):
              raise cv.Invalid(
 diff --git a/esphome/components/usb_bluetooth/usb_bluetooth.cpp b/esphome/components/usb_bluetooth/usb_bluetooth.cpp
-index 793bb3c4a917c2e3271108b7e749ccb0e3fff7d7..3c7eef72796b4b120cb093b913320cabc66bf53e 100644
+index 8ed063243acdfbeed90cd96bfbe6705ef7553201..150b11a76dd449aec8118dea441712b8a5c34017 100644
 --- a/esphome/components/usb_bluetooth/usb_bluetooth.cpp
 +++ b/esphome/components/usb_bluetooth/usb_bluetooth.cpp
 @@ -235,6 +235,14 @@ void USBBluetooth::on_disconnected() {

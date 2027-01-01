@@ -91,7 +91,7 @@ index 058d4e2e2391adabab3642054dada753681f41ab..f88c2949b79ba9fc19ef7a8d518405f1
 +
 +FILTER_SOURCE_FILES = _filter_source_files
 diff --git a/esphome/components/esp32_ble/ble.cpp b/esphome/components/esp32_ble/ble.cpp
-index 9c2bad2ca5ed9634307337aeff2e8fbc389644c8..65eee4f118b52f526c0096cfd8eb8e231c1d0b93 100644
+index 9b196a7017858ea56061df0d42d5a4b7e78504e5..bb7b36b82766eae62174db41c246dfa751f2ecd8 100644
 --- a/esphome/components/esp32_ble/ble.cpp
 +++ b/esphome/components/esp32_ble/ble.cpp
 @@ -39,6 +39,9 @@ extern "C" {
@@ -218,7 +218,7 @@ index 66fd9d2997cc3b02980373e290858734896ce043..9142f6fdea25843eb868f30a90c46321
    esp_bd_addr_t conn_param_failed_bdas_[USE_ESP32_BLE_MAX_CONNECTIONS]{};
  #ifdef USE_ESP32_BLE_ADVERTISING
 diff --git a/esphome/components/esp32_ble/bt_override.py b/esphome/components/esp32_ble/bt_override.py
-index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552c412104c 100644
+index b3702ab4f6019f1b907864d1eca2953fd533a6b0..c4cfccb84784acaba1060f867627b3f81d6efad9 100644
 --- a/esphome/components/esp32_ble/bt_override.py
 +++ b/esphome/components/esp32_ble/bt_override.py
 @@ -2,6 +2,7 @@ from __future__ import annotations
@@ -229,7 +229,7 @@ index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552
  import shutil
  from typing import NamedTuple
  
-@@ -30,20 +31,31 @@ _STORE_PATCHED = (
+@@ -29,20 +30,31 @@ _STORE_PATCHED = (
  _STORE_CMAKE = "common/CMakeLists.txt"
  _STORE_ANCHOR = '"${CMAKE_CURRENT_LIST_DIR}/osi/config.c"'
  
@@ -261,7 +261,7 @@ index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552
      ),
      "gattc_queue": Fix(
          (
-@@ -53,25 +65,47 @@ FIXES: dict[str, Fix] = {
+@@ -52,25 +64,47 @@ FIXES: dict[str, Fix] = {
              "GATTC_ExecuteWrite",
          ),
          "bluedroid_gattc_queue.c",
@@ -310,7 +310,7 @@ index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552
  
  
  def request() -> None:
-@@ -81,6 +115,27 @@ def request() -> None:
+@@ -80,6 +114,27 @@ def request() -> None:
      add_idf_component(name="bt", override_path=_sync())
  
  
@@ -338,7 +338,7 @@ index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552
  def _apply_store(dest: Path, idf_ver: str) -> None:
      for rel in _STORE_PATCHED:
          target = dest / rel
-@@ -115,13 +170,54 @@ def _apply_store(dest: Path, idf_ver: str) -> None:
+@@ -114,14 +169,55 @@ def _apply_store(dest: Path, idf_ver: str) -> None:
          )
  
  
@@ -380,7 +380,8 @@ index f01351f46ec94ad17977ab49df0202786b95feaf..0274739ab9e90764c2715c0436826552
 +
 +
  def _sync() -> str:
-     from esphome.espidf.framework import _get_framework_path, check_esp_idf_install
+     from esphome.espidf.framework import _get_framework_path
+     from esphome.espidf.toolchain import _get_esphome_esp_idf_paths
  
 +    fixes = _wanted_fixes()
      store = _store_wanted()

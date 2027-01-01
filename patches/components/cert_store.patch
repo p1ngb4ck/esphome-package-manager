@@ -28,7 +28,7 @@ index e5e478424a9dcc7057c7897bfa9a0e31a46d3bc3..16266c922b2b57160512cf915beaa7a4
      request_storage_worker()
      cg.add_define("USE_CERT_STORE")
 diff --git a/esphome/components/cert_store/cert_store.cpp b/esphome/components/cert_store/cert_store.cpp
-index dbdc8ba0c18c6632a173ab064de94fa718df4a3d..c82e9834ce211364ed9301764cfed4d1a308ab54 100644
+index 14099e10e3cdc77eef7f205e55e74d1057f6347f..02f4b3f6338fabada4763b45b3c2e740955801af 100644
 --- a/esphome/components/cert_store/cert_store.cpp
 +++ b/esphome/components/cert_store/cert_store.cpp
 @@ -3,6 +3,10 @@
@@ -178,7 +178,7 @@ index dbdc8ba0c18c6632a173ab064de94fa718df4a3d..c82e9834ce211364ed9301764cfed4d1
  void CertStore::dump_config() {
    ESP_LOGCONFIG(TAG, "Cert store:\n  Store: %s\n  Directory: %s", YESNO(this->nvs_ready_()),
 diff --git a/esphome/components/cert_store/cert_store.h b/esphome/components/cert_store/cert_store.h
-index 3b9cfd9b2b9febbbf2387de54abc52ac430f4bc7..4b654fad808ff2832968000096aebc117a867bf9 100644
+index bf110ab417c958bdbf5aafc18e47e2451d5e58e7..a48bf1de5a6cfe25eb9a72e6ceb82891526bf4e5 100644
 --- a/esphome/components/cert_store/cert_store.h
 +++ b/esphome/components/cert_store/cert_store.h
 @@ -71,6 +71,7 @@ class CertStore : public Component {
@@ -189,7 +189,7 @@ index 3b9cfd9b2b9febbbf2387de54abc52ac430f4bc7..4b654fad808ff2832968000096aebc11
    void dump_config() override;
    float get_setup_priority() const override { return setup_priority::LATE; }
  
-@@ -223,7 +224,22 @@ class CertStore : public Component {
+@@ -224,7 +225,22 @@ class CertStore : public Component {
  
  extern CertStore *global_cert_store;
  
@@ -213,7 +213,7 @@ index 3b9cfd9b2b9febbbf2387de54abc52ac430f4bc7..4b654fad808ff2832968000096aebc11
   public:
    using TextFn = const char *(*) ();
    TEMPLATABLE_VALUE(std::string, current)
-@@ -241,7 +257,9 @@ template<typename... Ts> class ListAction : public Action<Ts...>, public Parente
+@@ -242,7 +258,9 @@ template<typename... Ts> class ListAction : public Action<Ts...>, public Parente
      }
      std::string current = this->current_.value_or(x..., std::string());
      const int offset = std::max(0, this->offset_.value_or(x..., 0));
@@ -223,7 +223,7 @@ index 3b9cfd9b2b9febbbf2387de54abc52ac430f4bc7..4b654fad808ff2832968000096aebc11
        if (err != storage::StorageError::STORAGE_ERROR_OK) {
          this->error_trigger_.trigger(std::string(storage::error_to_string(err)));
          this->list_trigger_.trigger(this->options_(std::string(), 0), 0, 0);
-@@ -321,7 +339,7 @@ template<typename... Ts> class ChoiceAction : public Action<Ts...> {
+@@ -322,7 +340,7 @@ template<typename... Ts> class ChoiceAction : public Action<Ts...> {
    Trigger<> add_trigger_;
  };
  
@@ -232,7 +232,7 @@ index 3b9cfd9b2b9febbbf2387de54abc52ac430f4bc7..4b654fad808ff2832968000096aebc11
   public:
    TEMPLATABLE_VALUE(std::string, name)
    TEMPLATABLE_VALUE(std::string, certificate)
-@@ -343,8 +361,10 @@ template<typename... Ts> class ImportAction : public Action<Ts...>, public Paren
+@@ -344,8 +362,10 @@ template<typename... Ts> class ImportAction : public Action<Ts...>, public Paren
        return;
      }
      this->start_trigger_.trigger();

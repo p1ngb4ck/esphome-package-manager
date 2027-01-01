@@ -217,11 +217,11 @@ index ff5f3efd7b1866b4972504ffe0a8cf4c63f802d7..e237c0182f066b97edf949912c87bc6e
  bool is_active() {
    bool up = esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED;
 diff --git a/esphome/components/bt_host/persistence.cpp b/esphome/components/bt_host/persistence.cpp
-index 9f0d6944c4df25ab3863c8cf9ddcca6c32b1437b..7faa0d8b05576bc2c6f94fea0cec24b4541af1d7 100644
+index e170dbf30796795b7876f5c490f6cce388dbb8b8..e9bb92ca0fd75a8790f834edb34548232e14556b 100644
 --- a/esphome/components/bt_host/persistence.cpp
 +++ b/esphome/components/bt_host/persistence.cpp
-@@ -353,6 +353,24 @@ void BtPersistence::on_shutdown() {
-     this->saved_gen_ = this->write_gen_;
+@@ -358,6 +358,24 @@ void BtPersistence::write_failed_(StorageError err, bool close) {
+   this->changed_ms_ = millis();
  }
  
 +bool BtPersistence::teardown() {
@@ -246,13 +246,13 @@ index 9f0d6944c4df25ab3863c8cf9ddcca6c32b1437b..7faa0d8b05576bc2c6f94fea0cec24b4
  
  void BtPersistence::change_path(const std::string &path) {
 diff --git a/esphome/components/bt_host/persistence.h b/esphome/components/bt_host/persistence.h
-index fd59cb8676e11f5a67e885e1825b108d02ee2c23..c69829a6c37f90effc74228a84d4b89df3fab009 100644
+index 214f4025c362c7a2969297bcdbe8b950e517f000..08e4c20fdd67f06a5802a1569b995d53186d2d1f 100644
 --- a/esphome/components/bt_host/persistence.h
 +++ b/esphome/components/bt_host/persistence.h
-@@ -30,6 +30,7 @@ class BtPersistence : public Component {
+@@ -29,6 +29,7 @@ class BtPersistence : public Component {
+   void setup() override;
    void loop() override;
    void dump_config() override;
-   void on_shutdown() override;
 +  bool teardown() override;
    float get_setup_priority() const override { return setup_priority::DATA - 1.0f; }
  

@@ -1,5 +1,5 @@
 diff --git a/esphome/components/esp32_hosted/__init__.py b/esphome/components/esp32_hosted/__init__.py
-index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b786023510b 100644
+index fe837c42101f4ddf81c7cca96a98673d333c95f9..f511898c1900fa9e3c2c64b2a3fac265220aa711 100644
 --- a/esphome/components/esp32_hosted/__init__.py
 +++ b/esphome/components/esp32_hosted/__init__.py
 @@ -7,6 +7,7 @@ from esphome import pins
@@ -72,7 +72,7 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
  def get_coprocessor_variant() -> str | None:
      """The co-processor's variant (``esp32.VARIANT_*``), known from final validation on."""
      return _get_data().variant
-@@ -288,6 +327,10 @@ CONFIG_SCHEMA = cv.typed_schema(
+@@ -290,6 +329,10 @@ CONFIG_SCHEMA = cv.typed_schema(
  )
  
  
@@ -83,7 +83,7 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
  ESP32C5_PARTITION_TABLE_URL = "https://github.com/esphome/esp-hosted-firmware/issues/34"
  
  
-@@ -317,6 +360,7 @@ def _final_validate(config: ConfigType) -> None:
+@@ -319,6 +362,7 @@ def _final_validate(config: ConfigType) -> None:
          )
      _warn_esp32c5_update(config)
      _get_data().variant = config.get(CONF_VARIANT)
@@ -91,7 +91,7 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
  
  
  FINAL_VALIDATE_SCHEMA = _final_validate
-@@ -356,13 +400,16 @@ def _configure_sdio(config: ConfigType) -> None:
+@@ -358,13 +402,16 @@ def _configure_sdio(config: ConfigType) -> None:
          "CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ",
          int(config[CONF_SDIO_FREQUENCY] // 1000),
      )
@@ -109,7 +109,7 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
      import io
      import shutil
      import zipfile
-@@ -373,7 +420,7 @@ def _sync_esp_hosted_override(spi_runtime: bool) -> str:
+@@ -375,7 +422,7 @@ def _sync_esp_hosted_override(spi_runtime: bool) -> str:
  
      dest = Path(CORE.build_path) / "components-src" / "espressif__esp_hosted"
      marker = dest / ".esphome_esp_hosted_patch"
@@ -118,7 +118,7 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
      if marker.is_file() and marker.read_text() == stamp:
          return str(dest)
      archive = download_content(patch.ESP_HOSTED_URL, compute_local_file_path(DOMAIN, patch.ESP_HOSTED_URL))
-@@ -477,11 +524,20 @@ def _transport_setters(var: cg.MockObj, config: ConfigType) -> None:
+@@ -480,11 +527,20 @@ def _transport_setters(var: cg.MockObj, config: ConfigType) -> None:
      cg.add(var.set_frequency(config[CONF_FREQUENCY]))
  
  
@@ -139,7 +139,7 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
      esp32.add_idf_sdkconfig_option("CONFIG_ESP_HOSTED_AUTO_CALL_INIT_BEFORE_APP_MAIN", False)
      # The board choice defaults to an Espressif dev board, which locks every
      # pin's Kconfig range to that board and silently drops other values
-@@ -537,10 +593,12 @@ async def to_code(config: ConfigType) -> None:
+@@ -540,10 +596,12 @@ async def to_code(config: ConfigType) -> None:
      esp32.add_idf_component(name="espressif/wifi_remote_over_eppp", ref="0.3.3")
      esp32.add_idf_component(name="espressif/eppp_link", ref="1.1.6")
      spi_runtime = config[CONF_TYPE] == "sdio" and config[CONF_SPI_RUNTIME]
@@ -154,10 +154,10 @@ index 276937fded2b3caf542f3d8ade7a5f244024d820..0d9247e263d8fd90151d4f22e6995b78
      else:
          esp32.add_idf_component(name="espressif/esp_hosted", ref="3.1.0")
 diff --git a/esphome/components/esp32_hosted/esp32_hosted.cpp b/esphome/components/esp32_hosted/esp32_hosted.cpp
-index c9ae6277693e35fcf3155db5dd35ad3289ca6200..21f14b9745bdd9f315515e08f7e054bd6a08a7e4 100644
+index 68d1dfaf61c4b2d4cf6f8a03d746c2045b5d55ce..0b94968cf6302dc2a5f54013b65c28e02867ad47 100644
 --- a/esphome/components/esp32_hosted/esp32_hosted.cpp
 +++ b/esphome/components/esp32_hosted/esp32_hosted.cpp
-@@ -136,6 +136,12 @@ bool Esp32Hosted::apply_transport_() {
+@@ -138,6 +138,12 @@ bool Esp32Hosted::apply_transport_() {
  }
  
  void Esp32Hosted::setup() {
@@ -170,7 +170,7 @@ index c9ae6277693e35fcf3155db5dd35ad3289ca6200..21f14b9745bdd9f315515e08f7e054bd
    if (!this->apply_transport_()) {
      this->state_ = STATE_FAILED;
      this->mark_failed();
-@@ -319,8 +325,15 @@ void Esp32Hosted::dump_config() {
+@@ -361,8 +367,15 @@ void Esp32Hosted::dump_config() {
  
  static TunnelPause s_tunnel_pause = nullptr;
  
@@ -186,7 +186,7 @@ index c9ae6277693e35fcf3155db5dd35ad3289ca6200..21f14b9745bdd9f315515e08f7e054bd
  }
  
  void tunnel_pause(bool paused) {
-@@ -331,16 +344,30 @@ void tunnel_pause(bool paused) {
+@@ -373,16 +386,30 @@ void tunnel_pause(bool paused) {
  
  static WifiPause s_wifi_pause = nullptr;
  
@@ -218,10 +218,10 @@ index c9ae6277693e35fcf3155db5dd35ad3289ca6200..21f14b9745bdd9f315515e08f7e054bd
  
  C6LogSetter get_c6_log_setter() { return s_c6_log_setter; }
 diff --git a/esphome/components/esp32_hosted/esp32_hosted.h b/esphome/components/esp32_hosted/esp32_hosted.h
-index 88e16b4e27789b7cf4b089e925f0697f56f82bd3..c16f378f03a566dc1cabe1ebd39dd9a39b80b2bd 100644
+index c908cf115290892248b8acdb285c1aee5b675d9e..93cae6d6a161c565c2d60425107f68659b136ec1 100644
 --- a/esphome/components/esp32_hosted/esp32_hosted.h
 +++ b/esphome/components/esp32_hosted/esp32_hosted.h
-@@ -120,6 +120,7 @@ WifiPause get_wifi_pause();
+@@ -137,6 +137,7 @@ WifiPause get_wifi_pause();
  using C6LogSetter = bool (*)(uint8_t level);
  void set_c6_log_setter(C6LogSetter setter);
  C6LogSetter get_c6_log_setter();
@@ -411,7 +411,7 @@ index 0000000000000000000000000000000000000000..68fa34c211909edf43be41ad6adb9cf1
 +
 +#endif
 diff --git a/esphome/components/esp32_hosted/update/__init__.py b/esphome/components/esp32_hosted/update/__init__.py
-index 81cbf8419672cbc0766d9b84cb1cdcf96f87b2c5..57acd4962980c4eeb76adf78b464a821e4792586 100644
+index 3f5703cfff056b8e7eb424091bf0e50e7858a875..b0f4d053932e7d0cd1cd221f80b5e84d37d40485 100644
 --- a/esphome/components/esp32_hosted/update/__init__.py
 +++ b/esphome/components/esp32_hosted/update/__init__.py
 @@ -9,7 +9,7 @@ import voluptuous as vol
@@ -421,9 +421,9 @@ index 81cbf8419672cbc0766d9b84cb1cdcf96f87b2c5..57acd4962980c4eeb76adf78b464a821
 -from esphome.components import esp32, network, update
 +from esphome.components import esp32, network, uart, update
  from esphome.components.const import CONF_SHA256
+ from esphome.components.time import RealTimeClock
  import esphome.config_validation as cv
- from esphome.const import (
-@@ -21,6 +21,7 @@ from esphome.const import (
+@@ -28,6 +28,7 @@ from esphome.const import (
      CONF_URL,
  )
  from esphome.core import CORE, ID, HexInt
@@ -431,9 +431,9 @@ index 81cbf8419672cbc0766d9b84cb1cdcf96f87b2c5..57acd4962980c4eeb76adf78b464a821
  from esphome.types import ConfigType
  
  _LOGGER = logging.getLogger(__name__)
-@@ -34,6 +35,14 @@ CONF_ENABLED = "enabled"
- CONF_SAFE_MODE_ID = "safe_mode_id"
- CONF_ON_PROGRESS = "on_progress"
+@@ -47,6 +48,16 @@ CONF_AUTOMATIC = "automatic"
+ CONF_ON_READ = "on_read"
+ CONF_ON_CHANGE = "on_change"
  
 +KEY_COMMAND_TARGETS = "esp32_hosted_update_command_targets"
 +
@@ -441,12 +441,14 @@ index 81cbf8419672cbc0766d9b84cb1cdcf96f87b2c5..57acd4962980c4eeb76adf78b464a821
 +async def package_triggers_to_code(var, config):
 +    for on_progress in config.get(CONF_ON_PROGRESS, []):
 +        await automation.build_automation(var.get_progress_trigger(), [(float, "x")], on_progress)
++    if on_change := config.get(CONF_ON_CHANGE):
++        await automation.build_automation(var.get_change_trigger(), [], on_change)
 +
 +
  TYPE_EMBEDDED = "embedded"
  TYPE_HTTP = "http"
  TYPE_STORAGE = "storage"
-@@ -239,10 +248,22 @@ def _validate_firmware(config: ConfigType) -> None:
+@@ -383,10 +394,22 @@ def _validate_firmware(config: ConfigType) -> None:
  FINAL_VALIDATE_SCHEMA = _validate_firmware
  
  
@@ -469,7 +471,26 @@ index 81cbf8419672cbc0766d9b84cb1cdcf96f87b2c5..57acd4962980c4eeb76adf78b464a821
          cg.add(var.set_serial_baud_rate(serial[CONF_BAUD_RATE]))
          cg.add(var.set_serial_default(serial[CONF_ENABLED]))
          cg.add_define("USE_ESP32_HOSTED_SERIAL")
-@@ -290,3 +311,14 @@ async def to_code(config: dict[str, Any]) -> None:
+@@ -394,14 +417,12 @@ async def to_code(config: dict[str, Any]) -> None:
+         safe_mode = await cg.get_variable(config[CONF_SAFE_MODE_ID])
+         cg.add(var.set_safe_mode(safe_mode))
+         cg.add_define("USE_ESP32_HOSTED_UPDATE_SAFE_MODE")
++        from esphome.components.safe_mode import request_normal_mode_callback
++
++        request_normal_mode_callback()
+     if "ota" in CORE.loaded_integrations:
+         cg.add_define("USE_ESP32_HOSTED_UPDATE_LOCK")
+-    for on_progress in config.get(CONF_ON_PROGRESS, []):
+-        await automation.build_automation(
+-            var.get_progress_trigger(), [(float, "x")], on_progress
+-        )
+-    if on_change := config.get(CONF_ON_CHANGE):
+-        await automation.build_automation(var.get_change_trigger(), [], on_change)
++    await package_triggers_to_code(var, config)
+ 
+     firmware_type = config[CONF_TYPE]
+     if firmware_type == TYPE_EMBEDDED:
+@@ -450,3 +471,14 @@ async def to_code(config: dict[str, Any]) -> None:
              cg.add_define("USE_ESP32_HOSTED_UPDATE_NETWORK_EVENT")
  
      await cg.register_component(var, config)
@@ -480,12 +501,12 @@ index 81cbf8419672cbc0766d9b84cb1cdcf96f87b2c5..57acd4962980c4eeb76adf78b464a821
 +    targets.append(
 +        (
 +            (2 if CONF_SERIAL in config else 0)
-+            + (1 if firmware_type == TYPE_STORAGE else 0),
++            + (1 if firmware_type == TYPE_STORAGE or config.get(CONF_RELEASES) else 0),
 +            var,
 +        )
 +    )
 diff --git a/esphome/components/esp32_hosted/update/c6_serial.cpp b/esphome/components/esp32_hosted/update/c6_serial.cpp
-index 4521f26ae42404ed9bc2c19c3619bbb60ab68f7d..00011ca32569c87024ea108f5e46bd212aed8fa8 100644
+index b8426536d87d13a97306b79cc19b86b48793b3be..2231b1efa3009ae044b0ea2b5c060268b7abc550 100644
 --- a/esphome/components/esp32_hosted/update/c6_serial.cpp
 +++ b/esphome/components/esp32_hosted/update/c6_serial.cpp
 @@ -10,6 +10,10 @@
@@ -499,7 +520,7 @@ index 4521f26ae42404ed9bc2c19c3619bbb60ab68f7d..00011ca32569c87024ea108f5e46bd21
  #include <driver/gpio.h>
  #include <soc/uart_pins.h>
  
-@@ -101,6 +105,17 @@ uint8_t C6Serial::ports(const char **names, uart::UARTComponent **uarts, uint8_t
+@@ -118,6 +122,17 @@ uint8_t C6Serial::ports(const char **names, uart::UARTComponent **uarts, uint8_t
      names[count] = namespaces[i];
      uarts[count++] = uart;
    }
@@ -519,10 +540,10 @@ index 4521f26ae42404ed9bc2c19c3619bbb60ab68f7d..00011ca32569c87024ea108f5e46bd21
  }
 diff --git a/esphome/components/esp32_hosted/update/commands.cpp b/esphome/components/esp32_hosted/update/commands.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7940ebd51c561e6efc2e7dfcd3779fa82b6b675
+index 0000000000000000000000000000000000000000..e056452559c094f03e4ac8bab3faec86910e660e
 --- /dev/null
 +++ b/esphome/components/esp32_hosted/update/commands.cpp
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,249 @@
 +#include "esphome/core/defines.h"
 +
 +#ifdef USE_ESP32_HOSTED_COMMANDS
@@ -692,7 +713,7 @@ index 0000000000000000000000000000000000000000..c7940ebd51c561e6efc2e7dfcd3779fa
 +#ifdef USE_ESP32_HOSTED_STORAGE_UPDATE
 +      case RUN_UPDATE_SOURCE: {
 +        const char *path = root[command->args[0]].as<const char *>();
-+        if (this->target_ == nullptr || this->target_->get_method() != UpdateMethod::STORAGE) {
++        if (this->target_ == nullptr || !this->target_->takes_storage_path()) {
 +          error = "no storage update";
 +        } else if (this->target_->is_busy()) {
 +          error = "busy";
@@ -720,6 +741,8 @@ index 0000000000000000000000000000000000000000..c7940ebd51c561e6efc2e7dfcd3779fa
 +          error = "no new version";
 +        } else {
 +          this->target_->perform(false);
++          if (!this->target_->is_busy() && !this->target_->is_waiting())
++            error = this->target_->update_info.summary.c_str();
 +        }
 +        break;
 +      case RUN_UPDATE_STATE: {
@@ -728,12 +751,15 @@ index 0000000000000000000000000000000000000000..c7940ebd51c561e6efc2e7dfcd3779fa
 +          break;
 +        }
 +        const update::UpdateInfo &info = this->target_->update_info;
++        // The minimal firmware can carry the same version text as the main one
++        const bool minimal =
++            global_esp32_hosted != nullptr && global_esp32_hosted->get_firmware() == CoprocessorFirmware::MINIMAL;
 +        char answer[192];
 +        const int written = snprintf(answer, sizeof(answer),
 +                                     "{\"installing\":%s,\"progress\":%.0f,\"current\":\"%s\",\"latest\":\"%s\"}",
 +                                     this->target_->state == update::UPDATE_STATE_INSTALLING ? "true" : "false",
-+                                     info.has_progress ? info.progress : 0.0f, info.current_version.c_str(),
-+                                     info.latest_version.c_str());
++                                     info.has_progress ? info.progress : 0.0f,
++                                     minimal ? "" : info.current_version.c_str(), info.latest_version.c_str());
 +        if (written <= 0 || static_cast<size_t>(written) >= sizeof(answer)) {
 +          error = "answer too long";
 +          break;
@@ -767,11 +793,31 @@ index 0000000000000000000000000000000000000000..c7940ebd51c561e6efc2e7dfcd3779fa
 +}
 +
 +#endif
+diff --git a/esphome/components/esp32_hosted/update/esp32_hosted_update.cpp b/esphome/components/esp32_hosted/update/esp32_hosted_update.cpp
+index e97bdabac709e019798684634d86e8ebf003024c..452f1cc90fe3e4728d615e2a929e8bb7b288992a 100644
+--- a/esphome/components/esp32_hosted/update/esp32_hosted_update.cpp
++++ b/esphome/components/esp32_hosted/update/esp32_hosted_update.cpp
+@@ -1479,6 +1479,7 @@ void Esp32HostedUpdate::update_announce_() {
+ void Esp32HostedUpdate::update_start_() {
+   this->relinked_ = false;
+   this->update_pause_();
++  App.set_reboot_locked(true);
+ #ifdef USE_ESP32_HOSTED_SERIAL
+   if (this->serial_route_ || this->load_factory_) {
+     if (this->log_on_ || this->log_task_.is_created()) {
+@@ -1896,6 +1897,7 @@ void Esp32HostedUpdate::update_task_free_() {
+ }
+ 
+ void Esp32HostedUpdate::update_resume_(bool ok) {
++  App.set_reboot_locked(false);
+   tunnel_pause(false);
+   const bool back = coprocessor_ready();
+   this->slot_known_ = this->slot_known_ || back;
 diff --git a/esphome/components/esp32_hosted/update/esp32_hosted_update.h b/esphome/components/esp32_hosted/update/esp32_hosted_update.h
-index 2bb643e0bfde5cbad5506d6a5380e592a57c4ac4..57caac9607037b4fdd234be8107aae876df9aada 100644
+index 12aa91c93af2a304f3f68c177e87a7c14c1b7cd3..e072e5e6ecf82e1334a95d8f344c7787ffc344f4 100644
 --- a/esphome/components/esp32_hosted/update/esp32_hosted_update.h
 +++ b/esphome/components/esp32_hosted/update/esp32_hosted_update.h
-@@ -253,6 +253,10 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
+@@ -384,6 +384,10 @@ class Esp32HostedUpdate final : public update::UpdateEntity,
    bool force_{false};
  };
  

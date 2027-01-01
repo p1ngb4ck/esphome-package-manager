@@ -23,6 +23,7 @@ Long form of a package:
 |---|---|---|
 | `file` | required | The YAML document of the package. |
 | `depends` | `[]` | Packages it needs; they must be other entries of `packages`. |
+| `after` | `[]` | Packages it starts after when they are installed; it needs none of them. |
 | `title` | the name made readable | Shown in the lists, 1 to 63 characters. |
 | `section` | `Apps` | `Apps`, `Emulators`, `Sensors` or `Libraries`. |
 | `required` | `false` | A required package that cannot start enters safe mode. |
@@ -45,6 +46,34 @@ Repository:
 | `package_manager.recovery_enable` / `package_manager.recovery_disable` | `name` | Sets or clears the recovery mark kept with the package. Packages do not start in a safe tier. |
 | `package_manager.remove` | `name` | Stops the package and frees its slot; refused while another package needs it. |
 | `package_manager.call` | `name`, `text`, `number` | Calls a named function ([`package_handler`](#package_handler)). |
+
+### Update of the firmware
+
+`update:` platform `package_manager`: finds a newer build in `updates.json` of the repositories and installs it: check,
+safe mode, load into PSRAM, write, restart. The corepackages and the list of the installed packages come along; the
+packages are installed again for the new build.
+
+It writes the firmware only in a build with `execute_from_psram`, `http_request_id` at `package_manager`,
+`allow_partition_access: true` at `ota: platform: esphome` or `firmware_update`, and safe mode in tiers. It checks
+daily and takes stable builds until these settings are changed.
+
+| Option | Default | Description |
+|---|---|---|
+| `package_manager_id`, `http_request_id` | the only ones | The components it uses. |
+| `time_id` | the `time:` if there is one | The clock for daily and weekly checks. |
+| `on_change` / `on_progress` / `on_error` | - | Something changed; `x` percent; the update failed. |
+
+| Action | Options | What it does |
+|---|---|---|
+| `package_manager.update_read` | `on_read` | The state, for a settings page. |
+| `package_manager.update_set` | `check` (`0` never, `1` at start, `2` daily, `3` weekly), `channel` (`0` stable, `1` beta, `2` dev), `automatic` | Settings, kept on the device. |
+| `package_manager.update_check` | - | Checks now. |
+| `package_manager.update_start` | `file` (optional) | Installs the offer, or the update file at this path. |
+| `package_manager.update_file_read` | `file`, `on_read` (`firmware_id`, `revision`, `size_kb`, `packages`, `problem`) | Reads what an update file holds; an empty `problem` = it fits. |
+
+An update file holds the firmware and the corepackages of one board in one file. It is also taken by `ota:` (ESPHome
+and web server) and `firmware_update`, and by a device with official ESPHome: there the firmware moves itself to its own
+partition table at its first start.
 
 ### Firmware id
 
@@ -89,6 +118,21 @@ Every function on each interface:
 MQTT: commands as JSON on `<prefix>/package/cmd`, results on `<prefix>/package/result`, the installed list on
 `<prefix>/package/state`. The HA actions answer with JSON. REST sits behind the web server's authentication.
 
+## `io_expander`
+
+Gives the pins of an IO expander chip to the packages: a pin option that takes any pin then accepts `<name>:<pin>`
+beside a GPIO, and a pin with one user is refused to a second one.
+
+| Option | Default | Description |
+|---|---|---|
+| `chip` | required | `xl9535`, `tca9555`, `pca9554`, `pca6416a`, `pca9505`, `pcf8574`, `pcf8575`, `mcp23008`, `mcp23016`, `mcp23017`, `mcp23s08`, `mcp23s17`, `pi4ioe5v6408`, `ch422g`, `ch423`, `sx1509`, `max6956` or `waveshare_io_ch32v003`. |
+| `expander_id` | required | The expander component of ESPHome. |
+| `name` | required | The name of its package, at most 23 characters. |
+| `levels` | - | Set at the start, in this order, separated by commas: `2:1` = pin 2 high, `~10` = wait 10 ms (at most 100), a pin alone = wired on the board, not offered. |
+
+Actions for a settings page: `package_manager.pin_hubs_read`, `package_manager.pin_hub_wiring_read`,
+`package_manager.pin_hub_wiring_save`.
+
 ## `package_handler`
 
 ```yaml
@@ -120,7 +164,7 @@ package_handler:
 | `on_safe_mode` / `on_normal_mode` | - | Automations when the mode changes. |
 
 The split into tiers needs `keep_components`, `keep_ids` or `includes`. Actions: `safe_mode.enter`, `safe_mode.leave`,
-`safe_mode.mark_successful`.
+`safe_mode.mark_successful`. Condition, only with the split: `safe_mode.is_active`.
 
 ## `firmware_update`
 
@@ -132,7 +176,9 @@ OTA platform.
 | `allow_partition_access` | `false` | Partition table and combined pre-fill images. |
 
 Plus the triggers of every OTA platform: `on_begin`, `on_progress`, `on_end`, `on_error`, `on_abort`, `on_state_change`.
-Action `firmware_update.flash` (`id`, optional `path`).
+Action `firmware_update.flash` (`id`, optional `path`). In a build that can write its own
+firmware with `update: platform: package_manager` it takes an [update file](#update-of-the-firmware); a plain app image
+is refused then.
 
 ## `esp32`
 
@@ -153,7 +199,7 @@ Under `framework: advanced:`:
 | `type` | Options |
 |---|---|
 | `embedded` | `path` or `url` (http / https), `sha256` (required) |
-| `http` | `source` (URL), `http_request_id` |
+| `http` | `source` (URL), `http_request_id`; `releases: true`: the list `coprocessor-updates.json` of the repositories, stock or Bluetooth offload ([esphome-network](https://github.com/p1ngb4ck/esphome-network/blob/main/CONFIGURATION.md#released-firmware-stock-or-bluetooth-offload)) |
 | `storage` | `source` (a storage path), `sha256` (required unless `source` is a `.json` manifest) |
 
 For every type:
@@ -168,10 +214,8 @@ For every type:
 
 | Option | Default | Description |
 |---|---|---|
-| `uart_num` | required | 1 to 4. |
-| `tx_pin`, `rx_pin`, `boot_pin` | required | GPIO pins. |
 | `baud_rate` | `460800` | 115200 to 2000000. |
-| `enabled` | `false` | Whether the serial route is on. |
+| `enabled` | `false` | Whether the serial route is on; port and boot pin are chosen on the device. |
 
 ESP32-H2 and ESP32-P4.
 

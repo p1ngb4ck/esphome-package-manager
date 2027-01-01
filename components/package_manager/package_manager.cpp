@@ -3,6 +3,7 @@
 #if defined(USE_ESP_IDF) && defined(USE_PACKAGE_MANAGER)
 
 #include "ids.h"
+#include "pin_hub.h"
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/components/storage/storage_worker.h"
@@ -26,6 +27,9 @@
 #endif
 #if defined(USE_PACKAGE_MANAGER_HTTP) && defined(USE_NETWORK)
 #include "esphome/components/network/util.h"
+#endif
+#ifdef USE_IMPROV_SERIAL
+#include "esphome/components/improv_serial/improv_serial_component.h"
 #endif
 #include <esp_attr.h>
 #include <esp_flash.h>
@@ -265,6 +269,7 @@ static void name_namespace(const char *name, char *out, size_t len) {
 }
 
 static esp_err_t settings_open(const char *ns, bool write, nvs_handle_t *handle);
+static bool settings_read_str(const char *ns, const char *key, char *out, size_t len);
 
 static constexpr uint8_t AUTO_NONE = 0;
 static constexpr uint8_t AUTO_PENDING = 1;
@@ -278,6 +283,7 @@ struct ParkedOption {
   const char *line;
   uint16_t line_len;
   uint16_t path_len;
+  bool stored;
   char key[PARKED_KEY_SIZE];
   char target[PARKED_KEY_SIZE];
   char value[SETTING_VALUE_MAX + 1];
@@ -313,8 +319,10 @@ bool safe_after_load() { return global_manager != nullptr && global_manager->saf
 bool core_ready() { return global_manager == nullptr || !global_manager->core_booting(); }
 
 void go_normal() {
-  if (global_manager != nullptr)
-    global_manager->load();
+  if (global_manager == nullptr)
+    return;
+  global_manager->tier_started();
+  global_manager->load();
 }
 
 void hold_kept() {
@@ -715,6 +723,26 @@ bool PackageManager::pin_claim(Package &pkg, const char *path, const char *value
     start_refused = true;
     return this->refuse_("%s: %s not set", pkg.name, path);
   }
+  PinHub *hub = nullptr;
+  int hub_pin = -1;
+  if (pin_hub_parse(value, &hub, &hub_pin)) {
+    const char *user = hub != nullptr ? hub->holder(hub_pin) : nullptr;
+    const bool own = user != nullptr && std::strncmp(user, pkg.name, sizeof(pkg.name)) == 0;
+    if (hub != nullptr && !hub->failed() && hub->has(hub_pin) && (user == nullptr || shared || own)) {
+      if (!own)
+        hub->claim(hub_pin, pkg.name);
+      return true;
+    }
+    if (start_refused)
+      return false;
+    start_refused = true;
+    if (user != nullptr && !shared)
+      return this->refuse_("%s: %s (%s) is in use by %s", pkg.name, value, path, user);
+    return this->refuse_("%s: %s (%s): %s", pkg.name, value, path,
+                         hub == nullptr   ? "this IO expander does not run"
+                         : hub->failed() ? "this IO expander does not answer"
+                                         : "this IO expander has no such pin");
+  }
   const int pin = pin_number(value, std::strlen(value));
   if (pin < 0)
     return true;
@@ -778,6 +806,13 @@ struct SavedDownload {
   uint8_t override_folder;
   uint8_t keep_files;
 };
+
+// Set while the coreinstall waits, before the preferences are up
+static constexpr uint8_t EARLY_FOLDER = 1;
+static constexpr uint8_t EARLY_INSTALL_DIR = 2;
+static constexpr uint8_t EARLY_DOWNLOAD = 4;
+static constexpr uint8_t EARLY_AUTO_RESTORE = 8;
+static constexpr uint8_t EARLY_PINS = 16;
 
 #ifdef USE_PREFERENCES_BACKUP
 static PackageManager *settings_owner{nullptr};
@@ -860,9 +895,28 @@ void PackageManager::setup() {
   global_commands.add_provider(this);
   this->core_list_load_();
   core_manager = this;
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  ota::set_update_file_handler(this->update_chain_get_());
+#endif
   this->core_waiting_ = true;
   this->core_marked_ = core_mark_get() && this->core_list_ != nullptr;
-  if (this->core_marked_ && std::strcmp(this->core_list_, CORE_NONE) != 0 && this->open_() && this->core_missing_()) {
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (this->update_chain_get_()->move_start()) {
+    this->core_marked_ = false;
+    this->disable_loop();
+    return;
+  }
+  const bool first_start = this->first_start_load_();
+  this->setup_load_(first_start);
+#else
+  const bool first_start = this->first_start_load_();
+#endif
+  if (first_start) {
+    core_mark_set(false);
+    this->core_marked_ = false;
+    this->first_start_run_();
+  } else if (this->core_marked_ && std::strcmp(this->core_list_, CORE_NONE) != 0 && this->open_() &&
+             this->core_missing_()) {
     core_mark_set(false);
     this->core_marked_ = false;
     ESP_LOGW(TAG, "Corepackages missing: waiting for the coreinstaller");
@@ -876,13 +930,19 @@ void PackageManager::prefs_setup_() {
   this->mounts_load_();
   this->folder_pref_ = global_preferences->make_preference<SavedFolder>(fnv1_hash("package_manager.download_folder"), true);
   SavedFolder saved{};
-  if (this->folder_pref_.load(&saved) && saved.path[0] == '/') {
+  if ((this->early_prefs_ & EARLY_FOLDER) != 0) {
+    copy_field(saved.path, sizeof(saved.path), this->download_folder_ != nullptr ? this->download_folder_ : "");
+    this->folder_pref_.save(&saved);
+  } else if (this->folder_pref_.load(&saved) && saved.path[0] == '/') {
     saved.path[FOLDER_MAX] = '\0';
     this->set_download_folder(saved.path);
   }
   this->install_dir_pref_ = global_preferences->make_preference<SavedFolder>(fnv1_hash("package_manager.install_dir"), true);
   SavedFolder install_dir{};
-  if (this->install_dir_pref_.load(&install_dir) && install_dir.path[0] == '/') {
+  if ((this->early_prefs_ & EARLY_INSTALL_DIR) != 0) {
+    copy_field(install_dir.path, sizeof(install_dir.path), this->install_dir_ != nullptr ? this->install_dir_ : "");
+    this->install_dir_pref_.save(&install_dir);
+  } else if (this->install_dir_pref_.load(&install_dir) && install_dir.path[0] == '/') {
     install_dir.path[FOLDER_MAX] = '\0';
     RAMAllocator<char> chars(RAMAllocator<char>::ALLOC_EXTERNAL);
     this->install_dir_ = chars.allocate(FOLDER_MAX + 1);
@@ -890,20 +950,29 @@ void PackageManager::prefs_setup_() {
       copy_field(this->install_dir_, FOLDER_MAX + 1, install_dir.path);
   }
   this->download_pref_ = global_preferences->make_preference<SavedDownload>(fnv1_hash("package_manager.download"), true);
-  SavedDownload download{};
-  if (this->download_pref_.load(&download)) {
+  SavedDownload download{static_cast<uint8_t>(this->download_override_), static_cast<uint8_t>(this->download_keep_)};
+  if ((this->early_prefs_ & EARLY_DOWNLOAD) != 0) {
+    this->download_pref_.save(&download);
+  } else if (this->download_pref_.load(&download)) {
     this->download_override_ = download.override_folder != 0;
     this->download_keep_ = download.keep_files != 0;
   }
   this->auto_restore_pref_ = global_preferences->make_preference<uint8_t>(fnv1_hash("package_manager.auto_restore"), true);
-  uint8_t auto_restore = 0;
-  if (this->auto_restore_pref_.load(&auto_restore))
+  uint8_t auto_restore = this->auto_restore_ ? 1 : 0;
+  if ((this->early_prefs_ & EARLY_AUTO_RESTORE) != 0) {
+    this->auto_restore_pref_.save(&auto_restore);
+  } else if (this->auto_restore_pref_.load(&auto_restore)) {
     this->auto_restore_ = auto_restore != 0;
+  }
   this->pins_board_pref_ =
       global_preferences->make_preference<uint64_t>(fnv1_hash("package_manager.pins_board"), true);
-  uint64_t pins_board = 0;
-  if (this->pins_board_pref_.load(&pins_board))
+  uint64_t pins_board = this->pins_board_;
+  if ((this->early_prefs_ & EARLY_PINS) != 0) {
+    this->pins_board_pref_.save(&pins_board);
+  } else if (this->pins_board_pref_.load(&pins_board)) {
     this->pins_board_ = pins_board;
+  }
+  this->early_prefs_ = 0;
   this->disks_load_();
 #ifdef USE_PACKAGE_MANAGER_HTTP
   this->load_repositories_();
@@ -921,7 +990,11 @@ bool PackageManager::core_pending() {
 
 void PackageManager::core_resume() {
   this->core_waiting_ = false;
+  if (this->bundle_last_)
+    this->bundle_release();
+  this->bundle_last_ = false;
   this->prefs_setup_();
+  this->parked_keep_();
   this->load();
 }
 
@@ -970,21 +1043,21 @@ static bool dep_is(const DepRef &dep, const char *name) {
   return len == dep.name_len && std::memcmp(dep.name, name, len) == 0;
 }
 
-template<typename F> bool PackageManager::each_dep_(const Package &pkg, F &&fn) const {
+template<typename F> bool PackageManager::each_dep_(const Package &pkg, F &&fn, bool start) const {
   if (pkg.tree_node < this->tree_lines_) {
     const TreeNode &node = this->tree_nodes_[pkg.tree_node];
     bool first = true;
-    for (uint16_t e = node.first; e < node.end; e++) {
+    for (uint16_t e = node.first; e < (start ? node.end : node.after); e++) {
       const uint16_t item = this->tree_edges_[e];
       const bool soft = e >= node.soft;
       const bool last = (item & EDGE_LAST) != 0;
-      if (soft && (item & EDGE_SELECTED) == 0) {
+      if (soft && e < node.after && (item & EDGE_SELECTED) == 0) {
         first = last;
         continue;
       }
       const TreeNode &dep = this->tree_nodes_[item & EDGE_NODE];
       DepRef ref{dep.pkg != nullptr && dep.pkg->used ? dep.pkg : nullptr, this->tree_text_ + dep.name, dep.name_len,
-                 soft, first, last};
+                 soft, first, last, e >= node.after};
       first = last;
       if (!fn(ref))
         return false;
@@ -992,7 +1065,7 @@ template<typename F> bool PackageManager::each_dep_(const Package &pkg, F &&fn) 
     return true;
   }
   PackageManager *self = const_cast<PackageManager *>(this);
-  return each_group(pkg.depends, strnlen(pkg.depends, sizeof(pkg.depends)),
+  return each_group(pkg.depends, pkg.depends.size(),
                     [self, &fn](const char *group, size_t len, bool soft) {
                       const char *held = nullptr;
                       size_t held_len = 0;
@@ -1033,6 +1106,8 @@ bool PackageManager::core_start_(Package &pkg) {
   bool running = false;
   bool startable = false;
   if (!this->each_dep_(pkg, [&](const DepRef &ref) {
+        if (ref.after && (ref.pkg == nullptr || !this->is_core_(*ref.pkg, 0)))
+          return true;
         if (ref.first) {
           running = false;
           startable = false;
@@ -1048,7 +1123,7 @@ bool PackageManager::core_start_(Package &pkg) {
           return false;
         }
         return ref.soft;
-      })) {
+      }, true)) {
     if (!waiting) {
       pkg.start_failed = true;
       return this->refuse_("%s: a corepackage it needs is not installed", pkg.name);
@@ -1228,6 +1303,14 @@ bool PackageManager::refuse_(const char *format, ...) {
   return false;
 }
 
+bool PackageManager::update_refuses_() {
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (this->update_chain_ != nullptr && this->update_chain_->running())
+    return !this->refuse_("Refused: the firmware update is running");
+#endif
+  return false;
+}
+
 Package *PackageManager::installed_or_refuse_(const std::string &name) {
   this->last_error_[0] = '\0';
   if (!this->open_())
@@ -1330,6 +1413,15 @@ Package *PackageManager::disk_package_(uint8_t store, uint32_t slot, const char 
   return this->slot_package_(store, slot);
 }
 
+static bool same_entry(const StoreEntry &a, const StoreEntry &b) {
+  constexpr size_t text = offsetof(StoreEntry, depends);
+  constexpr size_t rest = text + sizeof(StoreText);
+  const auto *pa = reinterpret_cast<const uint8_t *>(&a);
+  const auto *pb = reinterpret_cast<const uint8_t *>(&b);
+  return std::memcmp(pa, pb, text) == 0 && std::strcmp(a.depends, b.depends) == 0 &&
+         std::memcmp(pa + rest, pb + rest, sizeof(StoreEntry) - rest) == 0;
+}
+
 void PackageManager::record_update_(const Package &pkg) {
   if (pkg.store == 0 || !pkg.used)
     return;
@@ -1346,7 +1438,7 @@ void PackageManager::record_update_(const Package &pkg) {
         std::strncmp(entry.name, record.name, sizeof(entry.name)) == 0)
       slot = static_cast<int>(s);
   }
-  if (slot >= 0 && std::memcmp(&index.entries[slot], &record, sizeof(record)) == 0)
+  if (slot >= 0 && same_entry(index.entries[slot], record))
     return;
   if (slot < 0)
     slot = index.add();
@@ -1354,7 +1446,7 @@ void PackageManager::record_update_(const Package &pkg) {
     this->refuse_("%s: no room to record where it is installed", pkg.name);
     return;
   }
-  index.entries[slot] = record;
+  index.entries[slot] = std::move(record);
   this->index_changed_(0);
 }
 
@@ -1465,7 +1557,9 @@ bool PackageManager::disk_needs_(const char *user, const char *name, uint8_t dep
     return false;
   const Package *installed = this->find_(user);
   const AvailablePackage *offered = installed == nullptr ? this->find_available_(user) : nullptr;
-  const char *depends = installed != nullptr ? installed->depends : offered != nullptr ? offered->depends : nullptr;
+  const char *depends = installed != nullptr ? installed->depends.c_str()
+                        : offered != nullptr ? offered->depends.c_str()
+                                             : nullptr;
   if (depends == nullptr)
     return false;
   const char *soft = std::strchr(depends, ';');
@@ -1701,9 +1795,15 @@ bool PackageManager::start_(Package &pkg) {
               code = nullptr;
             }
             target->code = code;
+            const bool again = target->code_failed;
+            target->code_failed = code == nullptr;
             if (code == nullptr) {
               this->refuse_("%s: code not read from its package disk", target->name);
-              this->changed_();
+              if (again) {
+                this->changed_();
+              } else {
+                this->load();
+              }
             } else {
               this->load();
             }
@@ -1869,7 +1969,8 @@ const Package *PackageManager::needed_by_(const Package &pkg) const {
 #endif
     if (&other == &pkg || !other.module.ok())
       continue;
-    if (!this->each_dep_(other, [&pkg](const DepRef &ref) { return !dep_is(ref, pkg.name); }))
+    if (!this->each_dep_(other, [&pkg](const DepRef &ref) { return !dep_is(ref, pkg.name); }) ||
+        pin_hub_used(pkg.name, other.name))
       return &other;
     for (uint16_t j = 0; j < other.bound_count; j++) {
       if (other.bound[j] == &pkg)
@@ -1904,6 +2005,8 @@ bool PackageManager::uses_(const Package &user, const Package &target, uint8_t d
     if (user.bound[i] == &target)
       return true;
   }
+  if (pin_hub_used(target.name, user.name))
+    return true;
   return !this->each_dep_(user, [this, &target, depth](const DepRef &ref) {
     if (dep_is(ref, target.name))
       return false;
@@ -1911,16 +2014,20 @@ bool PackageManager::uses_(const Package &user, const Package &target, uint8_t d
   });
 }
 
-bool PackageManager::needs_name_(const Package &user, const char *name, uint8_t depth) {
+bool PackageManager::follows_(const Package &user, const Package &target) const {
+  return !this->each_dep_(user, [&target](const DepRef &ref) { return !ref.after || !dep_is(ref, target.name); }, true);
+}
+
+bool PackageManager::needs_name_(const Package &user, const char *name, uint8_t depth, bool start) {
   if (std::strncmp(user.name, name, sizeof(StoreEntry::name)) == 0)
     return true;
   if (depth > DEPEND_DEPTH_MAX)
     return false;
-  return !this->each_dep_(user, [this, name, depth](const DepRef &ref) {
+  return !this->each_dep_(user, [this, name, depth, start](const DepRef &ref) {
     if (dep_is(ref, name))
       return false;
-    return ref.pkg == nullptr || !this->needs_name_(*ref.pkg, name, depth + 1);
-  });
+    return ref.pkg == nullptr || !this->needs_name_(*ref.pkg, name, depth + 1, start);
+  }, start);
 }
 
 bool PackageManager::backs_store_(const char *name, uint8_t store) {
@@ -2003,6 +2110,13 @@ const char *PackageManager::safe_refusal() {
   return nullptr;
 }
 
+void PackageManager::tier_started() {
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (this->update_chain_ != nullptr)
+    this->update_chain_->tier_started();
+#endif
+}
+
 bool PackageManager::safe_after_load() {
   this->safe_after_load_ = this->load_pkg_ != nullptr;
   return this->safe_after_load_;
@@ -2070,14 +2184,17 @@ void PackageManager::released_(Package &pkg) {
 void PackageManager::after_stop_(Package &pkg) {
   const AfterStop after = pkg.after;
   pkg.after = AfterStop::NONE;
+  bool waits = false;
   switch (after) {
     case AfterStop::DISABLE:
       pkg.enabled = 0;
       this->write_entry_(pkg);
       break;
     case AfterStop::REMOVE:
-      if (&pkg == this->restart_target_)
+      if (&pkg == this->restart_target_) {
         this->restart_target_ = nullptr;
+        waits = true;
+      }
       ESP_LOGI(TAG, "%s removed", pkg.name);
       if (pkg.recovery & FILE_BIT) {
         storage::RamBuffer dir;
@@ -2114,7 +2231,7 @@ void PackageManager::after_stop_(Package &pkg) {
     case AfterStop::NONE:
       break;
   }
-  bool waits = this->start_wait_;
+  waits = waits || this->start_wait_;
 #ifdef USE_SAFE_MODE_SPLIT
   waits = waits && !this->going_safe_;
 #endif
@@ -2230,13 +2347,15 @@ bool PackageManager::load() {
   Package *provider = gated ? this->default_provider_() : nullptr;
   auto wanted = [this, gated, provider](const Package &p) {
     const bool startable = p.used && p.enabled && !p.start_queued && !p.module.ok() && !p.stopping && !p.code_loading &&
-                           !p.start_failed && (this->restart_target_ == nullptr || !this->uses_(p, *this->restart_target_, 0)) &&
+                           !p.start_failed && (this->restart_target_ == nullptr ||
+                            (!this->uses_(p, *this->restart_target_, 0) &&
+                             (&p == this->load_pkg_ || !this->follows_(p, *this->restart_target_)))) &&
                            (!this->on_demand(p) || p.demanded) && this->store_open(p.store);
     if (!startable || this->core_waiting_ || (p.store == 0 && this->is_core_(p, 0)))
       return false;
     return
 #ifdef USE_SAFE_MODE_SPLIT
-           (!gated || (p.store == 0 && provider != nullptr && this->needs_name_(*provider, p.name, 0))) &&
+           (!gated || (p.store == 0 && provider != nullptr && this->needs_name_(*provider, p.name, 0, true))) &&
            (!this->safe_after_load_ || &p == this->load_pkg_) &&
            (!safe_mode_active() || (!this->safe_hold_ && this->kept_in_safe_(p, 0)));
 #else
@@ -2253,26 +2372,69 @@ bool PackageManager::load() {
       return true;
     });
   }
+  bool returning = false;
+  // True when x starts in this boot without waiting for user
+  auto comes = [this, &wanted, &returning](auto &&self, const Package &x, const Package &user, uint8_t depth) -> bool {
+    if (x.after == AfterStop::RESTART) {
+      returning = true;
+      return true;
+    }
+    if (x.module.ok())
+      return true;
+    if (depth > DEPEND_DEPTH_MAX || x.start_failed || x.code_failed ||
+        (!x.code_loading && &x != this->load_pkg_ && !wanted(x)))
+      return false;
+    bool found = false;
+    return this->each_dep_(x, [&](const DepRef &ref) {
+      if (ref.pkg == &user)
+        return false;
+      found = (found && !ref.first) || (ref.pkg != nullptr && self(self, *ref.pkg, user, depth + 1));
+      return !ref.last || found || ref.soft;
+    });
+  };
   this->start_wait_ = false;
   bool progress = true;
+  bool ordered = true;
   while (progress) {
     progress = false;
+    bool held = false;
+    bool reading = false;
+    returning = false;
     for (size_t i = 0; i < this->package_count_; i++) {
       Package &p = *this->packages_[i];
       if (!wanted(p))
         continue;
       bool deps_up = true;
-      this->each_dep_(p, [&deps_up](const DepRef &ref) {
-        if (ref.pkg != nullptr && ref.pkg->ready != nullptr)
+      bool in_turn = true;
+      this->each_dep_(p, [&](const DepRef &ref) {
+        if (ref.pkg == nullptr)
+          return true;
+        if (ref.pkg->ready != nullptr) {
           deps_up = false;
+        } else if (ref.after && ordered && (!ref.pkg->module.ok() || ref.pkg->after == AfterStop::RESTART) &&
+                   &p != this->load_pkg_ && !p.prepared && comes(comes, *ref.pkg, p, 0)) {
+          in_turn = false;
+        }
         return deps_up;
-      });
+      }, true);
       if (!deps_up) {
         this->start_wait_ = true;
         continue;
       }
+      if (!in_turn) {
+        held = true;
+        continue;
+      }
       if (this->start_(p) && p.module.ok())
         progress = true;
+    }
+    for (size_t i = 0; i < this->package_count_ && !reading; i++)
+      reading = this->packages_[i]->code_loading;
+    // Nothing left that calls load() again: the order gives way
+    if (!progress && held && !reading && !returning && !this->start_wait_ && this->load_pkg_ == nullptr &&
+        this->restart_target_ == nullptr) {
+      ordered = false;
+      progress = true;
     }
   }
 #ifdef USE_SAFE_MODE_SPLIT
@@ -2315,6 +2477,9 @@ void PackageManager::changed_() {
     this->starting_done_ = std::max<uint16_t>(this->starting_done_, this->starting_total_ - left);
   }
   this->on_change_.call();
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  this->setup_next_();
+#endif
   bool busy = this->installing_ || this->flushing_ || this->restart_target_ != nullptr ||
               (this->restoring_ && !this->queue_disk_wait_);
 #ifdef USE_PACKAGE_MANAGER_HTTP
@@ -2331,8 +2496,10 @@ void PackageManager::changed_() {
   }
   more = more || busy;
   App.set_packages_busy(busy);
-  if (this->starting_ && !more && sig == this->installed_sig_ && sig == this->installed_seen_)
+  if (this->starting_ && !more && sig == this->installed_sig_ && sig == this->installed_seen_) {
     this->starting_ = false;
+    ESP_LOGI(TAG, "Package start finished");
+  }
   if (sig == this->installed_sig_ || (more && this->boot_settled_))
     return;
   this->installed_sig_ = sig;
@@ -2469,7 +2636,7 @@ void PackageManager::blob_store(const char *name, const uint8_t *data, uint32_t 
 
 bool PackageManager::set_enabled(const std::string &name, bool enabled) {
   Package *pkg = this->installed_or_refuse_(name);
-  if (pkg == nullptr)
+  if (pkg == nullptr || this->update_refuses_())
     return false;
   if (this->installing_ && std::strncmp(this->pending_name_, pkg->name, sizeof(StoreEntry::name)) == 0)
     return this->refuse_("%s is being installed", pkg->name);
@@ -2536,6 +2703,7 @@ bool PackageManager::set_download_folder(const std::string &folder) {
   }
   if (this->download_folder_ != nullptr)
     copy_field(this->download_folder_, FOLDER_MAX + 1, folder.c_str());
+  this->early_pref_(EARLY_FOLDER);
   if (same)
     return true;
   SavedFolder saved{};
@@ -2924,6 +3092,7 @@ bool PackageManager::set_install_dir(const std::string &dir) {
   RAMAllocator<char> chars(RAMAllocator<char>::ALLOC_EXTERNAL);
   SavedFolder saved{};
   if (dir.empty()) {
+    this->early_pref_(EARLY_INSTALL_DIR);
     if (this->install_dir_ != nullptr)
       chars.deallocate(this->install_dir_, FOLDER_MAX + 1);
     this->install_dir_ = nullptr;
@@ -2935,6 +3104,7 @@ bool PackageManager::set_install_dir(const std::string &dir) {
     this->install_dir_ = chars.allocate(FOLDER_MAX + 1);
   if (this->install_dir_ == nullptr)
     return this->refuse_("No PSRAM for the install folder");
+  this->early_pref_(EARLY_INSTALL_DIR);
   copy_field(this->install_dir_, FOLDER_MAX + 1, dir.c_str());
   copy_field(saved.path, sizeof(saved.path), dir.c_str());
   this->install_dir_pref_.save(&saved);
@@ -3115,6 +3285,9 @@ void PackageManager::disks_mounted_() {
     const std::string path = disk->path();
     disk->open(path.c_str(), [this, store](bool ok) { this->disk_opened_(store, ok); });
   }
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  this->setup_event_(SetupWait::STORAGE);
+#endif
 }
 
 void PackageManager::boot_settle_() {
@@ -3237,6 +3410,10 @@ void PackageManager::storage_changed_(storage::Storage *storage, bool registered
       this->defer([this, store]() { this->disk_lost_(store); });
     }
   }
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (registered)
+    this->setup_event_(SetupWait::STORAGE);
+#endif
 }
 
 bool PackageManager::disk_add(const std::string &path) {
@@ -3392,6 +3569,8 @@ bool PackageManager::reset_manager() {
 
 bool PackageManager::format_internal() {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (!safe_mode_active())
     return this->refuse_("Only in safe mode");
   if (this->installing_)
@@ -3440,6 +3619,14 @@ bool PackageManager::set_default_store(uint8_t store) {
   return true;
 }
 
+bool PackageManager::set_default_store(const std::string &path) {
+  for (uint8_t d = 0; d < DISK_MAX; d++) {
+    if (this->disks_[d] != nullptr && path == this->disks_[d]->path())
+      return this->set_default_store(static_cast<uint8_t>(d + 1));
+  }
+  return this->refuse_("%s is no package disk", path.c_str());
+}
+
 void PackageManager::hold_start(const std::string &name, bool always) {
   copy_field(this->held_name_, sizeof(this->held_name_), name.c_str());
   this->held_always_ = always;
@@ -3447,7 +3634,7 @@ void PackageManager::hold_start(const std::string &name, bool always) {
 
 bool PackageManager::set_recovery(const std::string &name, bool recovery) {
   Package *pkg = this->installed_or_refuse_(name);
-  if (pkg == nullptr)
+  if (pkg == nullptr || this->update_refuses_())
     return false;
   if (recovery && !(pkg->recovery & SAFE_BIT))
     return this->refuse_("%s cannot run in safe mode", pkg->name);
@@ -3460,7 +3647,7 @@ bool PackageManager::set_recovery(const std::string &name, bool recovery) {
 
 bool PackageManager::set_hold(const std::string &name, bool hold) {
   Package *pkg = this->installed_or_refuse_(name);
-  if (pkg == nullptr)
+  if (pkg == nullptr || this->update_refuses_())
     return false;
   if (hold && this->is_core_(*pkg, 0))
     return this->refuse_("%s is a corepackage: not held", pkg->name);
@@ -3475,7 +3662,7 @@ uint32_t PackageManager::firmware_id() const { return core_abi_id(); }
 
 bool PackageManager::remove(const std::string &name) {
   Package *pkg = this->installed_or_refuse_(name);
-  if (pkg == nullptr)
+  if (pkg == nullptr || this->update_refuses_())
     return false;
   if (this->installing_ && std::strncmp(this->pending_name_, pkg->name, sizeof(StoreEntry::name)) == 0)
     return this->refuse_("%s is being installed", pkg->name);
@@ -3524,6 +3711,8 @@ bool PackageManager::install_with_deps(const std::string &source, const std::str
                                        uint32_t abi, const std::string &target) {
 #ifdef USE_PACKAGE_MANAGER_HTTP
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (this->installing_ || this->queue_count_ > 0)
     return this->refuse_("%s: not installed, %s is still being installed", name.c_str(), this->pending_name_);
   if (source.empty())
@@ -3589,6 +3778,8 @@ void PackageManager::manual_drop_() {
 bool PackageManager::install_(const std::string &source, const std::string &name, const std::string &version,
                               uint32_t abi, SettingsTarget settings, const std::string &target, const uint8_t *sha256) {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (this->installing_)
     return this->refuse_("%s: not installed, %s is still being installed", name.c_str(), this->pending_name_);
 #ifdef USE_PACKAGE_MANAGER_HTTP
@@ -4306,6 +4497,16 @@ void PackageManager::need_lines_(const uint8_t *data, size_t len, bool end) {
     check();
 }
 
+static bool assign_depends(StoreText &depends, char *value) {
+  size_t j = 0;
+  for (const char *c = value; *c != '\0'; c++) {
+    if (*c != ' ')
+      value[j++] = *c == '-' ? '_' : *c;
+  }
+  value[j] = '\0';
+  return depends.assign(value, j);
+}
+
 bool PackageManager::control_check_() {
   StoreEntry &entry = this->up_->entry;
   char package[sizeof(StoreEntry::name)];
@@ -4333,12 +4534,10 @@ bool PackageManager::control_check_() {
     } else if (std::strcmp(line, "Version") == 0) {
       copy_field(entry.version, sizeof(entry.version), value);
     } else if (std::strcmp(line, "Depends") == 0) {
-      size_t j = 0;
-      for (; *value != '\0' && j + 1 < sizeof(entry.depends); value++) {
-        if (*value != ' ')
-          entry.depends[j++] = *value == '-' ? '_' : *value;
+      if (!assign_depends(entry.depends, value)) {
+        ESP_LOGE(TAG, "%s: no PSRAM for its dependencies", this->pending_name_);
+        return false;
       }
-      entry.depends[j] = '\0';
     } else if (std::strcmp(line, "ESPHome-ABI") == 0) {
       entry.abi = strtoul(value, nullptr, 10);
     } else if (std::strcmp(line, "ESPHome-Flash") == 0) {
@@ -4444,7 +4643,7 @@ bool PackageManager::control_check_() {
     storage::RamBuffer stored;
     size_t stored_size = 0;
     const char *selection = this->selection_text_(name, stored, &stored_size);
-    if (!this->features_merge_(name, this->up_->features, selection, entry.depends, sizeof(entry.depends)))
+    if (!this->features_merge_(name, this->up_->features, selection, entry.depends))
       return false;
   }
   if (this->up_->file_kind) {
@@ -4500,16 +4699,12 @@ bool PackageManager::region_allocate_() {
 }
 
 struct TilePictureSave {
-  Component *owner;
   char *data;
   size_t len;
   size_t cap;
-  size_t done;
   storage::StreamHandle stream;
   char path[storage::STORAGE_VFS_PATH_MAX];
 };
-
-static constexpr size_t TILE_PICTURE_CHUNK = 4096;
 
 static void tile_picture_free(TilePictureSave *save) {
   RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(save->data, save->cap);
@@ -4522,30 +4717,10 @@ static void tile_picture_end(TilePictureSave *save) {
     tile_picture_free(save);
 }
 
-static void tile_picture_chunk(TilePictureSave *save);
-
-static void tile_picture_next(TilePictureSave *save, bool ok) {
-  App.scheduler.set_timeout(save->owner, static_cast<const char *>(nullptr), 0, [save, ok]() {
-    if (ok) {
-      tile_picture_chunk(save);
-    } else {
-      tile_picture_end(save);
-    }
-  });
-}
-
-static void tile_picture_chunk(TilePictureSave *save) {
-  if (save->done >= save->len) {
-    tile_picture_end(save);
-    return;
-  }
-  const size_t part = std::min<size_t>(TILE_PICTURE_CHUNK, save->len - save->done);
+static void tile_picture_write(TilePictureSave *save) {
   const StorageError err = storage::global_storage_worker->write_chunk(
-      save->stream, reinterpret_cast<const uint8_t *>(save->data + save->done), part, [save, part](StorageError e) {
-        if (e == StorageError::STORAGE_ERROR_OK)
-          save->done += part;
-        tile_picture_next(save, e == StorageError::STORAGE_ERROR_OK);
-      });
+      save->stream, reinterpret_cast<const uint8_t *>(save->data), save->len,
+      [save](StorageError) { tile_picture_end(save); });
   if (err != StorageError::STORAGE_ERROR_OK)
     tile_picture_end(save);
 }
@@ -4563,14 +4738,14 @@ static void tile_picture_open(TilePictureSave *save) {
       tile_picture_free(save);
       return;
     }
-    tile_picture_next(save, true);
+    tile_picture_write(save);
   });
   if (err != StorageError::STORAGE_ERROR_OK)
     tile_picture_free(save);
 }
 
-static void tile_picture_save(Component *owner, const char *dir, const char *name, const char *file, char *data,
-                              size_t len, size_t cap) {
+static void tile_picture_save(const char *dir, const char *name, const char *file, char *data, size_t len,
+                              size_t cap) {
   TilePictureSave *save = RAMAllocator<TilePictureSave>(RAMAllocator<TilePictureSave>::ALLOC_EXTERNAL).allocate(1);
   const int n = save != nullptr ? snprintf(save->path, sizeof(save->path), "%s/%s/%s", dir, name, file) : -1;
   if (save == nullptr || storage::global_storage_worker == nullptr || n <= 0 ||
@@ -4580,11 +4755,9 @@ static void tile_picture_save(Component *owner, const char *dir, const char *nam
       RAMAllocator<TilePictureSave>(RAMAllocator<TilePictureSave>::ALLOC_EXTERNAL).deallocate(save, 1);
     return;
   }
-  save->owner = owner;
   save->data = data;
   save->len = len;
   save->cap = cap;
-  save->done = 0;
   save->stream = storage::StreamHandle{};
   if (storage::browse::make_dir(dir, name, [save](StorageError) { tile_picture_open(save); }) !=
       StorageError::STORAGE_ERROR_OK)
@@ -4733,7 +4906,7 @@ void PackageManager::meta_save_(const Package &pkg) {
     return;
   }
   std::memcpy(copy, pkg.meta_text, pkg.meta_len);
-  tile_picture_save(this, folder, pkg.name, META_FILE, copy, pkg.meta_len, pkg.meta_len);
+  tile_picture_save(folder, pkg.name, META_FILE, copy, pkg.meta_len, pkg.meta_len);
 }
 
 void PackageManager::file_open_() { this->file_folder_(1); }
@@ -4882,7 +5055,7 @@ void PackageManager::unpack_free_() {
 void PackageManager::commit_install_() {
   if (this->up_ == nullptr)
     return;
-  StoreEntry entry = this->up_->entry;
+  StoreEntry entry = std::move(this->up_->entry);
   RAMAllocator<char> chars(RAMAllocator<char>::ALLOC_EXTERNAL);
   char *files = chars.allocate(FILES_MAX);
   if (files != nullptr)
@@ -5195,6 +5368,10 @@ void PackageManager::install_done_(InstallTail *tail) {
     RAMAllocator<ParkedOption>(RAMAllocator<ParkedOption>::ALLOC_EXTERNAL).deallocate(tail->parked, tail->parked_count);
     RAMAllocator<storage::KvRead>(RAMAllocator<storage::KvRead>::ALLOC_EXTERNAL)
         .deallocate(tail->parked_reads, tail->parked_count);
+    if (tail->stored_reads != nullptr)
+      RAMAllocator<storage::KvRead>(RAMAllocator<storage::KvRead>::ALLOC_EXTERNAL)
+          .deallocate(tail->stored_reads, tail->parked_count);
+    tail->stored_reads = nullptr;
     RAMAllocator<storage::KvItem>(RAMAllocator<storage::KvItem>::ALLOC_EXTERNAL)
         .deallocate(tail->parked_items, tail->parked_count * 2);
     tail->parked = nullptr;
@@ -5504,6 +5681,8 @@ bool PackageManager::repo_enable(const std::string &name, bool enabled) {
 
 bool PackageManager::refresh() {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (this->http_ == nullptr)
     return this->refuse_("No http_request for the repositories");
   if (this->refreshing_)
@@ -5521,7 +5700,7 @@ bool PackageManager::refresh() {
     if (list == nullptr)
       return this->refuse_("No PSRAM for the package list");
     for (size_t i = 0; i < AVAILABLE_STEP; i++)
-      list[i] = AvailablePackage{};
+      new (&list[i]) AvailablePackage{};
     this->available_ = list;
     this->available_cap_ = AVAILABLE_STEP;
   }
@@ -5532,8 +5711,10 @@ bool PackageManager::refresh() {
   }
   this->reader_ = static_cast<IndexReader *>(mem);
   std::memset(this->reader_, 0, sizeof(IndexReader));
-  for (size_t i = 0; i < this->available_cap_; i++)
+  for (size_t i = 0; i < this->available_cap_; i++) {
     free_features(this->available_[i]);
+    this->available_[i].depends.clear();
+  }
   this->available_count_ = 0;
   this->available_[0] = AvailablePackage{};
   for (size_t i = 0; i < REPO_MAX; i++) {
@@ -5988,12 +6169,8 @@ static void index_field(AvailablePackage &e, bool &arch_ok, char *line) {
   } else if (std::strcmp(line, "Architecture") == 0) {
     arch_ok = std::strcmp(value, CONFIG_IDF_TARGET) == 0;
   } else if (std::strcmp(line, "Depends") == 0) {
-    size_t j = 0;
-    for (; *value != '\0' && j + 1 < sizeof(e.depends); value++) {
-      if (*value != ' ')
-        e.depends[j++] = *value == '-' ? '_' : *value;
-    }
-    e.depends[j] = '\0';
+    if (!assign_depends(e.depends, value))
+      e.name[0] = '\0';
   } else if (std::strcmp(line, "Section") == 0) {
     copy_whole(e.section, sizeof(e.section), value);
   } else if (std::strcmp(line, "ESPHome-Features") == 0) {
@@ -6054,7 +6231,7 @@ AvailablePackage *PackageManager::index_slot_() {
   if (grown == nullptr)
     return nullptr;
   for (size_t i = this->available_cap_; i < cap; i++)
-    grown[i] = AvailablePackage{};
+    new (&grown[i]) AvailablePackage{};
   this->available_ = grown;
   this->available_cap_ = static_cast<uint16_t>(cap);
   return &this->available_[this->available_count_];
@@ -6087,10 +6264,11 @@ void PackageManager::refresh_done_() {
   this->refreshing_ = false;
   ESP_LOGI(TAG, "Repositories refreshed: %u packages", static_cast<unsigned>(this->available_count_));
   this->keep_available_();
+  const bool restoring = this->restoring_;
   this->changed_();
-  if (this->restoring_ && !this->restore_busy_) {
+  if (restoring && !this->restore_busy_) {
     this->defer([this]() { this->restore_next_(); });
-  } else if (!this->restoring_ && !this->restore_refresh_tried_ &&
+  } else if (!restoring && !this->restoring_ && !this->restore_refresh_tried_ &&
              (this->restore_marked_ != 0 || this->restore_auto_ == AUTO_PENDING)) {
     this->restore_refresh_tried_ = true;
     this->defer([this]() { this->restore_marked_start_(); });
@@ -6105,6 +6283,8 @@ void PackageManager::clear_chain() {
 }
 
 bool PackageManager::restore(const std::string &names) {
+  if (this->update_refuses_())
+    return false;
   if (this->restoring_ || this->installing_ || this->queue_count_ > 0 || this->refreshing_)
     return this->refuse_("Restore refused: the package manager is busy");
   RAMAllocator<char> chars(RAMAllocator<char>::ALLOC_EXTERNAL);
@@ -6146,6 +6326,14 @@ const char *PackageManager::restore_count_text_(char *out, size_t size, uint16_t
 
 const char *PackageManager::restoring_name() const {
   return this->installing_ || this->restore_installed_ > 0 ? this->pending_name_ : "";
+}
+
+bool PackageManager::index_complete_() const {
+  for (size_t i = 0; this->repos_ != nullptr && i < REPO_MAX; i++) {
+    if (this->repos_[i].used && this->repos_[i].enabled && this->repos_[i].state != RepoState::OK)
+      return false;
+  }
+  return this->available_count_ > 0;
 }
 
 void PackageManager::restore_next_() {
@@ -6191,7 +6379,8 @@ void PackageManager::restore_next_() {
   if ((have != nullptr && offered != nullptr &&
        std::strncmp(have->version, offered->version, sizeof(have->version)) == 0) ||
       (offered == nullptr && this->available_ != nullptr && !this->refreshing_)) {
-    this->restore_forget_(name.c_str());
+    if (offered != nullptr || this->index_complete_())
+      this->restore_forget_(name.c_str());
     this->defer([this]() { this->restore_next_(); });
     return;
   }
@@ -6236,6 +6425,8 @@ void PackageManager::restore_finish_() {
   } else if (ran) {
     ESP_LOGI(TAG, "Package restore finished");
   }
+  if (ran && !this->starting_)
+    ESP_LOGI(TAG, "Package start finished");
   this->index_flush_(AFTER_STARTS);
   this->changed_();
   if (ran && this->disks_waited_)
@@ -6270,6 +6461,12 @@ void PackageManager::first_install_end_() {
 }
 
 void PackageManager::restore_marked_start_() {
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (!this->setup_text_.empty()) {
+    this->setup_next_();
+    return;
+  }
+#endif
   const bool automatic = this->restore_by_itself_();
   if (!automatic || this->restoring_ || this->installing_ || this->queue_count_ > 0 || this->refreshing_ ||
       this->core_waiting_)
@@ -6296,8 +6493,13 @@ void PackageManager::restore_marked_start_() {
 
 #ifdef USE_PACKAGE_MANAGER_NETWORK_RESTORE
 void PackageManager::on_active_interface(network::NetworkInterface interface) {
-  if (interface != network::NetworkInterface::NETWORK_INTERFACE_NONE &&
-      (this->restore_marked_ != 0 || this->restore_auto_ == AUTO_PENDING))
+  bool wanted = this->restore_marked_ != 0 || this->restore_auto_ == AUTO_PENDING;
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  wanted = wanted || !this->setup_text_.empty();
+  if (this->setup_wait_ == SetupWait::NETWORK)
+    this->setup_wait_ = SetupWait::NONE;
+#endif
+  if (interface != network::NetworkInterface::NETWORK_INTERFACE_NONE && wanted)
     this->defer([this]() { this->restore_marked_start_(); });
 }
 #endif
@@ -6339,8 +6541,10 @@ void PackageManager::keep_available_() {
 void PackageManager::release_available_() {
   if (this->available_ == nullptr || this->refreshing_ || this->queue_count_ > 0)
     return;
-  for (size_t i = 0; i < this->available_cap_; i++)
+  for (size_t i = 0; i < this->available_cap_; i++) {
     free_features(this->available_[i]);
+    this->available_[i].depends.clear();
+  }
   RAMAllocator<AvailablePackage>(RAMAllocator<AvailablePackage>::ALLOC_EXTERNAL).deallocate(this->available_,
                                                                                               this->available_cap_);
   this->available_ = nullptr;
@@ -6647,6 +6851,8 @@ bool PackageManager::install_selected(const std::string &name, const std::string
 
 bool PackageManager::install_from_repo(const std::string &name) {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (this->installing_ || this->queue_count_ > 0)
     return this->refuse_("%s: not installed, %s is still being installed", name.c_str(), this->pending_name_);
   if (this->refreshing_)
@@ -7261,7 +7467,14 @@ static const char *const RESTORE_KEY = "list";
 static const char *const CORE_KEY = "core";
 static const char *const ONLY_KEY = "only";
 static const char *const ONLY_OPTIONS_KEY = "only_opts";
-static const size_t CORE_NAMES_MAX = 3072;
+static const char *const FIRST_START_KEY = "first_start";
+static const char *const FIRST_TRIES_KEY = "first_tries";
+static const char *const SETUP_KEY = "first_setup";
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+// Its line between what runs before and after the corepackages
+static const char *const SETUP_CORE = "\n-\n";
+#endif
+static const char *const PARKED_KEY = "parked";
 static constexpr uint16_t RESTORE_FIRST = 32;
 
 void PackageManager::restore_free_() {
@@ -7415,15 +7628,18 @@ uint8_t PackageManager::restore_store_(const char *name) const {
   return 0xFF;
 }
 
-void PackageManager::restore_save_() {
+void PackageManager::restore_save_(const std::function<void(bool)> &done) {
   const size_t text_size = this->restore_count_ > 0 || !this->restore_held_.empty()
                                ? this->restore_count_ * (sizeof(RestoreName) + 6) + 4 + this->restore_held_.size()
                                : 0;
   const size_t size = sizeof(storage::KvItem) + text_size;
   RAMAllocator<uint8_t> bytes(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
   uint8_t *block = bytes.allocate(size);
-  if (block == nullptr)
+  if (block == nullptr) {
+    if (done)
+      done(false);
     return;
+  }
   char *text = text_size > 0 ? reinterpret_cast<char *>(block + sizeof(storage::KvItem)) : nullptr;
   if (text != nullptr) {
     const char *head = this->restore_auto_ == AUTO_NONE                ? ""
@@ -7440,22 +7656,333 @@ void PackageManager::restore_save_() {
     }
   }
   auto *item = new (block) storage::KvItem{RESTORE_KEY, text};
-  if (this->kv_batch_(RESTORE_NS, item, 1, [block, size](StorageError) {
+  if (this->kv_batch_(RESTORE_NS, item, 1, [block, size, done](StorageError err) {
         RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).deallocate(block, size);
+        if (done)
+          done(err == StorageError::STORAGE_ERROR_OK);
       }))
     return;
   nvs_handle_t handle = 0;
-  if (settings_open(RESTORE_NS, true, &handle) == ESP_OK) {
+  bool ok = settings_open(RESTORE_NS, true, &handle) == ESP_OK;
+  if (ok) {
     if (text != nullptr) {
-      nvs_set_str(handle, RESTORE_KEY, text);
+      ok = nvs_set_str(handle, RESTORE_KEY, text) == ESP_OK;
     } else {
       nvs_erase_key(handle, RESTORE_KEY);
     }
-    nvs_commit(handle);
+    ok = nvs_commit(handle) == ESP_OK && ok;
     nvs_close(handle);
   }
   bytes.deallocate(block, size);
+  if (done)
+    done(ok);
 }
+
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+bool PackageManager::busy_() const {
+  return this->installing_ || this->restoring_ || this->refreshing_ || this->queue_count_ != 0 || this->core_waiting_ ||
+         this->load_pkg_ != nullptr || this->core_names_ != nullptr || this->tree_buf_ != nullptr;
+}
+
+bool PackageManager::update_ready_() {
+  this->last_error_[0] = '\0';
+  if (this->busy_())
+    return this->refuse_("Firmware update refused: the package manager is busy");
+  return this->open_();
+}
+
+UpdateChain *PackageManager::update_chain_get_() {
+  if (this->update_chain_ == nullptr)
+    this->update_chain_ = new UpdateChain(this);
+  return this->update_chain_;
+}
+
+bool PackageManager::firmware_update(const FirmwareOffer &offer) {
+  return this->update_ready_() && this->update_chain_get_()->start(offer);
+}
+
+bool PackageManager::firmware_update_file(const std::string &path) {
+  return this->update_ready_() && this->update_chain_get_()->start_file(path);
+}
+
+bool PackageManager::firmware_file_check(const std::string &path, UpdateChain::FileChecked &&done) {
+  this->last_error_[0] = '\0';
+  return this->open_() && this->update_chain_get_()->check_file(path, std::move(done));
+}
+
+void PackageManager::on_shutdown() { ota::set_update_file_handler(nullptr); }
+
+void PackageManager::set_update_listener(UpdateChain::Listener &&listener) {
+  this->update_chain_get_()->set_listener(std::move(listener));
+}
+
+void PackageManager::core_roots_(const std::function<void(const char *name, const char *selected)> &fn) {
+  if (this->core_list_ == nullptr || std::strcmp(this->core_list_, CORE_NONE) == 0)
+    return;
+  each_group(this->core_list_, std::strlen(this->core_list_), [this, &fn](const char *group, size_t len, bool) {
+    char name[sizeof(StoreEntry::name)];
+    if (len == 0 || len >= sizeof(name))
+      return true;
+    std::memcpy(name, group, len);
+    name[len] = '\0';
+    const Package *pkg = this->find_(name);
+    if (std::strncmp(name, "lib_", 4) == 0 || std::strncmp(name, "comp_", 5) == 0 ||
+        (pkg == nullptr && this->board_only_has_(name)))
+      return true;
+    const char *selected = pkg != nullptr ? std::strchr(pkg->depends, ';') : nullptr;
+    fn(name, selected != nullptr ? selected + 1 : "");
+    return true;
+  });
+}
+
+void PackageManager::restore_for_update_(const std::function<void(bool)> &done) {
+  this->restore_loading_ = true;
+  for (size_t i = 0; i < this->package_count_; i++) {
+    const Package &p = *this->packages_[i];
+    if (p.used && !this->is_core_(p, 0))
+      this->restore_note(p.name, (p.recovery & RECOVERY_BIT) != 0,
+                         (p.recovery & (RECOVERY_BIT | CHOSEN_BIT)) == CHOSEN_BIT, p.store);
+  }
+  this->restore_loading_ = false;
+  this->undo_first_install_ = this->first_install_;
+  this->undo_restore_auto_ = this->restore_auto_;
+  this->first_install_ = FIRST_INSTALL_NONE;
+  if (this->restore_count_ > 0)
+    this->restore_auto_ = AUTO_PENDING;
+  this->restore_save_(done);
+}
+
+void PackageManager::restore_update_undo_() {
+  size_t kept = 0;
+  for (size_t i = 0; i < this->restore_count_; i++) {
+    const RestoreEntry entry = this->restore_list_[i];
+    if (this->find_(entry.name) == nullptr) {
+      this->restore_list_[kept++] = entry;
+    } else if (entry.marked) {
+      this->restore_marked_--;
+    }
+  }
+  this->restore_count_ = static_cast<uint16_t>(kept);
+  this->first_install_ = this->undo_first_install_;
+  this->restore_auto_ = this->undo_restore_auto_;
+  if (kept == 0)
+    this->restore_free_();
+  this->restore_save_();
+  this->first_start_drop_();
+}
+
+bool PackageManager::first_start_note_(const FirstStartNote &note, const std::string &names) {
+  RAMAllocator<uint8_t> bytes(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
+  const size_t size = sizeof(note) + names.size() + 1;
+  uint8_t *block = names.size() <= CORE_NAMES_MAX ? bytes.allocate(size) : nullptr;
+  if (block == nullptr)
+    return false;
+  std::memcpy(block, &note, sizeof(note));
+  std::memcpy(block + sizeof(note), names.c_str(), names.size() + 1);
+  nvs_handle_t handle = 0;
+  bool ok = settings_open(RESTORE_NS, true, &handle) == ESP_OK;
+  if (ok) {
+    nvs_erase_key(handle, FIRST_TRIES_KEY);
+    ok = nvs_set_blob(handle, FIRST_START_KEY, block, size) == ESP_OK;
+    ok = nvs_commit(handle) == ESP_OK && ok;
+    nvs_close(handle);
+  }
+  bytes.deallocate(block, size);
+  return ok;
+}
+
+bool PackageManager::setup_save_(const char *text, size_t size) {
+  nvs_handle_t handle = 0;
+  if (size == 0)
+    return true;
+  if (settings_open(RESTORE_NS, true, &handle) != ESP_OK)
+    return false;
+  const bool ok = nvs_set_blob(handle, SETUP_KEY, text, size) == ESP_OK && nvs_commit(handle) == ESP_OK;
+  nvs_close(handle);
+  return ok;
+}
+
+void PackageManager::setup_load_(bool from_start) {
+  nvs_handle_t handle = 0;
+  if (settings_open(RESTORE_NS, false, &handle) != ESP_OK)
+    return;
+  size_t length = 0;
+  if (nvs_get_blob(handle, SETUP_KEY, nullptr, &length) == ESP_OK && length != 0) {
+    this->setup_text_.resize(length);
+    if (nvs_get_blob(handle, SETUP_KEY, this->setup_text_.data(), &length) != ESP_OK)
+      this->setup_text_.clear();
+  }
+  nvs_close(handle);
+  const size_t core = this->setup_text_.find(SETUP_CORE);
+  this->setup_pos_ = from_start || core == PendingText::npos ? 0 : core + std::strlen(SETUP_CORE);
+}
+
+bool PackageManager::setup_ready_(const std::string &name) const {
+  if (this->core_waiting_)
+    return this->first_step_ == FirstStartStep::SETUP;
+  if (!this->boot_settled_ || safe_mode_active() || this->busy_())
+    return false;
+  for (const FileStore *disk : this->disks_) {
+    if (disk != nullptr && disk->busy())
+      return false;
+  }
+#ifdef USE_NETWORK
+  if (name == "package_repo_add" || name == "package_restore")
+    return network::is_connected();
+#endif
+  return true;
+}
+
+PackageManager::SetupResult PackageManager::setup_result_(const std::string &name, std::string_view args,
+                                                          std::string &value) {
+  const bool create = name == "package_disk_create";
+  if (!create && name != "package_restore")
+    return SetupResult::NO_WAIT;
+  JsonDocument document = json::parse_json(reinterpret_cast<const uint8_t *>(args.data()), args.size());
+  value = document[create ? "path" : "names"] | "";
+  if (create) {
+    for (const FileStore *disk : this->disks_) {
+      if (disk != nullptr && value == disk->path())
+        return disk->is_open() ? SetupResult::DONE : SetupResult::LEFT_OVER;
+    }
+    return SetupResult::MISSING;
+  }
+  const bool all = each_group(value.c_str(), value.size(), [this](const char *group, size_t len, bool) {
+    return this->find_(std::string(group, len).c_str()) != nullptr;
+  });
+  return all ? SetupResult::DONE : SetupResult::MISSING;
+}
+
+void PackageManager::setup_next_() {
+  if (this->setup_text_.empty() || this->setup_state_ != SetupState::IDLE)
+    return;
+  while (this->setup_pos_ < this->setup_text_.size()) {
+    const size_t end = std::min(this->setup_text_.find('\n', this->setup_pos_), this->setup_text_.size());
+    const std::string_view line(this->setup_text_.data() + this->setup_pos_, end - this->setup_pos_);
+    const size_t tab = std::min(line.find('\t'), line.size());
+    const std::string name(line.substr(0, tab));
+    const std::string_view args = line.substr(std::min(tab + 1, line.size()));
+    if (!this->setup_ready_(name)) {
+      this->setup_rest_();
+      return;
+    }
+    if (name == "-") {
+      this->setup_pos_ = end + 1;
+      if (this->first_step_ == FirstStartStep::SETUP) {
+        this->first_start_next_(true);
+        return;
+      }
+      continue;
+    }
+    if (name == "improv") {
+      this->setup_pos_ = end + 1;
+#ifdef USE_IMPROV_SERIAL
+      std::vector<uint8_t> frame(args.size() / 2);
+      if (improv_serial::global_improv_serial_component != nullptr &&
+          parse_hex(args.data(), args.size(), frame.data(), frame.size()) != 0)
+        improv_serial::global_improv_serial_component->take_frame(frame.data(), frame.size());
+#endif
+      continue;
+    }
+    std::string value;
+    const SetupResult result = this->setup_result_(name, args, value);
+    if (result == SetupResult::DONE) {
+      this->setup_pos_ = end + 1;
+      this->setup_wait_ = SetupWait::NONE;
+      continue;
+    }
+    if (this->setup_wait_ != SetupWait::NONE) {
+      this->setup_rest_();
+      return;
+    }
+    if (result != SetupResult::NO_WAIT)
+      this->setup_wait_ = name == "package_restore" ? SetupWait::NETWORK : SetupWait::STORAGE;
+    this->setup_state_ = SetupState::CALLING;
+    if (result == SetupResult::LEFT_OVER)
+      this->disk_forget(value);
+    global_commands.call(name.c_str(), args.data(), args.size(), &PackageManager::setup_answer_, this);
+    if (this->setup_state_ != SetupState::ANSWERED) {
+      this->setup_state_ = SetupState::WAITING;
+      return;
+    }
+    this->setup_state_ = SetupState::IDLE;
+  }
+  if (this->first_step_ == FirstStartStep::SETUP) {
+    this->first_start_next_(true);
+  } else if (this->setup_ready_("")) {
+    this->setup_end_();
+  }
+}
+
+void PackageManager::setup_event_(SetupWait what) {
+  if (this->setup_wait_ == what)
+    this->setup_wait_ = SetupWait::NONE;
+  this->setup_next_();
+}
+
+void PackageManager::setup_answer_(void *context, bool success, const char *error, const uint8_t *, size_t) {
+  auto *self = static_cast<PackageManager *>(context);
+  const PendingText &text = self->setup_text_;
+  const size_t end = std::min(text.find('\n', self->setup_pos_), text.size());
+  const std::string name(text.data() + self->setup_pos_, std::min(text.find('\t', self->setup_pos_), end) - self->setup_pos_);
+  if (success) {
+    ESP_LOGI(TAG, "Setup: %s done", name.c_str());
+  } else {
+    ESP_LOGW(TAG, "Setup: %s: %s", name.c_str(), error);
+  }
+  // These two stay until setup_result_() sees what they made
+  if (name != "package_disk_create" && name != "package_restore")
+    self->setup_pos_ = end + 1;
+  if (self->setup_state_ == SetupState::CALLING) {
+    self->setup_state_ = SetupState::ANSWERED;
+    return;
+  }
+  self->setup_state_ = SetupState::IDLE;
+  self->setup_next_();
+}
+
+void PackageManager::setup_rest_() {
+  if (this->core_waiting_ || this->setup_pos_ == 0 || this->setup_pos_ >= this->setup_text_.size())
+    return;
+  this->setup_text_.erase(0, this->setup_pos_);
+  this->setup_pos_ = 0;
+  this->setup_store_();
+}
+
+void PackageManager::setup_store_() {
+  const size_t text_size = this->setup_text_.size();
+  const size_t size = sizeof(storage::KvItem) + text_size;
+  uint8_t *block = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(size);
+  if (block == nullptr)
+    return;
+  char *data = text_size == 0 ? nullptr : reinterpret_cast<char *>(block + sizeof(storage::KvItem));
+  if (data != nullptr)
+    std::memcpy(data, this->setup_text_.data(), text_size);
+  auto *item = new (block) storage::KvItem{SETUP_KEY, data, storage::KV_BLOB, text_size};
+  auto release = [block, size](StorageError) {
+    RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).deallocate(block, size);
+  };
+  if (!this->kv_batch_(RESTORE_NS, item, 1, release))
+    release(StorageError::STORAGE_ERROR_OK);
+}
+
+void PackageManager::setup_end_() {
+  this->setup_text_ = PendingText();
+  this->setup_pos_ = 0;
+  this->setup_store_();
+  this->bundle_release();
+  bool source = false;
+  for (size_t i = 0; this->repos_ != nullptr && i < REPO_MAX; i++)
+    source = source || (this->repos_[i].used && this->repos_[i].enabled);
+  if (!source || this->restore_count_ == 0 || this->first_install_ == FIRST_INSTALL_NONE)
+    return;
+  this->first_install_ = FIRST_INSTALL_STARTED;
+  this->first_install_resume_ = true;
+  this->restore_auto_ = AUTO_PENDING;
+  this->restore_save_();
+  this->restore_marked_start_();
+}
+#endif
 
 void PackageManager::restore_load_() {
   if (this->restore_loaded_)
@@ -7641,6 +8168,7 @@ bool PackageManager::download_folder_missing() const {
 bool PackageManager::set_auto_restore(bool enabled) {
   this->auto_restore_ = enabled;
   uint8_t saved = enabled ? 1 : 0;
+  this->early_pref_(EARLY_AUTO_RESTORE);
   this->auto_restore_pref_.save(&saved);
   ESP_LOGI(TAG, "Automatic restore after a flash: %s", enabled ? "on" : "off");
   this->changed_();
@@ -7651,6 +8179,7 @@ bool PackageManager::set_download_override(bool enabled, bool keep) {
   this->download_override_ = enabled;
   this->download_keep_ = keep;
   SavedDownload saved{static_cast<uint8_t>(enabled), static_cast<uint8_t>(keep)};
+  this->early_pref_(EARLY_DOWNLOAD);
   this->download_pref_.save(&saved);
   ESP_LOGI(TAG, "Downloads: %s", enabled ? (keep ? "download folder, files kept" : "download folder, files removed")
                                          : "RAM disk");
@@ -7937,6 +8466,8 @@ bool PackageManager::set_defaults(const std::string &names, bool override) {
 
 bool PackageManager::core_select(const std::string &names, uint32_t files) {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (names.empty() || names.size() > CORE_NAMES_MAX)
     return this->refuse_("Corepackages not taken: %s", names.empty() ? "no names" : "list too long");
   if (this->core_names_ != nullptr || this->installing_ || this->restoring_
@@ -7958,6 +8489,8 @@ bool PackageManager::core_select(const std::string &names, uint32_t files) {
     this->core_list_set_(CORE_NONE);
     core_mark_set(true);
     this->core_marked_ = true;
+    if (this->first_note_.magic != 0)
+      this->first_start_drop_();
     ESP_LOGI(TAG, "Corepackages: none for this board");
     this->changed_();
     return true;
@@ -8059,6 +8592,7 @@ void PackageManager::core_list_load_() {
       length = 1;
     kept.resize(length - 1);
   }
+  this->parked_load_(handle);
   nvs_close(handle);
   for (size_t start = 0; start < kept.size();) {
     const size_t end = std::min(kept.find('\n', start), kept.size());
@@ -8296,7 +8830,127 @@ void PackageManager::core_end_(bool ok) {
   if (ok) {
     core_mark_set(true);
     this->core_marked_ = true;
+    if (this->first_note_.magic != 0)
+      this->first_start_drop_();
   }
+  if (answer)
+    this->first_start_next_(ok);
+}
+
+static constexpr uint8_t FIRST_START_TRIES = 3;
+
+static constexpr uint32_t whole_sectors(uint32_t size) {
+  return (size + STORE_SECTOR - 1) / STORE_SECTOR * STORE_SECTOR;
+}
+
+bool PackageManager::first_start_load_() {
+  nvs_handle_t handle = 0;
+  if (settings_open(RESTORE_NS, false, &handle) != ESP_OK)
+    return false;
+  size_t length = 0;
+  if (nvs_get_blob(handle, FIRST_START_KEY, nullptr, &length) != ESP_OK) {
+    nvs_close(handle);
+    return false;
+  }
+  RAMAllocator<uint8_t> bytes(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);
+  const size_t size = length;
+  uint8_t *block = size > sizeof(FirstStartNote) + 1 && size <= sizeof(FirstStartNote) + CORE_NAMES_MAX + 1
+                       ? bytes.allocate(size)
+                       : nullptr;
+  FirstStartNote note{};
+  bool ok = block != nullptr && nvs_get_blob(handle, FIRST_START_KEY, block, &length) == ESP_OK &&
+            block[size - 1] == '\0';
+  if (ok) {
+    std::memcpy(&note, block, sizeof(note));
+    this->first_names_.assign(reinterpret_cast<const char *>(block + sizeof(note)));
+  }
+  if (block != nullptr)
+    bytes.deallocate(block, size);
+  this->first_tries_ = 0;
+  nvs_get_u8(handle, FIRST_TRIES_KEY, &this->first_tries_);
+  nvs_close(handle);
+  const uint32_t tail = whole_sectors(note.tree) + whole_sectors(note.bundle);
+  if (!ok || note.magic != FIRST_START_MAGIC || note.abi != core_abi_id()) {
+    ESP_LOGW(TAG, "First start: the note belongs to another firmware");
+  } else if (this->first_tries_ >= FIRST_START_TRIES) {
+    ESP_LOGE(TAG, "First start: corepackages not installed in %u starts, waiting for the coreinstaller",
+             static_cast<unsigned>(FIRST_START_TRIES));
+  } else if (note.tree == 0 || note.bundle == 0 || this->first_names_ == CORE_NONE || !this->store_.open() || !this->store_.tail_ok(tail, note.sha256)) {
+    ESP_LOGE(TAG, "First start: the corepackage bundle in the packages partition is damaged");
+  } else if (!this->store_.start_empty(tail)) {
+    ESP_LOGE(TAG, "First start: no PSRAM for the package index");
+    return false;
+  } else {
+    this->first_note_ = note;
+    return true;
+  }
+  this->first_start_drop_();
+  return false;
+}
+
+void PackageManager::first_start_drop_() {
+  this->first_note_ = FirstStartNote{};
+  this->first_names_ = PendingText();
+  this->store_.keep_tail(0);
+  nvs_handle_t handle = 0;
+  if (settings_open(RESTORE_NS, true, &handle) != ESP_OK)
+    return;
+  nvs_erase_key(handle, FIRST_START_KEY);
+  nvs_erase_key(handle, FIRST_TRIES_KEY);
+  nvs_commit(handle);
+  nvs_close(handle);
+}
+
+void PackageManager::first_start_run_() {
+  nvs_handle_t handle = 0;
+  if (settings_open(RESTORE_NS, true, &handle) == ESP_OK) {
+    nvs_set_u8(handle, FIRST_TRIES_KEY, this->first_tries_ + 1);
+    nvs_commit(handle);
+    nvs_close(handle);
+  }
+  ESP_LOGI(TAG, "First start of this firmware: installing its corepackages");
+  this->first_step_ = FirstStartStep::TREE;
+  const uint32_t tail = whole_sectors(this->first_note_.tree) + whole_sectors(this->first_note_.bundle);
+  const char *tree = reinterpret_cast<const char *>(this->store_.code_base() + (this->store_.size() - tail));
+  if (!this->core_select(std::string(this->first_names_.data(), this->first_names_.size()), this->first_note_.files) ||
+      !this->tree_store(std::string(tree, this->first_note_.tree), 0))
+    this->first_start_next_(false);
+}
+
+void PackageManager::first_start_next_(bool ok) {
+  const FirstStartStep step = this->first_step_;
+  if (step == FirstStartStep::NONE)
+    return;
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  if (ok && step == FirstStartStep::TREE && this->setup_text_.find(SETUP_CORE) != PendingText::npos) {
+    this->first_step_ = FirstStartStep::SETUP;
+    this->setup_next_();
+    return;
+  }
+#endif
+  if (ok && (step == FirstStartStep::TREE || step == FirstStartStep::SETUP)) {
+    this->first_step_ = FirstStartStep::BUNDLE;
+    if (this->core_bundle(this->first_note_.bundle, 0))
+      return;
+  } else if (ok && step == FirstStartStep::BUNDLE) {
+    this->first_step_ = FirstStartStep::INSTALL;
+    if (this->core_install(0))
+      return;
+  }
+  this->first_step_ = FirstStartStep::NONE;
+  if (step != FirstStartStep::INSTALL)
+    this->core_end_(false);
+  bool last = true;
+#ifdef USE_PACKAGE_MANAGER_UPDATE_CHAIN
+  last = this->setup_text_.empty();
+#endif
+  const bool installed = ok && step == FirstStartStep::INSTALL;
+  // The corepackages take their files from it when they start
+  this->bundle_last_ = last && installed;
+  if (last && !installed)
+    this->bundle_release();
+  if (step != FirstStartStep::INSTALL || !ok)
+    ESP_LOGE(TAG, "First start: corepackages not installed: %s", this->last_error_);
 }
 
 bool PackageManager::put_accept_(const std::string &name, uint32_t size, uint32_t offset) {
@@ -8338,6 +8992,8 @@ static constexpr const char *TREE_BLOB = ".tree";
 
 bool PackageManager::tree_store(const std::string &text, uint32_t call_id) {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   if (text.empty() || !this->open_())
     return this->refuse_("Dependency tree refused: %s", text.empty() ? "no text" : "no package store");
   if (this->tree_buf_ != nullptr)
@@ -8360,6 +9016,11 @@ bool PackageManager::tree_store(const std::string &text, uint32_t call_id) {
     this->tree_buf_ = nullptr;
     this->tree_len_ = 0;
     global_commands.respond(call_id, ok, ok ? "" : "Dependency tree not written to the package store");
+    if (this->first_step_ == FirstStartStep::TREE) {
+      if (!ok)
+        this->refuse_("Dependency tree not written to the package store");
+      this->first_start_next_(ok);
+    }
   });
   return true;
 }
@@ -8459,7 +9120,8 @@ void PackageManager::tree_read_() {
   for (uint32_t at = 0; at < len;) {
     const Line line = line_at(at);
     if (line.tab > 0 && line.tab <= UINT8_MAX)
-      this->tree_nodes_[this->tree_node_count_++] = TreeNode{nullptr, line.at, static_cast<uint8_t>(line.tab), 0, 0, 0};
+      this->tree_nodes_[this->tree_node_count_++] =
+          TreeNode{nullptr, line.at, static_cast<uint8_t>(line.tab), 0, 0, 0, 0};
     at += line.len + 1;
   }
   this->tree_lines_ = this->tree_node_count_;
@@ -8473,6 +9135,7 @@ void PackageManager::tree_read_() {
     TreeNode &node = this->tree_nodes_[node_index++];
     node.first = edge;
     node.soft = UINT16_MAX;
+    node.after = UINT16_MAX;
     const char *deps = text + line.at + line.tab + 1;
     const uint32_t deps_len = line.tab < line.len ? line.len - line.tab - 1 : 0;
     uint32_t start = 0;
@@ -8486,7 +9149,7 @@ void PackageManager::tree_read_() {
         if (found < 0 && this->tree_node_count_ < this->tree_node_cap_) {
           found = this->tree_node_count_;
           this->tree_nodes_[this->tree_node_count_++] = TreeNode{
-              nullptr, static_cast<uint32_t>(deps + start - text), static_cast<uint8_t>(name_len), 0, 0, 0};
+              nullptr, static_cast<uint32_t>(deps + start - text), static_cast<uint8_t>(name_len), 0, 0, 0, 0};
         }
         if (found >= 0 && edge < this->tree_edge_cap_)
           this->tree_edges_[edge++] = static_cast<uint16_t>(found) | (c == '|' ? 0 : EDGE_LAST);
@@ -8495,11 +9158,15 @@ void PackageManager::tree_read_() {
       }
       if (c == ';' && node.soft == UINT16_MAX)
         node.soft = edge;
+      else if (c == ';' && node.after == UINT16_MAX)
+        node.after = edge;
       start = i + 1;
     }
     node.end = edge;
     if (node.soft == UINT16_MAX)
       node.soft = edge;
+    if (node.after == UINT16_MAX)
+      node.after = edge;
   }
   for (size_t i = 0; i < this->package_count_; i++)
     this->tree_bind_(*this->packages_[i]);
@@ -8538,10 +9205,10 @@ void PackageManager::tree_bind_(Package &pkg) {
     return;
   pkg.start_rank = static_cast<uint32_t>(found);
   const char *selected = std::strchr(pkg.depends, ';');
-  const size_t selected_len = selected != nullptr ? strnlen(selected, sizeof(pkg.depends) - (selected - pkg.depends)) : 0;
+  const size_t selected_len = selected != nullptr ? std::strlen(selected) : 0;
   uint16_t group = node.soft;
   bool on = false;
-  for (uint16_t e = node.soft; e < node.end; e++) {
+  for (uint16_t e = node.soft; e < node.after; e++) {
     const TreeNode &dep = this->tree_nodes_[this->tree_edges_[e] & EDGE_NODE];
     if (!on && selected != nullptr) {
       on = !each_group(selected + 1, selected_len - 1, [&](const char *known, size_t known_len, bool) {
@@ -8631,6 +9298,8 @@ void PackageManager::bundle_end_(bool ok) {
     ESP_LOGE(TAG, "%s", this->last_error_);
   }
   global_commands.respond(this->put_call_, ok, ok ? "" : this->last_error_);
+  if (this->first_step_ == FirstStartStep::BUNDLE)
+    this->first_start_next_(ok);
 }
 
 void PackageManager::bundle_next_() {
@@ -8941,7 +9610,18 @@ static bool option_allowed(const char *kind, size_t kind_len, const char *allowe
       return false;
     return true;
   }
+  PinHub *hub = nullptr;
+  int hub_pin = -1;
+  const bool hub_pins = is("pin") && allowed_len > 0 && allowed[allowed_len - 1] == PIN_HUB_MARK;
+  if (is("pin") && pin_hub_parse(value, &hub, &hub_pin))
+    return hub_pins;
+  // The mark is no entry of the list: a list of the mark alone is empty
+  if (hub_pins)
+    allowed_len -= std::min<size_t>(allowed_len, 2);
   if (is("pin") && allowed_len == 0) {
+    // "-" = the board has no such pin
+    if (!hub_pins && std::strcmp(value, "-") == 0)
+      return true;
     const char *digits = std::strncmp(value, "GPIO", 4) == 0 ? value + 4 : value;
     return *digits != '\0' && std::strspn(digits, "0123456789") == std::strlen(digits);
   }
@@ -8973,6 +9653,7 @@ void PackageManager::pins_board_set_(const char *text, size_t len) {
     start = i + 1;
   }
   this->pins_board_ = mask;
+  this->early_pref_(EARLY_PINS);
   this->pins_board_pref_.save(&mask);
 }
 
@@ -9119,6 +9800,55 @@ void PackageManager::parked_drop_(const char *name) {
     this->parked_values_.shrink_to_fit();
 }
 
+void PackageManager::parked_load_(uint32_t handle) {
+  size_t length = 0;
+  if (nvs_get_blob(handle, PARKED_KEY, nullptr, &length) != ESP_OK || length == 0)
+    return;
+  PendingText text;
+  text.resize(length);
+  if (nvs_get_blob(handle, PARKED_KEY, text.data(), &length) != ESP_OK)
+    return;
+  this->parked_sum_ = fnv1_hash(text.c_str());
+  for (size_t start = 0; start < text.size();) {
+    const size_t end = std::min(text.find('\n', start), text.size());
+    const size_t key = text.find('\t', start);
+    const size_t value = key < end ? text.find('\t', key + 1) : PendingText::npos;
+    if (value < end)
+      this->parked_set_(text.substr(start, key - start).c_str(), text.substr(key + 1, value - key - 1).c_str(),
+                        text.substr(value + 1, end - value - 1).c_str());
+    start = end + 1;
+  }
+}
+
+void PackageManager::parked_keep_() {
+  if (this->parked_sum_ == 0 && this->parked_values_.empty())
+    return;
+  if (!this->open_())
+    return;
+  PendingText text;
+  for (const OptionPending &p : this->parked_values_) {
+    if (this->find_(p.name.c_str()) == nullptr)
+      text.append(p.name).append("\t").append(p.path).append("\t").append(p.value).append("\n");
+  }
+  const uint32_t sum = text.empty() ? 0 : fnv1_hash(text.c_str());
+  if (sum == this->parked_sum_)
+    return;
+  this->parked_sum_ = sum;
+  const size_t size = sizeof(storage::KvItem) + text.size();
+  uint8_t *block = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(size);
+  if (block == nullptr)
+    return;
+  char *data = text.empty() ? nullptr : reinterpret_cast<char *>(block + sizeof(storage::KvItem));
+  if (data != nullptr)
+    std::memcpy(data, text.data(), text.size());
+  auto *item = new (block) storage::KvItem{PARKED_KEY, data, storage::KV_BLOB, text.size()};
+  auto release = [block, size](StorageError) {
+    RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).deallocate(block, size);
+  };
+  if (!this->kv_batch_(RESTORE_NS, item, 1, release))
+    release(StorageError::STORAGE_ERROR_OK);
+}
+
 bool PackageManager::parked_read_(InstallTail *tail) {
   const char *text = tail->options;
   const size_t size = tail->options_len;
@@ -9154,6 +9884,7 @@ bool PackageManager::parked_read_(InstallTail *tail) {
     option.line_len = static_cast<uint16_t>(end - pos);
     option.path_len = static_cast<uint16_t>(tab != nullptr ? tab - (text + pos) : end - pos);
     parked_key(option.line, option.path_len, option.key, sizeof(option.key));
+    option.stored = false;
     option.target[0] = '\0';
     option.value[0] = '\0';
     parked_reads[index] = storage::KvRead{option.key, option.value, sizeof(option.value), 0};
@@ -9171,7 +9902,8 @@ bool PackageManager::parked_read_(InstallTail *tail) {
     parked_reads[i].len = kept->size();
   }
   this->parked_drop_(tail->pkg->name);
-  this->parked_apply_(tail);
+  if (!this->pins_stored_read_(tail))
+    this->parked_apply_(tail);
   return true;
 }
 
@@ -9180,12 +9912,46 @@ static bool pin_line(const ParkedOption &option, const char **fields, size_t *le
          std::memcmp(fields[1], "pin", 3) == 0 && lens[4] == 1 && (fields[4][0] == '1' || fields[4][0] == '2');
 }
 
+bool PackageManager::pins_stored_read_(InstallTail *tail) {
+  RAMAllocator<storage::KvRead> reads(RAMAllocator<storage::KvRead>::ALLOC_EXTERNAL);
+  tail->stored_reads = reads.allocate(tail->parked_count);
+  if (tail->stored_reads == nullptr)
+    return false;
+  size_t count = 0;
+  for (size_t i = 0; i < tail->parked_count; i++) {
+    ParkedOption &option = tail->parked[i];
+    const char *fields[5];
+    size_t lens[5];
+    if (tail->parked_reads[i].len != 0 || !pin_line(option, fields, lens))
+      continue;
+    option.stored = true;
+    value_key(option.line, option.path_len, option.target, sizeof(option.target));
+    tail->stored_reads[count++] = storage::KvRead{option.target, option.value, sizeof(option.value), 0};
+  }
+  if (count == 0)
+    return false;
+  char ns[NVS_NS_NAME_MAX_SIZE];
+  name_namespace(tail->pkg->name, ns, sizeof(ns));
+#ifdef USE_ESP32_PREFERENCES_STORAGE
+  if (storage::global_storage_worker != nullptr &&
+      storage::global_storage_worker->async_kv_read(preferences::settings_store(), ns, tail->stored_reads, count,
+                                                    [this, tail](StorageError) { this->parked_apply_(tail); }) ==
+          StorageError::STORAGE_ERROR_OK)
+    return true;
+#endif
+  for (size_t i = 0; i < count; i++) {
+    if (!settings_read_str(ns, tail->stored_reads[i].key, tail->stored_reads[i].out, tail->stored_reads[i].cap))
+      tail->stored_reads[i].out[0] = '\0';
+  }
+  return false;
+}
+
 void PackageManager::parked_apply_(InstallTail *tail) {
   Package &pkg = *tail->pkg;
   bool pin_lines = false;
   uint64_t taken = 0;
   for (size_t i = 0; i < tail->parked_count; i++) {
-    const ParkedOption &option = tail->parked[i];
+    ParkedOption &option = tail->parked[i];
     const char *fields[5];
     size_t lens[5];
     if (split_tabs(option.line, option.line_len, fields, lens, 5) != 5 || lens[1] != 3 ||
@@ -9194,6 +9960,10 @@ void PackageManager::parked_apply_(InstallTail *tail) {
     const bool settable = lens[4] == 1 && (fields[4][0] == '1' || fields[4][0] == '2');
     pin_lines = pin_lines || settable;
     if (settable && tail->parked_reads[i].len != 0)
+      continue;
+    option.stored = option.stored && option.value[0] != '\0' &&
+                    option_allowed(fields[1], lens[1], fields[3], lens[3], option.value);
+    if (option.stored)
       continue;
     if (lens[2] != 1 || fields[2][0] != '?')
       taken |= pin_bit(pin_number(fields[2], lens[2]));
@@ -9218,11 +9988,26 @@ void PackageManager::parked_apply_(InstallTail *tail) {
     }
     tail->parked_items[count++] = storage::KvItem{option.key, nullptr};
   }
+  for (size_t i = 0; pin_lines && i < tail->parked_count; i++) {
+    ParkedOption &option = tail->parked[i];
+    const char *fields[5];
+    size_t lens[5];
+    if (!option.stored || !pin_line(option, fields, lens))
+      continue;
+    const int pin = pin_number(option.value, std::strlen(option.value));
+    if (lens[2] == 1 && fields[2][0] == '?' &&
+        ((taken & pin_bit(pin)) != 0 || this->pin_holder_(&pkg, pin, false, nullptr) != nullptr)) {
+      option.stored = false;
+    } else {
+      taken |= pin_bit(pin);
+    }
+  }
   for (size_t i = 0; pin_lines && this->pins_board_ != 0 && i < tail->parked_count; i++) {
     ParkedOption &option = tail->parked[i];
     const char *fields[5];
     size_t lens[5];
-    if (tail->parked_reads[i].len != 0 || !pin_line(option, fields, lens) || lens[2] != 1 || fields[2][0] != '?')
+    if (tail->parked_reads[i].len != 0 || option.stored || !pin_line(option, fields, lens) || lens[2] != 1 ||
+        fields[2][0] != '?')
       continue;
     value_key(option.line, option.path_len, option.target, sizeof(option.target));
     int pin = -1;
@@ -9364,12 +10149,20 @@ const char *PackageManager::selection_text_(const char *name, storage::RamBuffer
   return this->text_read_(name, SELECTION_KEY, stored, size) ? reinterpret_cast<const char *>(stored.get()) : nullptr;
 }
 
-bool PackageManager::features_merge_(const char *name, const char *features, const char *selection, char *depends,
-                                     size_t cap) {
-  char *soft = std::strchr(depends, ';');
+bool PackageManager::features_merge_(const char *name, const char *features, const char *selection,
+                                     StoreText &depends) {
+  // Every added group stands in the features text with its separator
+  const size_t cap = depends.size() + std::strlen(features) + 2;
+  char *text = RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).allocate(cap);
+  if (text == nullptr) {
+    ESP_LOGE(TAG, "%s: no PSRAM for its dependencies", name);
+    return false;
+  }
+  std::memcpy(text, depends.c_str(), depends.size() + 1);
+  char *soft = std::strchr(text, ';');
   if (soft != nullptr)
     *soft = '\0';
-  const size_t base = std::strlen(depends);
+  const size_t base = std::strlen(text);
   size_t used = base;
   bool fits = true;
   each_feature(features, [&](const PackageFeature &feature) {
@@ -9384,24 +10177,26 @@ bool PackageManager::features_merge_(const char *name, const char *features, con
     fits = each_group(feature.depends, feature.depends_len, [&](const char *group, size_t len, bool) {
       if (this->depends_back_(group, len, name))
         return true;
-      const bool listed = !each_group(depends, used, [group, len](const char *known, size_t known_len, bool) {
+      const bool listed = !each_group(text, used, [group, len](const char *known, size_t known_len, bool) {
         return known_len != len || std::memcmp(known, group, len) != 0;
       });
       if (listed)
         return true;
       if (used + 1 + len >= cap)
         return false;
-      depends[used] = used == base ? ';' : ',';
-      std::memcpy(depends + used + 1, group, len);
+      text[used] = used == base ? ';' : ',';
+      std::memcpy(text + used + 1, group, len);
       used += 1 + len;
-      depends[used] = '\0';
+      text[used] = '\0';
       return true;
     });
     return fits;
   });
-  if (!fits)
-    ESP_LOGE(TAG, "%s: the selected features need more dependencies than the package store holds", name);
-  return fits;
+  const bool ok = fits && depends.assign(text, used);
+  RAMAllocator<char>(RAMAllocator<char>::ALLOC_EXTERNAL).deallocate(text, cap);
+  if (!ok)
+    ESP_LOGE(TAG, "%s: the dependencies of its features could not be stored", name);
+  return ok;
 }
 
 void PackageManager::features_commit_() {
@@ -9414,30 +10209,23 @@ void PackageManager::features_commit_() {
     this->refuse_("%s has no optional features", pkg->name);
     return;
   }
-  constexpr size_t depends_cap = sizeof(StoreEntry::depends);
-  uint8_t *depends_raw = RAMAllocator<uint8_t>(RAMAllocator<uint8_t>::ALLOC_EXTERNAL).allocate(depends_cap);
-  if (depends_raw == nullptr) {
+  StoreText depends = pkg->depends;
+  if (depends.size() != pkg->depends.size() ||
+      !this->features_merge_(pkg->name, reinterpret_cast<const char *>(stored.get()), this->choice_->text, depends)) {
     this->refuse_("%s: features not changed, no PSRAM", pkg->name);
     return;
   }
-  storage::RamBuffer depends_buf(depends_raw, storage::RamBufferDeleter{depends_cap});
-  char *depends = reinterpret_cast<char *>(depends_raw);
-  copy_field(depends, depends_cap, pkg->depends);
-  if (!this->features_merge_(pkg->name, reinterpret_cast<const char *>(stored.get()), this->choice_->text, depends,
-                             depends_cap)) {
-    this->refuse_("%s: features not changed, too many dependencies", pkg->name);
-    return;
-  }
+  const bool same = std::strcmp(depends, pkg->depends) == 0;
   storage::RamBuffer chosen;
   size_t chosen_size = 0;
-  if (std::strncmp(depends, pkg->depends, depends_cap) == 0 &&
+  if (same &&
       this->text_read_(pkg->name, SELECTION_KEY, chosen, &chosen_size) &&
       std::strcmp(reinterpret_cast<const char *>(chosen.get()), this->choice_->text) == 0) {
     ESP_LOGI(TAG, "%s: features unchanged", pkg->name);
     return;
   }
-  if (std::strncmp(depends, pkg->depends, depends_cap) != 0) {
-    copy_field(pkg->depends, sizeof(pkg->depends), depends);
+  if (!same) {
+    pkg->depends = std::move(depends);
     this->tree_bind_(*pkg);
     this->write_entry_(*pkg);
   }
@@ -9456,6 +10244,8 @@ void PackageManager::features_commit_() {
 
 bool PackageManager::choice_set_(const std::string &name, const std::string &features, const std::string &prefer) {
   this->last_error_[0] = '\0';
+  if (this->update_refuses_())
+    return false;
   bool busy = this->installing_ || this->choice_ != nullptr;
 #ifdef USE_PACKAGE_MANAGER_HTTP
   busy = busy || this->queue_count_ > 0 || this->refreshing_;
@@ -9676,9 +10466,19 @@ void PackageManager::dump_options(const std::string &name, JsonObject root) {
     size_t start = 0;
     for (size_t i = 0; i <= lens[3]; i++) {
       if (i == lens[3] || fields[3][i] == ',') {
-        if (i > start && (!pin_kind || (pin_bit(pin_number(fields[3] + start, i - start)) & pins_used & ~own) == 0))
+        if (i > start && !(pin_kind && fields[3][start] == PIN_HUB_MARK) &&
+            (!pin_kind || (pin_bit(pin_number(fields[3] + start, i - start)) & pins_used & ~own) == 0))
           allowed.add(std::string(fields[3] + start, i - start));
         start = i + 1;
+      }
+    }
+    if (pin_kind && lens[3] > 0 && fields[3][lens[3] - 1] == PIN_HUB_MARK) {
+      for (const PinHub *hub = pin_hub_first(); hub != nullptr; hub = hub->next) {
+        for (int pin = 0; pin < PIN_HUB_PINS_MAX; pin++) {
+          const char *user = hub->has(pin) ? hub->holder(pin) : nullptr;
+          if (hub->has(pin) && (user == nullptr || std::strcmp(user, pkg->name) == 0))
+            allowed.add(str_sprintf("%s:%d", hub->name(), pin));
+        }
       }
     }
     if (secret) {

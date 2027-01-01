@@ -10,3 +10,16 @@ index 966ae843c1f23fae6deb9e964b9473d6f75f3bbc..ac2c24dffdad8bc1c775d9bb9383f351
  
  LEGACY_REMOVAL_VERSION = "2027.1.0"
  
+diff --git a/esphome/components/online_image/online_image.h b/esphome/components/online_image/online_image.h
+index df58dc508479567e8f8642967e9ef87eefa50b51..dab777b6dbdd3e80c72f0ce56e840735d6bbafa9 100644
+--- a/esphome/components/online_image/online_image.h
++++ b/esphome/components/online_image/online_image.h
+@@ -81,7 +81,7 @@ class OnlineImage final : public PollingComponent,
+ #ifdef USE_STORAGE_WORKER
+   bool teardown() override {
+     this->end_connection_();
+-    return true;
++    return !this->storage_queued_ || !package_stopping;
+   }
+ #endif
+ 

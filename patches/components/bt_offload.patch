@@ -32,7 +32,7 @@ index 17c4c15dcbcf7fc640cd1589693e0ea1f61eee12..d6aa6f6c22fdc12efcb37e65516e8f28
          trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
          await automation.build_automation(
 diff --git a/esphome/components/bt_offload/bt_offload.cpp b/esphome/components/bt_offload/bt_offload.cpp
-index cd39317169b19cd91d986a07fe090ceb390dd600..261eb8a562b12d777149eea3dec0ef310835e44e 100644
+index a6053cc8d779315e2755b3d5287c307f3e16d148..9a5ced786110228f0d894f9da3383cc64b87ce1a 100644
 --- a/esphome/components/bt_offload/bt_offload.cpp
 +++ b/esphome/components/bt_offload/bt_offload.cpp
 @@ -12,6 +12,9 @@
@@ -118,7 +118,7 @@ index cd39317169b19cd91d986a07fe090ceb390dd600..261eb8a562b12d777149eea3dec0ef31
  #endif
    tunnel::set_host_ready();
  }
-@@ -1374,6 +1411,13 @@ void BTOffload::publish_scanned_() {
+@@ -1384,6 +1421,13 @@ void BTOffload::publish_scanned_() {
  #ifdef USE_BT_OFFLOAD_NUMBER
  void BTOffload::set_delay_number(BTOffloadDelayNumber *number) {
    this->delay_number_ = number;
@@ -132,7 +132,7 @@ index cd39317169b19cd91d986a07fe090ceb390dd600..261eb8a562b12d777149eea3dec0ef31
  }
  #endif
  
-@@ -1382,6 +1426,15 @@ void BTOffload::set_audio_binary_sensor(uint8_t field, binary_sensor::BinarySens
+@@ -1392,6 +1436,15 @@ void BTOffload::set_audio_binary_sensor(uint8_t field, binary_sensor::BinarySens
    if (field >= AUDIO_FIELDS || sensor == nullptr)
      return;
    this->audio_sensors_[field] = sensor;
@@ -148,7 +148,7 @@ index cd39317169b19cd91d986a07fe090ceb390dd600..261eb8a562b12d777149eea3dec0ef31
  }
  #endif
  
-@@ -1519,6 +1572,73 @@ void BTOffload::on_close_(const uint8_t *data, size_t len) {
+@@ -1529,6 +1582,73 @@ void BTOffload::on_close_(const uint8_t *data, size_t len) {
    this->devices_cb_.call();
  }
  
@@ -223,7 +223,7 @@ index cd39317169b19cd91d986a07fe090ceb390dd600..261eb8a562b12d777149eea3dec0ef31
  
  #endif
 diff --git a/esphome/components/bt_offload/bt_offload.h b/esphome/components/bt_offload/bt_offload.h
-index 45ea68aa7908c57342f899276544f60d79fc0b6e..e39347e52f9628c8331f56dd0cc8fed5b1a960ea 100644
+index 9700fcef8caa16434704d5ecc7547e86ba3feb05..5e7b822a70e38bf40dd81a9a905d5dbcf405ca74 100644
 --- a/esphome/components/bt_offload/bt_offload.h
 +++ b/esphome/components/bt_offload/bt_offload.h
 @@ -31,6 +31,12 @@
@@ -259,7 +259,7 @@ index 45ea68aa7908c57342f899276544f60d79fc0b6e..e39347e52f9628c8331f56dd0cc8fed5
    const char *preset_pin() const { return this->preset_pin_; }
    void set_preset_pin(const std::string &pin);
    bool pair_reply(const std::string &code);
-@@ -391,6 +403,9 @@ class BTOffload : public Component,
+@@ -392,6 +404,9 @@ class BTOffload : public Component,
    char status_text_[96]{};
    CallbackManager<void(const std::string &, bool, const std::string &)> code_cb_;
    ESPPreferenceObject pin_pref_;
@@ -269,7 +269,7 @@ index 45ea68aa7908c57342f899276544f60d79fc0b6e..e39347e52f9628c8331f56dd0cc8fed5
    char preset_pin_[PIN_MAX + 1]{};
    const char *bond_file_{""};
    uint8_t pending_address_[6]{};
-@@ -415,14 +430,20 @@ class BTOffload : public Component,
+@@ -416,14 +431,20 @@ class BTOffload : public Component,
    uint8_t c6_log_wanted_{0};
    uint8_t c6_trace_wanted_{0};
  #ifdef USE_BT_OFFLOAD_NUMBER

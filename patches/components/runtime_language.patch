@@ -68,7 +68,7 @@ index dbb5ae791db4c1b60504c79c2b4c9eb680e11b55..f74d844069d584c8ce71b88c7989689e
          from esphome.components import relay_link
  
 diff --git a/esphome/components/runtime_language/runtime_language.cpp b/esphome/components/runtime_language/runtime_language.cpp
-index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa26f98dce 100644
+index c4469670ae12a2bbef3814322ccb8947999343c5..8bb52c67254f39991ead8560fd86a56d025f53cc 100644
 --- a/esphome/components/runtime_language/runtime_language.cpp
 +++ b/esphome/components/runtime_language/runtime_language.cpp
 @@ -3,6 +3,7 @@
@@ -79,8 +79,8 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  #ifdef USE_STORAGE_TRANSFER_BUFFER
  #include "esphome/components/storage/transfer_buffer.h"
  #endif
-@@ -26,6 +27,9 @@ static const char *const TAG = "runtime_language";
- static constexpr size_t READ_CHUNK = 32 * 1024;
+@@ -25,6 +26,9 @@ namespace esphome::runtime_language {
+ static const char *const TAG = "runtime_language";
  static constexpr size_t TEMPLATE_CHUNK = 16 * 1024;
  static const char *const LANGUAGE_SUFFIX = ".yaml";
 +static const char *const COMMAND_LOAD = "language_load";
@@ -89,7 +89,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  static const char *const NEW_SUFFIX = ".new";
  static const char *const NOT_KEPT = "not kept for the next start";
  static const char *const NO_FOLDER = "the storage of the language folder is not there";
-@@ -59,7 +63,7 @@ static std::vector<Binding, RAMAllocator<Binding>> &bindings() {
+@@ -58,7 +62,7 @@ static std::vector<Binding, RAMAllocator<Binding>> &bindings() {
    return list;
  }
  
@@ -98,7 +98,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
    auto &list = bindings();
    list.erase(std::remove_if(list.begin(), list.end(), [label](const Binding &b) { return b.label == label; }), list.end());
  }
-@@ -70,18 +74,22 @@ static const char *loaded_text(uint16_t key) {
+@@ -69,18 +73,22 @@ static const char *loaded_text(uint16_t key) {
  
  void bind_label(lv_obj_t *label, uint16_t key) {
    bindings().push_back(Binding{label, key, false});
@@ -122,7 +122,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  }
  
  static bool shows(const char *now, const char *text) {
-@@ -152,6 +160,7 @@ void RuntimeLanguage::setup() {
+@@ -151,6 +159,7 @@ void RuntimeLanguage::setup() {
      return;
    }
    strncpy(this->names_->dir, this->dir_, PATH_MAX_LEN - 1);
@@ -130,14 +130,14 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
    if (this->list_pending_) {
      this->list_pending_ = false;
      this->list_fetch();
-@@ -171,6 +180,16 @@ void RuntimeLanguage::setup() {
+@@ -170,6 +179,16 @@ void RuntimeLanguage::setup() {
      this->retry_saved_();
  }
  
 +bool RuntimeLanguage::teardown() {
 +  if (!package_stopping)
 +    return true;
-+  if (this->kv_busy_)
++  if (this->kv_busy_ || this->file_jobs_ != 0)
 +    return false;
 +  if (this->rtl_switch_ != nullptr)
 +    this->rtl_switch_(false);
@@ -147,7 +147,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  void RuntimeLanguage::dump_config() {
    ESP_LOGCONFIG(TAG,
                  "runtime_language:\n"
-@@ -278,9 +297,18 @@ void RuntimeLanguage::fail_(const char *why) {
+@@ -277,9 +296,18 @@ void RuntimeLanguage::fail_(const char *why) {
    this->buf_ = nullptr;
    this->busy_ = BUSY_NONE;
    this->change_callbacks_.call();
@@ -166,7 +166,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  bool RuntimeLanguage::wait_kept_(const char *what) {
    if (!this->kept_reading_)
      return false;
-@@ -328,7 +356,8 @@ void RuntimeLanguage::kept_known_() {
+@@ -327,7 +355,8 @@ void RuntimeLanguage::kept_known_() {
      char wanted[PATH_MAX_LEN];
      strncpy(wanted, this->names_->wanted, PATH_MAX_LEN);
      this->names_->wanted[0] = '\0';
@@ -176,7 +176,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
    } else {
      this->retry_saved_();
    }
-@@ -479,7 +508,11 @@ void RuntimeLanguage::place_mounted_() {
+@@ -478,7 +507,11 @@ void RuntimeLanguage::place_mounted_() {
  }
  
  void RuntimeLanguage::place_missing_() {
@@ -189,7 +189,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  }
  
  storage::PathStorage *RuntimeLanguage::place_path_(char *path, const char *suffix, const char **rel) const {
-@@ -723,6 +756,10 @@ void RuntimeLanguage::show_() {
+@@ -722,6 +755,10 @@ void RuntimeLanguage::show_() {
    ESP_LOGI(TAG, "Language %s", this->names_->path);
    this->apply();
    this->change_callbacks_.call();
@@ -200,16 +200,16 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
    this->saved_finished_();
  }
  
-@@ -742,7 +779,7 @@ bool RuntimeLanguage::load_now_(const char *path) {
-   this->names_->error[0] = '\0';
+@@ -742,7 +779,7 @@ bool RuntimeLanguage::load_now_(const char *path, Lookup lookup) {
    this->not_kept_ = false;
    this->crc_ = 0;
+   this->lookup_ = lookup;
 -  this->origin_ = ORIGIN_FILE;
 +  this->origin_ = this->call_ != 0 ? ORIGIN_NEW : ORIGIN_FILE;
    this->busy_ = BUSY_LOAD;
    const char *rel = nullptr;
    storage::PathStorage *ps = storage::global_storage_registry != nullptr
-@@ -1024,6 +1061,7 @@ void RuntimeLanguage::unload_now_() {
+@@ -1029,6 +1066,7 @@ void RuntimeLanguage::unload_now_() {
    this->names_->error[0] = '\0';
    this->names_->wanted[0] = '\0';
    this->not_kept_ = false;
@@ -217,7 +217,15 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
    this->save_path_();
    this->apply();
    this->change_callbacks_.call();
-@@ -1417,6 +1455,63 @@ void RuntimeLanguage::get_job_(void *ctx, uint16_t index) {
+@@ -1364,6 +1402,7 @@ void RuntimeLanguage::open_failed_(const char *why) {
+     this->fail_("not found");
+     return;
+   }
++  this->answer_(false, this->names_->error[0] != '\0' ? this->names_->error : "failed");
+   this->saved_finished_();
+ }
+ 
+@@ -1459,6 +1498,63 @@ void RuntimeLanguage::get_job_(void *ctx, uint16_t index) {
  }
  #endif
  
@@ -281,7 +289,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  void RuntimeLanguage::set_directory(const std::string &dir) {
    if (this->names_ == nullptr || dir == this->names_->dir)
      return;
-@@ -1438,6 +1533,8 @@ void RuntimeLanguage::save_directory(const std::string &dir) {
+@@ -1480,6 +1576,8 @@ void RuntimeLanguage::save_directory(const std::string &dir) {
    }
    this->names_->error[0] = '\0';
    this->not_kept_ = false;
@@ -291,7 +299,7 @@ index 24325cd9b403f69121548dcf79afbadf23a0f77b..38cf9ba1e8f2e8cc69d63de3330c1dfa
  }
  
 diff --git a/esphome/components/runtime_language/runtime_language.h b/esphome/components/runtime_language/runtime_language.h
-index 61a60a7b86f716bceb41afe9461125250450c4a7..5950dc587ed3b97c0ccdddc1e0b3249ef6669761 100644
+index 0f9395f3933185de35223c57757bb13c175db1ab..f72c7e058f1ed22d1cf1f43bb044199398deb0af 100644
 --- a/esphome/components/runtime_language/runtime_language.h
 +++ b/esphome/components/runtime_language/runtime_language.h
 @@ -5,6 +5,7 @@
@@ -324,7 +332,7 @@ index 61a60a7b86f716bceb41afe9461125250450c4a7..5950dc587ed3b97c0ccdddc1e0b3249e
    void save_directory(const std::string &dir);
  #ifdef USE_RUNTIME_LANGUAGE_LINK
    void set_relay(relay_link::RelayLink *relay) {
-@@ -97,6 +100,15 @@ class RuntimeLanguage : public Component {
+@@ -98,6 +101,15 @@ class RuntimeLanguage : public Component {
    uint16_t key_count() const { return this->count_; }
    template<typename F> void add_on_change_callback(F &&cb) { this->change_callbacks_.add(std::forward<F>(cb)); }
  
@@ -340,7 +348,7 @@ index 61a60a7b86f716bceb41afe9461125250450c4a7..5950dc587ed3b97c0ccdddc1e0b3249e
   protected:
    enum Busy : uint8_t { BUSY_NONE, BUSY_LOAD, BUSY_TEMPLATE };
    enum Origin : uint8_t { ORIGIN_FILE, ORIGIN_KEPT, ORIGIN_NEW };
-@@ -132,6 +144,7 @@ class RuntimeLanguage : public Component {
+@@ -135,6 +147,7 @@ class RuntimeLanguage : public Component {
    size_t get_len_{0};
  #endif
    const char *dir_{""};
@@ -348,7 +356,7 @@ index 61a60a7b86f716bceb41afe9461125250450c4a7..5950dc587ed3b97c0ccdddc1e0b3249e
    void (*rtl_switch_)(bool on){nullptr};
    Entry *list_{nullptr};
    size_t list_count_{0};
-@@ -156,6 +169,7 @@ class RuntimeLanguage : public Component {
+@@ -161,6 +174,7 @@ class RuntimeLanguage : public Component {
    void place_end_(storage::StorageError written);
    void place_move_();
    void place_failed_(storage::StorageError err);
@@ -356,13 +364,14 @@ index 61a60a7b86f716bceb41afe9461125250450c4a7..5950dc587ed3b97c0ccdddc1e0b3249e
    bool wait_kept_(const char *what);
    bool kept_read_();
    void kept_known_();
-@@ -225,11 +239,13 @@ class RuntimeLanguage : public Component {
+@@ -231,12 +245,14 @@ class RuntimeLanguage : public Component {
    size_t buf_cap_{0};
    size_t got_{0};
    uint32_t crc_{0};
 +  uint32_t call_{0};
    void *kv_block_{nullptr};
    bool kv_busy_{false};
+   uint8_t file_jobs_{0};
    char keep_slot_{0};
    bool kept_reading_{false};
    bool not_kept_{false};

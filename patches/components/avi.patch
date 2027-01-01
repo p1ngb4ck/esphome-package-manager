@@ -21,10 +21,10 @@ index 9ccb4b473ecf6ddca5fae862b40c0b2b88fcea8d..e9607b343302eccaa735e064236795f3
 +
  avi_ns = cg.esphome_ns.namespace("avi")
 diff --git a/esphome/components/avi/buffered_file_reader.cpp b/esphome/components/avi/buffered_file_reader.cpp
-index 6beb658b5c12a019fab67e88e0a0ffe06df22b52..f2d07999b2894a55d8dce9c2dc58ed6c7a6cd2ca 100644
+index 89a98151541c2925647bca5d9776e0d9b76e8e9f..cc60787bc40088ea1ae200d21277094b64515e80 100644
 --- a/esphome/components/avi/buffered_file_reader.cpp
 +++ b/esphome/components/avi/buffered_file_reader.cpp
-@@ -99,15 +99,20 @@ void BufferedFileReader::service() {
+@@ -180,15 +180,20 @@ void BufferedFileReader::service() {
  }
  
  bool BufferedFileReader::submit_(Op op, uint32_t seq) {
@@ -46,7 +46,7 @@ index 6beb658b5c12a019fab67e88e0a0ffe06df22b52..f2d07999b2894a55d8dce9c2dc58ed6c
          this->on_sync_done_(seq, storage::StorageError::STORAGE_ERROR_NOT_FOUND);
          return true;
        }
-@@ -124,8 +129,11 @@ bool BufferedFileReader::submit_(Op op, uint32_t seq) {
+@@ -205,8 +210,11 @@ bool BufferedFileReader::submit_(Op op, uint32_t seq) {
        err = worker->tell(this->handle_, &this->op_tell_, done);
        break;
      default:
@@ -59,7 +59,7 @@ index 6beb658b5c12a019fab67e88e0a0ffe06df22b52..f2d07999b2894a55d8dce9c2dc58ed6c
      return false;
    if (err != storage::StorageError::STORAGE_ERROR_OK)
 diff --git a/esphome/components/avi/buffered_file_reader.h b/esphome/components/avi/buffered_file_reader.h
-index 2f7a88dade7fa311a21ebd0ff69be8492a36edf8..8b18e4560e7d27f8218b421d81355375553a1e9a 100644
+index 476d807ca014b93e930aa3c98b62931e8825f844..90b6e978c3d0a300fd59cc505c5626d6532e5c17 100644
 --- a/esphome/components/avi/buffered_file_reader.h
 +++ b/esphome/components/avi/buffered_file_reader.h
 @@ -49,6 +49,10 @@ class BufferedFileReader {
@@ -73,7 +73,7 @@ index 2f7a88dade7fa311a21ebd0ff69be8492a36edf8..8b18e4560e7d27f8218b421d81355375
    /// A read of the file failed; seek() starts over.
    bool failed() const { return this->fill_err_.load(std::memory_order_acquire); }
  
-@@ -146,6 +150,7 @@ class BufferedFileReader {
+@@ -152,6 +156,7 @@ class BufferedFileReader {
    TaskHandle_t waiting_task_{nullptr};
    std::atomic<TaskHandle_t> data_waiter_{nullptr};
    std::atomic<bool> sync_done_{false};
@@ -82,7 +82,7 @@ index 2f7a88dade7fa311a21ebd0ff69be8492a36edf8..8b18e4560e7d27f8218b421d81355375
    const volatile bool *abort_flag_{nullptr};
  
 diff --git a/esphome/components/avi/media_player/avi_media_player.cpp b/esphome/components/avi/media_player/avi_media_player.cpp
-index 56e58b2fcb7e0cdf55084e329e1e7372bcf7b589..73fab4b2c4fc0ba80789cc8dc7870db498b0e68c 100644
+index 07d8107f58e6311734326d3d34b412d2cfa7c637..58f50bb33f1a9c1f3f2487ec24ed3c970aebf26c 100644
 --- a/esphome/components/avi/media_player/avi_media_player.cpp
 +++ b/esphome/components/avi/media_player/avi_media_player.cpp
 @@ -164,6 +164,19 @@ void AviMediaPlayer::set_canvas(display::VideoCanvas *canvas, uint16_t width, ui
