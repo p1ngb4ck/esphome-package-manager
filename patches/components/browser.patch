@@ -1,8 +1,8 @@
 diff --git a/esphome/components/browser/__init__.py b/esphome/components/browser/__init__.py
-index c483930db9e067e1505cd0b730817e7185ffba3f..dcd4ddfb88d9f4000ad262edf23ba82dc10881cf 100644
+index 55cc9982e03eb1a51afac9869bcfdc6aa7aa8744..dbfeca67cd9833fafd5db52c50dd63ffe2187128 100644
 --- a/esphome/components/browser/__init__.py
 +++ b/esphome/components/browser/__init__.py
-@@ -32,7 +32,14 @@ CONFIG_SCHEMA = cv.Schema(
+@@ -41,7 +41,14 @@ CONFIG_SCHEMA = cv.Schema(
  
  async def to_code(config):
      cg.add_define("USE_BROWSER")

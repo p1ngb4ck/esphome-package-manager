@@ -492,7 +492,7 @@ index 6f7fd208401bbf7676a31357182e9e8a69d06d35..618d959742e9bb2c517adb0d994d8772
 +            with CORE.codegen_unit(widget_unit(get_widget_map().get(default_focus))):
 +                lv.group_focus_obj(obj)
 diff --git a/esphome/components/lvgl/lvgl_esphome.cpp b/esphome/components/lvgl/lvgl_esphome.cpp
-index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a0347299e98 100644
+index e23f3b31b6378b4e15315de6bbc18e902c14b417..404d23101166107a1bc77cbc6041c6975096dd5a 100644
 --- a/esphome/components/lvgl/lvgl_esphome.cpp
 +++ b/esphome/components/lvgl/lvgl_esphome.cpp
 @@ -16,6 +16,9 @@
@@ -610,7 +610,7 @@ index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a03
    return true;
  }
  
-@@ -3303,6 +3365,9 @@ void LvglComponent::update_orientation_() {
+@@ -3307,6 +3369,9 @@ void LvglComponent::update_orientation_() {
      callback();
  }
  
@@ -620,7 +620,7 @@ index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a03
  #ifdef USE_LVGL_CONFIG_CACHE
  struct ConfigHeader {
    uint32_t magic;
-@@ -3477,8 +3542,13 @@ bool LvglComponent::config_state_load(const uint8_t *data, size_t size, uint32_t
+@@ -3481,8 +3546,13 @@ bool LvglComponent::config_state_load(const uint8_t *data, size_t size, uint32_t
    return true;
  }
  
@@ -634,7 +634,7 @@ index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a03
  }
  
  void LvglComponent::config_restore(const uint8_t *data, size_t size) {
-@@ -3503,6 +3573,8 @@ void LvglComponent::for_each_group_object(lv_group_t *group, void (*callback)(lv
+@@ -3507,6 +3577,8 @@ void LvglComponent::for_each_group_object(lv_group_t *group, void (*callback)(lv
  }
  
  void LvglComponent::setup() {
@@ -643,7 +643,7 @@ index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a03
  #ifdef USE_IMAGE
    image_track_changes();
  #endif
-@@ -3650,6 +3722,12 @@ void LvglComponent::loop() {
+@@ -3654,6 +3726,12 @@ void LvglComponent::loop() {
    }
  #endif
  #ifdef USE_LVGL_CONFIG_CACHE
@@ -656,7 +656,7 @@ index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a03
    hold = hold || this->config_held_;
  #endif
  #if defined(USE_LVGL_VECTOR) && defined(USE_ESP32)
-@@ -3989,8 +4067,14 @@ static void image_changed(image::Image *image, bool gone) {
+@@ -3993,8 +4071,14 @@ static void image_changed(image::Image *image, bool gone) {
    }
  }
  
@@ -672,7 +672,7 @@ index f1baaf350bd2e46f334fcc1a8feb0f5a704fddbb..ab7e3abfae8d8da5ff2a769e83e06a03
  #endif
  
 diff --git a/esphome/components/lvgl/lvgl_esphome.h b/esphome/components/lvgl/lvgl_esphome.h
-index a2886db42147eb7e903da991a298b39a1dd44830..7cac5cd0ac9d68e21ab8ebb4e3d1d4866f599464 100644
+index 32b443313ba7e8d0f731796c5aa98329b2624060..f9d9cf126f4729a4e6f64fe8c6fb6c9e819094b3 100644
 --- a/esphome/components/lvgl/lvgl_esphome.h
 +++ b/esphome/components/lvgl/lvgl_esphome.h
 @@ -404,6 +404,7 @@ class LvglComponent final : public PollingComponent {
@@ -839,7 +839,7 @@ index 894a2740439e8b39381c646bfbaeb095f30065d0..b7e978c89d3eb98c40604719e629bcda
              await register_component(var, {})
  
 diff --git a/esphome/components/lvgl/video_output.cpp b/esphome/components/lvgl/video_output.cpp
-index 8e5b4066532e99357ea60fb8ccbd08fcd91c0f89..3eeb27ff330ff3d9d67d4df6f076cfa1b0513b0a 100644
+index 6dc06f324678708c2c46d30116980235b06caf86..d73128b00863f6a5489d4728838c60b84e144aa0 100644
 --- a/esphome/components/lvgl/video_output.cpp
 +++ b/esphome/components/lvgl/video_output.cpp
 @@ -768,6 +768,8 @@ bool VideoOutput::add_canvas(VideoCanvas *canvas) {
@@ -871,10 +871,10 @@ index 8e5b4066532e99357ea60fb8ccbd08fcd91c0f89..3eeb27ff330ff3d9d67d4df6f076cfa1
    if (this->output_ != nullptr && this->output_->add_canvas(this->canvas_))
      return;
 diff --git a/esphome/components/lvgl/video_output.h b/esphome/components/lvgl/video_output.h
-index b79697de55e38a6070d6e7205425f8fd0c495acf..195e35363e39800024979340391857d639f92ef0 100644
+index 38f1c33824aa35be9ccf70b334a7a8ba914a95a5..68fb26538cdf716007cef6e202336920071c2a1e 100644
 --- a/esphome/components/lvgl/video_output.h
 +++ b/esphome/components/lvgl/video_output.h
-@@ -205,6 +205,7 @@ class VideoOutput {
+@@ -207,6 +207,7 @@ class VideoOutput {
    bool claim_on_(VideoCanvas *canvas, const Component *owner);
    bool others_claimed_(const VideoCanvas *self) const;
    bool unlist_(VideoCanvas *canvas, bool held);

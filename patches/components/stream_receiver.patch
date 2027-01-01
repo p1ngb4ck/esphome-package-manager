@@ -1,8 +1,8 @@
 diff --git a/esphome/components/stream_receiver/media_player/stream_media_player.cpp b/esphome/components/stream_receiver/media_player/stream_media_player.cpp
-index 5ea163ee445b04ccd12170d8b34b546dd16e320f..7424a660d01f9c69c995f82533336a6e7d0746eb 100644
+index 5380438c981ab6c9dd17c6d46e4ccf5655804b36..e4c2cb432b6f582393cedc47d20ef17dec20eed8 100644
 --- a/esphome/components/stream_receiver/media_player/stream_media_player.cpp
 +++ b/esphome/components/stream_receiver/media_player/stream_media_player.cpp
-@@ -227,17 +227,66 @@ bool StreamMediaPlayer::teardown() {
+@@ -250,17 +250,66 @@ bool StreamMediaPlayer::teardown() {
      ::close(this->wake_fd_);
      this->wake_fd_ = -1;
    }
@@ -71,7 +71,7 @@ index 5ea163ee445b04ccd12170d8b34b546dd16e320f..7424a660d01f9c69c995f82533336a6e
    if (old == nullptr || old == player)
      return;
    this->avi_wanted_.store(false);
-@@ -261,6 +310,8 @@ void StreamMediaPlayer::set_canvas(display::VideoCanvas *canvas, uint16_t width,
+@@ -284,6 +333,8 @@ void StreamMediaPlayer::set_canvas(display::VideoCanvas *canvas, uint16_t width,
    this->page_canvas_.store(nullptr);
    this->canvas_size_.store(size);
    this->page_canvas_.store(canvas);
@@ -81,10 +81,10 @@ index 5ea163ee445b04ccd12170d8b34b546dd16e320f..7424a660d01f9c69c995f82533336a6e
      this->retarget_();
  }
 diff --git a/esphome/components/stream_receiver/media_player/stream_media_player.h b/esphome/components/stream_receiver/media_player/stream_media_player.h
-index 33e3a11e8432250b644b6208fd0c8c83de86736a..816848c168feb339ce42500748440a72aa1f7dee 100644
+index 114830cb026c735ea7814c5ae2252ae471699256..c24d8063f971ce5ddb2948214f65a9d3b96b1aa1 100644
 --- a/esphome/components/stream_receiver/media_player/stream_media_player.h
 +++ b/esphome/components/stream_receiver/media_player/stream_media_player.h
-@@ -103,6 +103,9 @@ class StreamMediaPlayer : public Component, public media_player::MediaPlayer {
+@@ -104,6 +104,9 @@ class StreamMediaPlayer : public Component, public media_player::MediaPlayer {
    void wake_();
    static void room_cb_(void *arg);
    static void seek_cb_(void *arg, uint32_t mark_ms);
